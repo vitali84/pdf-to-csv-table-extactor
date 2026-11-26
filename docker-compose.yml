@@ -1,0 +1,42 @@
+services:
+  cpu:
+    profiles: ["cpu"]
+    build:
+      context: .
+      target: cpu
+    volumes:
+      - ./data:/data
+    command: ["doctor"]
+
+  cuda:
+    profiles: ["cuda"]
+    build:
+      context: .
+      target: cuda
+    volumes:
+      - ./data:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    command: ["doctor"]
+
+  rocm:
+    profiles: ["rocm"]
+    build:
+      context: .
+      target: rocm
+    volumes:
+      - ./data:/data
+    devices:
+      - "/dev/kfd:/dev/kfd"
+      - "/dev/dri:/dev/dri"
+    group_add:
+      - video
+      - render
+    security_opt:
+      - seccomp:unconfined
+    command: ["doctor"]

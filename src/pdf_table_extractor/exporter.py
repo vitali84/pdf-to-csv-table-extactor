@@ -1,0 +1,173 @@
+"""CSV, manifest.json, and ZIP bundle export utilities."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import re
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from pdf_table_extractor.models import ExtractionResult, TableGroup
+
+_UNSAFE_STEM_CHARS_RE = re.compile(r"[^\w.\-]+")
+
+
+def _safe_export_stem(stem_override: str | None, source_pdf: Path) -> str:
+    """Return a filesystem-safe filename stem with no path separators or traversal."""
+    raw = (
+        stem_override if (stem_override is not None and stem_override.strip()) else source_pdf.stem
+    )
+    # Strip any directory components and replace path-unsafe characters.
+    leaf = Path(raw.replace("\\", "/")).name
+    cleaned = _UNSAFE_STEM_CHARS_RE.sub("_", leaf).strip("._")
+    if not cleaned or cleaned in (".", ".."):
+        return "output"
+    return cleaned
+
+
+def render_group_csv_text(group: TableGroup, *, utf8_bom: bool = False) -> str:
+    """Serialize a TableGroup to an RFC 4180 CSV string."""
+    buf = io.StringIO()
+    writer = csv.writer(
+        buf,
+        delimiter=",",
+        quotechar='"',
+        quoting=csv.QUOTE_MINIMAL,
+        lineterminator="\n",
+    )
+    for row in group.csv_rows():
+        writer.writerow(row)
+    text = buf.getvalue()
+    return ("\ufeff" + text) if utf8_bom else text
+
+
+def write_group_csv(group: TableGroup, path: Path, *, utf8_bom: bool = False) -> Path:
+    """Write a TableGroup to a UTF-8 CSV file with consistent LF line endings."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoding = "utf-8-sig" if utf8_bom else "utf-8"
+    with path.open("w", encoding=encoding, newline="") as fh:
+        writer = csv.writer(
+            fh,
+            delimiter=",",
+            quotechar='"',
+            quoting=csv.QUOTE_MINIMAL,
+            lineterminator="\n",
+        )
+        for row in group.csv_rows():
+            writer.writerow(row)
+    return path
+
+
+def build_manifest(
+    result: ExtractionResult,
+    csv_filenames: dict[int, str] | None = None,
+) -> dict[str, Any]:
+    """Create a JSON-serializable extraction manifest."""
+    name_map = csv_filenames or {}
+    return {
+        "source_pdf": str(result.source_pdf),
+        "backend": result.backend,
+        "resolved_device": result.resolved_device,
+        "execution_provider": result.execution_provider,
+        "total_pages": result.total_pages,
+        "processed_pages": result.processed_pages,
+        "native_text_pages": result.native_text_pages,
+        "ocr_pages": result.ocr_pages,
+        "raw_table_count": len(result.raw_tables),
+        "logical_table_count": len(result.groups),
+        "tables": [
+            group.to_dict(csv_filename=name_map.get(group.group_id)) for group in result.groups
+        ],
+        "warnings": list(result.warnings),
+        "debug_images": [str(p) for p in result.debug_images],
+    }
+
+
+def export_result(
+    result: ExtractionResult,
+    output_dir: Path,
+    *,
+    write_manifest: bool = True,
+    utf8_bom: bool = False,
+    stem_override: str | None = None,
+) -> dict[str, Any]:
+    """Export all logical table groups in `result` to CSVs + optional manifest.json."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    stem = _safe_export_stem(stem_override, result.source_pdf)
+    csv_files: list[Path] = []
+    csv_name_map: dict[int, str] = {}
+
+    for group in result.groups:
+        filename = f"{stem}_{group.slug}.csv"
+        dest = output_dir / filename
+        write_group_csv(group, dest, utf8_bom=utf8_bom)
+        csv_files.append(dest)
+        csv_name_map[group.group_id] = filename
+
+    manifest = build_manifest(result, csv_name_map)
+    manifest_path: Path | None = None
+    if write_manifest:
+        manifest_path = output_dir / f"{stem}_manifest.json"
+        manifest_path.write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+
+    return {
+        "output_dir": output_dir,
+        "csv_files": csv_files,
+        "manifest_path": manifest_path,
+        "manifest": manifest,
+    }
+
+
+def export_result_zip_bytes(
+    result: ExtractionResult,
+    *,
+    include_manifest: bool = True,
+    utf8_bom: bool = False,
+    stem_override: str | None = None,
+) -> bytes:
+    """Create an in-memory ZIP archive containing all CSVs and optional manifest.json."""
+    stem = _safe_export_stem(stem_override, result.source_pdf)
+    csv_name_map: dict[int, str] = {}
+    buf = io.BytesIO()
+
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for group in result.groups:
+            filename = f"{stem}_{group.slug}.csv"
+            csv_name_map[group.group_id] = filename
+            csv_text = render_group_csv_text(group, utf8_bom=utf8_bom)
+            zf.writestr(filename, csv_text.encode("utf-8"))
+
+        if include_manifest:
+            manifest = build_manifest(result, csv_name_map)
+            zf.writestr(
+                f"{stem}_manifest.json",
+                json.dumps(manifest, indent=2, ensure_ascii=False).encode("utf-8"),
+            )
+
+    return buf.getvalue()
+
+
+def export_result_zip(
+    result: ExtractionResult,
+    zip_path: Path,
+    *,
+    include_manifest: bool = True,
+    utf8_bom: bool = False,
+    stem_override: str | None = None,
+) -> Path:
+    """Write a ZIP archive containing all CSVs and optional manifest.json to disk."""
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    zip_path.write_bytes(
+        export_result_zip_bytes(
+            result,
+            include_manifest=include_manifest,
+            utf8_bom=utf8_bom,
+            stem_override=stem_override,
+        )
+    )
+    return zip_path

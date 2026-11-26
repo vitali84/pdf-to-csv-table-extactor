@@ -1,0 +1,362 @@
+"""End-to-end integration tests on synthetic PDFs, real scanned PDFs, images, and pipeline hooks."""
+
+from __future__ import annotations
+
+import csv
+import json
+import zipfile
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from pdf_table_extractor import ExtractionConfig, extract_pdf_tables, extract_tables
+from pdf_table_extractor.hardware import ResolvedAccelerator
+from pdf_table_extractor.models import ExtractedTable, PageImage
+from tests.conftest import render_table_page_image, save_images_as_pdf
+
+
+def test_sample_test_pdf_extraction(sample_test_pdf: Path, tmp_path: Path) -> None:
+    """Verify sample scanned PDF extracts cleanly, honors config.utf8_bom, and exports."""
+    debug_dir = tmp_path / "debug"
+    out_dir = tmp_path / "out"
+    progress_events: list[tuple[int, int, str]] = []
+
+    result = extract_pdf_tables(
+        sample_test_pdf,
+        ExtractionConfig(
+            backend="opencv",
+            pdf_mode="embedded",
+            deskew=True,
+            merge="schema",
+            utf8_bom=True,
+            device="cpu",
+            debug_dir=debug_dir,
+        ),
+        on_progress=lambda cur, tot, lbl: progress_events.append((cur, tot, lbl)),
+    )
+
+    assert len(progress_events) == 1
+    assert result.total_pages == 1
+    assert len(result.raw_tables) == 1
+    assert len(result.groups) == 1
+
+    group = result.groups[0]
+    assert group.schema.has_header is True
+    assert group.schema.num_columns == 7
+    assert len(group.rows) == 5
+
+    flat_cells = [cell for row in group.rows for cell in row]
+    assert "2012_2" in flat_cells
+    assert "4171_1" in flat_cells
+    assert "173.9" in flat_cells
+
+    # ExtractionConfig(utf8_bom=True) must be honored automatically by export_csvs & export_zip!
+    exported = result.export_csvs(out_dir, write_manifest=True)
+    assert len(exported["csv_files"]) == 1
+    assert exported["csv_files"][0].read_bytes().startswith(b"\xef\xbb\xbf")
+    assert exported["manifest_path"].is_file()
+    manifest = json.loads(exported["manifest_path"].read_text(encoding="utf-8"))
+    assert manifest["logical_table_count"] == 1
+    assert len(result.debug_images) == 1
+    assert result.debug_images[0].is_file()
+
+    # Also test direct TableGroup.to_csv() helper
+    direct_csv = group.to_csv(tmp_path / "direct.csv", utf8_bom=False)
+    assert direct_csv.is_file()
+    assert not direct_csv.read_bytes().startswith(b"\xef\xbb\xbf")
+
+    zip_path = result.export_zip(tmp_path / "bundle.zip")
+    with zipfile.ZipFile(zip_path) as zf:
+        names = zf.namelist()
+        csv_name = next(n for n in names if n.endswith(".csv"))
+        assert zf.read(csv_name).startswith(b"\xef\xbb\xbf")
+        assert any(n.endswith("_manifest.json") for n in names)
+
+
+def test_multi_page_multi_schema_grouping_e2e(multi_schema_pdf: Path, tmp_path: Path) -> None:
+    """Verify multi-page PDF with 2 schemas, repeated headers, & continuation -> 2 CSVs."""
+    result = extract_pdf_tables(
+        multi_schema_pdf,
+        ExtractionConfig(
+            backend="opencv",
+            pdf_mode="render",
+            dpi=200,
+            merge="schema",
+            device="cpu",
+            debug_dir=tmp_path / "debug",
+        ),
+    )
+
+    assert result.total_pages == 3
+    assert len(result.raw_tables) == 5
+    assert len(result.groups) == 2
+
+    exported = result.export_csvs(tmp_path / "out")
+    assert len(exported["csv_files"]) == 2
+    assert len(result.debug_images) == 3
+
+    tx_group = next(g for g in result.groups if g.schema.num_columns == 3)
+    assert tx_group.schema.has_header is True
+    assert len(tx_group.rows) == 6
+    assert tx_group.page_numbers == [1, 2, 3]
+
+    sum_group = next(g for g in result.groups if g.schema.num_columns == 2)
+    assert sum_group.schema.has_header is True
+    assert len(sum_group.rows) == 4
+    assert sum_group.page_numbers == [1, 3]
+
+    tx_csv = next(p for p in exported["csv_files"] if tx_group.slug in p.name)
+    with tx_csv.open(encoding="utf-8", newline="") as fh:
+        csv_rows = list(csv.reader(fh))
+    assert len(csv_rows) == 7
+    assert csv_rows[0][0].lower() == "date"
+
+
+def test_skewed_scan_e2e(skewed_pdf: Path) -> None:
+    """Verify tilted scan (+3.5 deg) is auto-deskewed and extracted accurately."""
+    result = extract_pdf_tables(
+        skewed_pdf,
+        ExtractionConfig(
+            backend="opencv",
+            pdf_mode="render",
+            dpi=200,
+            deskew=True,
+            merge="schema",
+            device="cpu",
+        ),
+    )
+
+    assert len(result.groups) == 1
+    group = result.groups[0]
+    assert group.schema.num_columns == 3
+    all_text = " ".join(c for r in group.csv_rows() for c in r)
+    assert "Keyboard" in all_text
+    assert "Monitor" in all_text
+
+
+def test_blank_pdf_and_custom_injected_backend(tmp_path: Path) -> None:
+    blank_pdf = save_images_as_pdf(
+        [Image.new("RGB", (600, 800), (255, 255, 255))], tmp_path / "blank.pdf"
+    )
+
+    res_blank = extract_pdf_tables(blank_pdf, ExtractionConfig(device="cpu"))
+    assert res_blank.raw_tables == []
+    assert res_blank.groups == []
+
+    class _StubBackend:
+        name = "stub"
+
+        def extract(
+            self,
+            page: PageImage,
+            config: ExtractionConfig,
+            accelerator: ResolvedAccelerator,
+        ) -> list[ExtractedTable]:
+            _ = (config, accelerator)
+            return [
+                ExtractedTable(
+                    page_number=page.page_number,
+                    table_index_on_page=1,
+                    rows=[["Key", "Value"], ["Alpha", "100"]],
+                    backend="stub",
+                )
+            ]
+
+    res_stub = extract_pdf_tables(blank_pdf, ExtractionConfig(device="cpu"), backend=_StubBackend())
+    assert res_stub.backend == "stub"
+    assert len(res_stub.groups) == 1
+    assert res_stub.groups[0].rows == [["Alpha", "100"]]
+
+
+def test_strict_device_raises_when_unavailable(
+    sample_test_pdf: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pdf_table_extractor.hardware import CPU_EP, HardwareReport
+
+    cpu_only_hw = HardwareReport(
+        python_version="3.12.0",
+        platform="Linux (x86_64)",
+        onnxruntime_installed=True,
+        onnxruntime_version="1.32.0",
+        onnxruntime_providers=(CPU_EP,),
+        torch_installed=False,
+        torch_version=None,
+        torch_cuda_available=False,
+        torch_cuda_version=None,
+        torch_hip_version=None,
+        gpu_vendor="none",
+        gpu_names=(),
+        recommended_device="cpu",
+        available_backends={"opencv": True, "rapidocr": True},
+    )
+    monkeypatch.setattr("pdf_table_extractor.hardware.probe_hardware", lambda: cpu_only_hw)
+    with pytest.raises(RuntimeError, match="NVIDIA CUDA was requested"):
+        extract_pdf_tables(
+            sample_test_pdf,
+            ExtractionConfig(device="cuda", strict_device=True),
+        )
+
+
+def test_extract_from_in_memory_pdf_bytes_to_pythonic_formats(sample_test_pdf: Path) -> None:
+    """Verify library users can pass raw PDF bytes directly and consume Pythonic records/JSON."""
+    pdf_bytes = sample_test_pdf.read_bytes()
+    result = extract_pdf_tables(pdf_bytes, ExtractionConfig(device="cpu", deskew=True))
+
+    assert result.source_pdf == Path("memory.pdf")
+    assert len(result) == 1
+    table = result[0]
+    records = table.to_records()
+    assert len(records) == 5
+    assert records[0]["Cycle Name"] == "2012_2"
+    assert records[-1]["Cycle Name"] == "4171_1"
+    assert result.to_records()[table.slug] == records
+    assert "173.9" in result.to_markdown()
+
+
+def test_extract_from_single_image_multiple_images_and_folder_e2e(tmp_path: Path) -> None:
+    """Verify 1 image, list of images, PIL.Image, raw PNG bytes, and a folder of images
+    work identically to multi-page PDFs (including repeated headers & headerless continuations).
+    """
+    tx_cols = [300, 560, 300]
+    sum_cols = [460, 340]
+
+    img1 = render_table_page_image(
+        [
+            {
+                "y_start": 200,
+                "col_widths": tx_cols,
+                "rows": [
+                    ["Date", "Description", "Amount"],
+                    ["2026-02-01", "Coffee Shop", "$5.50"],
+                    ["2026-02-02", "Bookstore", "$24.00"],
+                ],
+            },
+            {
+                "y_start": 700,
+                "col_widths": sum_cols,
+                "rows": [
+                    ["Metric", "Total"],
+                    ["Subtotal", "$29.50"],
+                ],
+            },
+        ],
+        title="Scan 1",
+    )
+    # Image 2: NO repeated header (headerless continuation of Transactions)
+    img2 = render_table_page_image(
+        [
+            {
+                "y_start": 200,
+                "col_widths": tx_cols,
+                "rows": [
+                    ["2026-02-03", "Grocery Store", "$61.20"],
+                    ["2026-02-04", "Hardware", "$19.99"],
+                ],
+            },
+        ],
+        title="Scan 2",
+    )
+    # Image 3: REPEATED headers for both Transactions and Summary
+    img3 = render_table_page_image(
+        [
+            {
+                "y_start": 200,
+                "col_widths": tx_cols,
+                "rows": [
+                    ["Date", "Description", "Amount"],
+                    ["2026-02-05", "Bakery", "$8.40"],
+                ],
+            },
+            {
+                "y_start": 700,
+                "col_widths": sum_cols,
+                "rows": [
+                    ["Metric", "Total"],
+                    ["Grand Total", "$119.09"],
+                ],
+            },
+        ],
+        title="Scan 3",
+    )
+
+    # Save into a folder using page_1 / page_2 / page_10 to verify natural ordering too.
+    scans_dir = tmp_path / "monthly_scans"
+    scans_dir.mkdir()
+    p1 = scans_dir / "page_1.png"
+    p2 = scans_dir / "page_2.png"
+    p3 = scans_dir / "page_10.png"
+    img1.save(p1)
+    img2.save(p2)
+    img3.save(p3)
+
+    # 1. Folder of images -> 2 merged schema CSVs across all 3 pages!
+    res_dir = extract_tables(
+        scans_dir,
+        ExtractionConfig(device="cpu", merge="schema", debug_dir=tmp_path / "dir_debug"),
+    )
+    assert res_dir.total_pages == 3
+    assert res_dir.processed_pages == [1, 2, 3]
+    assert len(res_dir.groups) == 2
+    assert len(res_dir.debug_images) == 3
+
+    tx_group = next(g for g in res_dir.groups if g.schema.num_columns == 3)
+    assert len(tx_group.rows) == 5  # 2 (p1) + 2 (p2 continuation) + 1 (p3 repeated header deduped)
+    assert [s.matched_as for s in tx_group.sources] == ["initial", "continuation", "header_match"]
+    assert tx_group.sources[2].header_deduplicated is True
+
+    sum_group = next(g for g in res_dir.groups if g.schema.num_columns == 2)
+    assert len(sum_group.rows) == 2
+    assert sum_group.page_numbers == [1, 3]
+
+    exported = res_dir.export_csvs(tmp_path / "dir_out")
+    assert len(exported["csv_files"]) == 2
+    assert all(f.name.startswith("monthly_scans_") for f in exported["csv_files"])
+
+    # 2. Explicit list of image paths + PIL Image works identically!
+    res_list = extract_tables([p1, img2, p3], ExtractionConfig(device="cpu", merge="schema"))
+    assert len(res_list.groups) == 2
+    tx_list = next(g for g in res_list.groups if g.schema.num_columns == 3)
+    assert len(tx_list.rows) == 5
+
+    # 3. Single image file & raw PNG bytes
+    res_single = extract_tables(p1, ExtractionConfig(device="cpu"))
+    assert res_single.total_pages == 1
+    assert len(res_single.groups) == 2
+
+    res_bytes = extract_tables(p1.read_bytes(), ExtractionConfig(device="cpu"))
+    assert res_bytes.total_pages == 1
+    assert len(res_bytes.groups) == 2
+
+
+def test_text_source_modes_validation_and_parallel_ocr_parity(
+    sample_test_pdf: Path, multi_schema_pdf: Path
+) -> None:
+    # 1. Invalid text_source or negative workers raise ValueError cleanly.
+    with pytest.raises(ValueError, match="Unsupported text_source"):
+        extract_tables(sample_test_pdf, ExtractionConfig(text_source="bad"))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="workers must be >= 0"):
+        extract_tables(sample_test_pdf, ExtractionConfig(workers=-1))
+
+    # 2. text_source="native" on an image-only scanned PDF never runs OCR and returns 0 tables.
+    res_native_on_scan = extract_tables(
+        sample_test_pdf,
+        ExtractionConfig(device="cpu", text_source="native"),
+    )
+    assert res_native_on_scan.native_text_pages == 1
+    assert res_native_on_scan.ocr_pages == 0
+    assert res_native_on_scan.groups == []
+
+    # 3. Parallel multi-page CPU OCR (`workers=2`) matches sequential (`workers=1`) identically.
+    res_seq = extract_tables(
+        multi_schema_pdf,
+        ExtractionConfig(device="cpu", dpi=180, text_source="ocr", workers=1),
+    )
+    res_par = extract_tables(
+        multi_schema_pdf,
+        ExtractionConfig(device="cpu", dpi=180, text_source="ocr", workers=2),
+    )
+    assert res_seq.ocr_pages == 3
+    assert res_par.ocr_pages == 3
+    assert len(res_seq.groups) == len(res_par.groups) == 2
+    assert [g.rows for g in res_seq.groups] == [g.rows for g in res_par.groups]

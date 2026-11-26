@@ -1,0 +1,690 @@
+"""Native OpenCV multi-table grid detector, borderless finder, and token-to-cell mapper."""
+
+from __future__ import annotations
+
+import math
+import unicodedata
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+from pdf_table_extractor.backends.base import compute_column_x_spans
+from pdf_table_extractor.models import BoundingBox, ExtractedTable, PageImage
+from pdf_table_extractor.models import OcrToken as OcrToken
+from pdf_table_extractor.preprocess import clean_cell_text
+from pdf_table_extractor.schema import classify_cell
+
+
+@dataclass(frozen=True, slots=True)
+class DetectedGrid:
+    """Pixel-space table bounding box and row/column grid boundaries."""
+
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+    row_bounds: tuple[int, ...]  # absolute y coordinates (len == num_rows + 1)
+    col_bounds: tuple[int, ...]  # absolute x coordinates (len == num_cols + 1)
+    is_borderless: bool = False
+    # Horizontal cell merges (row_idx, col_start, col_end_exclusive) detected from missing v-lines.
+    horizontal_merges: tuple[tuple[int, int, int], ...] = ()
+
+    @property
+    def num_rows(self) -> int:
+        return max(0, len(self.row_bounds) - 1)
+
+    @property
+    def num_cols(self) -> int:
+        return max(0, len(self.col_bounds) - 1)
+
+
+def _cluster_1d_positions(indices: np.ndarray, tolerance: int) -> list[int]:
+    """Merge runs of adjacent pixel indices into centered line coordinates."""
+    if len(indices) == 0:
+        return []
+    clusters: list[list[int]] = [[int(indices[0])]]
+    for val in indices[1:]:
+        iv = int(val)
+        if iv - clusters[-1][-1] <= tolerance:
+            clusters[-1].append(iv)
+        else:
+            clusters.append([iv])
+    return [round(sum(c) / len(c)) for c in clusters]
+
+
+def _ensure_bounds(lines: list[int], start: int, end: int, tolerance: int) -> list[int]:
+    """Ensure outer edges of a table ROI are represented in line positions."""
+    out = sorted(lines)
+    if not out or out[0] - start > tolerance:
+        out.insert(0, start)
+    if end - out[-1] > tolerance:
+        out.append(end)
+    return out
+
+
+def _filter_close_coords(coords: list[int], min_gap: int = 10) -> list[int]:
+    """Filter out razor-thin cells (< `min_gap` px) against the last kept coordinate."""
+    if len(coords) <= 1:
+        return list(coords)
+    kept = [coords[0]]
+    for idx, val in enumerate(coords[1:], start=1):
+        is_last = idx == len(coords) - 1
+        if val - kept[-1] >= min_gap:
+            kept.append(val)
+        elif is_last and len(kept) >= 2:
+            # Preserve the outer table edge instead of truncating the final cell.
+            kept[-1] = val
+    return kept
+
+
+def _build_line_masks(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Extract horizontal and vertical ruled line binary masks via adaptive thresholding."""
+    h, w = gray.shape[:2]
+
+    adaptive = cv2.adaptiveThreshold(
+        gray,
+        255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY_INV,
+        blockSize=15,
+        C=10,
+    )
+    _, otsu_bin = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    # Threshold at 238 preserves standard light-gray table borders (#D9D9D9/#E0E0E0)
+    # while still suppressing pure-white background noise.
+    dark_mask = (gray < 238).astype(np.uint8) * 255
+    binary = cv2.bitwise_and(cv2.bitwise_or(adaptive, otsu_bin), dark_mask)
+
+    min_h_len = max(25, int(w * 0.04))
+    min_v_len = max(20, int(h * 0.02))
+
+    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (min_h_len, 1))
+    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, min_v_len))
+
+    h_raw = cv2.morphologyEx(binary, cv2.MORPH_OPEN, h_kernel, iterations=1)
+    v_raw = cv2.morphologyEx(binary, cv2.MORPH_OPEN, v_kernel, iterations=1)
+
+    h_mask = cv2.morphologyEx(
+        h_raw, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 1))
+    )
+    v_mask = cv2.morphologyEx(
+        v_raw, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 9))
+    )
+    return h_mask, v_mask
+
+
+def _detect_horizontal_merges(
+    v_roi: np.ndarray,
+    y_rel: list[int],
+    x_rel: list[int],
+) -> tuple[tuple[int, int, int], ...]:
+    """Detect horizontally merged cells by checking for missing vertical dividers in each row."""
+    merges: list[tuple[int, int, int]] = []
+    num_rows = len(y_rel) - 1
+    num_cols = len(x_rel) - 1
+    if num_rows <= 0 or num_cols < 2:
+        return ()
+
+    roi_h, roi_w = v_roi.shape[:2]
+    for r in range(num_rows):
+        y1, y2 = y_rel[r], y_rel[r + 1]
+        row_h = y2 - y1
+        if row_h < 10:
+            continue
+        pad_y = min(4, max(1, row_h // 6))
+        sy1 = max(0, y1 + pad_y)
+        sy2 = min(roi_h, y2 - pad_y)
+        if sy2 <= sy1:
+            continue
+        inner_h = sy2 - sy1
+
+        c_start = 0
+        for c in range(1, num_cols):
+            x_div = x_rel[c]
+            sx1 = max(0, x_div - 4)
+            sx2 = min(roi_w, x_div + 5)
+            strip = v_roi[sy1:sy2, sx1:sx2]
+            # Count how many y-rows in this strip have a vertical border pixel.
+            rows_with_v = int(np.count_nonzero(np.any(strip > 0, axis=1)))
+            has_divider = (rows_with_v / inner_h) >= 0.35
+            if has_divider:
+                if c - c_start >= 2:
+                    merges.append((r, c_start, c))
+                c_start = c
+        if num_cols - c_start >= 2:
+            merges.append((r, c_start, num_cols))
+
+    return tuple(merges)
+
+
+def _extract_grid_in_roi(
+    h_mask: np.ndarray,
+    v_mask: np.ndarray,
+    joints: np.ndarray,
+    comp_roi: np.ndarray,
+    tx: int,
+    ty: int,
+    tw: int,
+    th: int,
+) -> DetectedGrid | None:
+    """Resolve row and column dividers inside one connected grid component ROI."""
+    if tw < 60 or th < 30:
+        return None
+
+    joints_roi = cv2.bitwise_and(joints[ty : ty + th, tx : tx + tw], comp_roi)
+    num_joint_labels, _ = cv2.connectedComponents(joints_roi)
+    num_joints = num_joint_labels - 1
+    if num_joints < 6:
+        return None
+
+    h_roi = cv2.bitwise_and(h_mask[ty : ty + th, tx : tx + tw], comp_roi)
+    v_roi = cv2.bitwise_and(v_mask[ty : ty + th, tx : tx + tw], comp_roi)
+
+    # Projection coverage >= 35% detects dividers even when tables include merged cells.
+    row_proj = np.count_nonzero(h_roi, axis=1)
+    col_proj = np.count_nonzero(v_roi, axis=0)
+
+    row_peaks = np.where(row_proj >= max(20, int(tw * 0.35)))[0]
+    col_peaks = np.where(col_proj >= max(16, int(th * 0.35)))[0]
+
+    row_tol = max(6, int(th * 0.015))
+    col_tol = max(6, int(tw * 0.015))
+
+    y_rel = _ensure_bounds(_cluster_1d_positions(row_peaks, row_tol), 0, th - 1, row_tol)
+    x_rel = _ensure_bounds(_cluster_1d_positions(col_peaks, col_tol), 0, tw - 1, col_tol)
+
+    # Filter out razor-thin spurious edge cells (< 10 px) relative to the last kept divider.
+    y_rel = _filter_close_coords(y_rel, min_gap=10)
+    x_rel = _filter_close_coords(x_rel, min_gap=10)
+
+    num_rows = len(y_rel) - 1
+    num_cols = len(x_rel) - 1
+    if num_rows < 1 or num_cols < 2:
+        return None
+
+    h_merges = _detect_horizontal_merges(v_roi, y_rel, x_rel)
+    row_bounds = tuple(ty + y for y in y_rel)
+    col_bounds = tuple(tx + x for x in x_rel)
+    return DetectedGrid(
+        x1=col_bounds[0],
+        y1=row_bounds[0],
+        x2=col_bounds[-1],
+        y2=row_bounds[-1],
+        row_bounds=row_bounds,
+        col_bounds=col_bounds,
+        is_borderless=False,
+        horizontal_merges=h_merges,
+    )
+
+
+def detect_bordered_tables(page: PageImage) -> list[DetectedGrid]:
+    """Detect all bordered tables and their cell grids on a page using pure OpenCV."""
+    rgb = np.array(page.image.convert("RGB"))
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    h, w = gray.shape[:2]
+    if h < 60 or w < 60:
+        return []
+
+    h_mask, v_mask = _build_line_masks(gray)
+    h_dil = cv2.dilate(h_mask, np.ones((3, 3), dtype=np.uint8), iterations=1)
+    v_dil = cv2.dilate(v_mask, np.ones((3, 3), dtype=np.uint8), iterations=1)
+    joints = cv2.bitwise_and(h_dil, v_dil)
+
+    # Bridge tiny 2-3px corner gaps so each table forms one clean connected component,
+    # while disconnected decorative page frames stay isolated from interior tables.
+    grid_mask = cv2.dilate(
+        cv2.bitwise_or(h_mask, v_mask),
+        np.ones((3, 3), dtype=np.uint8),
+        iterations=1,
+    )
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(grid_mask, connectivity=8)
+    grids: list[DetectedGrid] = []
+
+    for label_id in range(1, num_labels):
+        tx = int(stats[label_id, cv2.CC_STAT_LEFT])
+        ty = int(stats[label_id, cv2.CC_STAT_TOP])
+        tw = int(stats[label_id, cv2.CC_STAT_WIDTH])
+        th = int(stats[label_id, cv2.CC_STAT_HEIGHT])
+        if tw < 60 or th < 30:
+            continue
+
+        comp_roi = (labels[ty : ty + th, tx : tx + tw] == label_id).astype(np.uint8) * 255
+        grid = _extract_grid_in_roi(h_mask, v_mask, joints, comp_roi, tx, ty, tw, th)
+        if grid is not None:
+            grids.append(grid)
+
+    # Remove grids completely contained inside another already-detected grid.
+    filtered: list[DetectedGrid] = []
+    for cand in sorted(grids, key=lambda g: (g.x2 - g.x1) * (g.y2 - g.y1), reverse=True):
+        contained = False
+        for existing in filtered:
+            if (
+                cand.x1 >= existing.x1 - 5
+                and cand.y1 >= existing.y1 - 5
+                and cand.x2 <= existing.x2 + 5
+                and cand.y2 <= existing.y2 + 5
+            ):
+                contained = True
+                break
+        if not contained:
+            filtered.append(cand)
+
+    filtered.sort(key=lambda g: (g.y1, g.x1))
+    return filtered
+
+
+def _token_inside_grid(token: OcrToken, grid: DetectedGrid, margin: float = 4.0) -> bool:
+    return (
+        grid.x1 - margin <= token.cx <= grid.x2 + margin
+        and grid.y1 - margin <= token.cy <= grid.y2 + margin
+    )
+
+
+def _group_tokens_into_lines(
+    tokens: list[OcrToken],
+    *,
+    y_tol_factor: float = 0.55,
+) -> list[list[OcrToken]]:
+    """Cluster OCR tokens into horizontal text lines sorted top-to-bottom, left-to-right."""
+    if not tokens:
+        return []
+    ordered = sorted(tokens, key=lambda t: (t.cy, t.x1))
+    lines: list[list[OcrToken]] = []
+    line_ys: list[float] = []
+    line_hs: list[float] = []
+
+    for tok in ordered:
+        placed = False
+        for idx in range(len(lines) - 1, -1, -1):
+            tol = max(4.0, y_tol_factor * max(line_hs[idx], tok.height))
+            if abs(tok.cy - line_ys[idx]) <= tol:
+                lines[idx].append(tok)
+                line_ys[idx] = sum(t.cy for t in lines[idx]) / len(lines[idx])
+                line_hs[idx] = max(line_hs[idx], tok.height)
+                placed = True
+                break
+        if not placed:
+            lines.append([tok])
+            line_ys.append(tok.cy)
+            line_hs.append(tok.height)
+
+    for line in lines:
+        line.sort(key=lambda t: t.x1)
+    lines.sort(key=lambda ln: sum(t.cy for t in ln) / len(ln))
+    return lines
+
+
+def _split_line_into_columns(
+    line: list[OcrToken], gap_threshold: float
+) -> list[tuple[float, float]]:
+    """Merge nearby tokens on the same line into horizontal column phrase segments."""
+    if not line:
+        return []
+    segments: list[list[OcrToken]] = [[line[0]]]
+    for tok in line[1:]:
+        if tok.x1 - segments[-1][-1].x2 <= gap_threshold:
+            segments[-1].append(tok)
+        else:
+            segments.append([tok])
+    return [(seg[0].x1, seg[-1].x2) for seg in segments]
+
+
+def detect_borderless_tables(
+    page: PageImage,
+    tokens: list[OcrToken],
+    existing_grids: list[DetectedGrid],
+) -> list[DetectedGrid]:
+    """Detect whitespace-aligned borderless tables from OCR tokens outside bordered tables."""
+    remaining = [t for t in tokens if not any(_token_inside_grid(t, g) for g in existing_grids)]
+    if len(remaining) < 6:
+        return []
+
+    lines = _group_tokens_into_lines(remaining)
+    if len(lines) < 3:
+        return []
+
+    heights = [t.height for t in remaining]
+    median_h = float(np.median(heights)) if heights else 16.0
+    gap_threshold = max(median_h * 1.8, page.width * 0.03)
+    max_row_gap = max(median_h * 3.2, page.height * 0.04)
+
+    line_segments = [_split_line_into_columns(ln, gap_threshold) for ln in lines]
+
+    runs: list[list[int]] = []
+    current_run: list[int] = []
+    for idx, segs in enumerate(line_segments):
+        if len(segs) >= 2:
+            if current_run:
+                prev_line = lines[current_run[-1]]
+                prev_y2 = max(t.y2 for t in prev_line)
+                curr_y1 = min(t.y1 for t in lines[idx])
+                if curr_y1 - prev_y2 > max_row_gap:
+                    if len(current_run) >= 3:
+                        runs.append(current_run)
+                    current_run = [idx]
+                else:
+                    current_run.append(idx)
+            else:
+                current_run = [idx]
+        else:
+            if len(current_run) >= 3:
+                runs.append(current_run)
+            current_run = []
+    if len(current_run) >= 3:
+        runs.append(current_run)
+
+    borderless_grids: list[DetectedGrid] = []
+    for run in runs:
+        all_segs = sorted((seg[0], seg[1]) for line_idx in run for seg in line_segments[line_idx])
+        bands: list[list[float]] = [[all_segs[0][0], all_segs[0][1]]]
+        for sx1, sx2 in all_segs[1:]:
+            if sx1 <= bands[-1][1] + median_h * 0.4:
+                bands[-1][1] = max(bands[-1][1], sx2)
+            else:
+                bands.append([sx1, sx2])
+
+        if len(bands) < 2:
+            continue
+
+        multi_band_rows = 0
+        for line_idx in run:
+            hit_bands = {
+                b_idx
+                for sx1, sx2 in line_segments[line_idx]
+                for b_idx, (bx1, bx2) in enumerate(bands)
+                if min(sx2, bx2) - max(sx1, bx1) > 0
+            }
+            if len(hit_bands) >= 2:
+                multi_band_rows += 1
+        if multi_band_rows / len(run) < 0.65:
+            continue
+
+        x_start = max(0, int(bands[0][0] - 8))
+        x_end = min(page.width, int(bands[-1][1] + 8))
+        col_bounds = [x_start]
+        for idx in range(len(bands) - 1):
+            mid_x = max(col_bounds[-1] + 1, round(0.5 * (bands[idx][1] + bands[idx + 1][0])))
+            col_bounds.append(mid_x)
+        col_bounds.append(max(col_bounds[-1] + 1, x_end))
+
+        line_y_ranges = [(min(t.y1 for t in lines[li]), max(t.y2 for t in lines[li])) for li in run]
+        row_bounds = [max(0, int(line_y_ranges[0][0] - 6))]
+        for idx in range(len(line_y_ranges) - 1):
+            mid_y = round(0.5 * (line_y_ranges[idx][1] + line_y_ranges[idx + 1][0]))
+            # Guarantee strictly increasing bounds even when adjacent text lines slightly overlap.
+            row_bounds.append(max(row_bounds[-1] + 1, mid_y))
+        row_bounds.append(max(row_bounds[-1] + 1, min(page.height, int(line_y_ranges[-1][1] + 6))))
+
+        borderless_grids.append(
+            DetectedGrid(
+                x1=col_bounds[0],
+                y1=row_bounds[0],
+                x2=col_bounds[-1],
+                y2=row_bounds[-1],
+                row_bounds=tuple(row_bounds),
+                col_bounds=tuple(col_bounds),
+                is_borderless=True,
+            )
+        )
+
+    return borderless_grids
+
+
+def _find_cell_index(
+    val: float,
+    bounds: tuple[int, ...],
+    tolerance: float = 4.0,
+) -> int | None:
+    """Return the cell interval index containing `val`, or None if outside."""
+    if val < bounds[0] - tolerance or val > bounds[-1] + tolerance:
+        return None
+    for idx in range(len(bounds) - 1):
+        low = bounds[idx] - (tolerance if idx == 0 else 0.0)
+        high = bounds[idx + 1] + (tolerance if idx == len(bounds) - 2 else 0.0)
+        if low <= val <= high:
+            return idx
+    return None
+
+
+def _line_is_rtl(line: Sequence[OcrToken]) -> bool:
+    """Return True when a cell line is dominated by RTL (Hebrew/Arabic) characters."""
+    rtl_chars = 0
+    ltr_chars = 0
+    for tok in line:
+        for ch in tok.text:
+            bidi = unicodedata.bidirectional(ch)
+            if bidi in ("R", "AL"):
+                rtl_chars += 1
+            elif bidi == "L":
+                ltr_chars += 1
+    return rtl_chars > 0 and rtl_chars >= ltr_chars
+
+
+def _join_cell_tokens(tokens: list[OcrToken], *, rtl: bool = False) -> str:
+    """Sort tokens inside a cell into reading order and join into clean cell text."""
+    if not tokens:
+        return ""
+    lines = _group_tokens_into_lines(tokens)
+    parts: list[str] = []
+    for ln in lines:
+        ordered = reversed(ln) if (rtl or _line_is_rtl(ln)) else ln
+        parts.append(" ".join(t.text for t in ordered))
+    return clean_cell_text(" ".join(parts))
+
+
+def _try_split_implicit_subrows(
+    row_cell_tokens: list[list[OcrToken]],
+    y_top: int,
+    y_bot: int,
+    col_bounds: tuple[int, ...],
+    page_w: int,
+    page_h: int,
+    *,
+    rtl: bool = False,
+) -> list[tuple[list[str], list[BoundingBox | None]]] | None:
+    """Split a tall bordered row band into implicit sub-rows when it holds stacked data records.
+
+    Distinguishes true unruled data bands (e.g. 5-row visual blocks in statistical tables)
+    from wrapped multi-line prose cells or wrapped 2-line column headers by requiring:
+    1. Most horizontal text lines span >= 45% of populated columns (rejects wrapped prose cells).
+    2. Either repeated structured data types (numeric/currency/date) across lines in a shared
+       column, OR >= 3 widely-spaced lines (rejects tightly-wrapped text headers).
+    """
+    num_cols = len(row_cell_tokens)
+    populated_cols = sum(1 for col_toks in row_cell_tokens if col_toks)
+    if populated_cols < 2:
+        return None
+
+    tagged: list[tuple[int, OcrToken]] = [
+        (col_idx, tok) for col_idx, col_toks in enumerate(row_cell_tokens) for tok in col_toks
+    ]
+    if len(tagged) < 4:
+        return None
+
+    all_toks = [t for _, t in tagged]
+    median_h = float(np.median([t.height for t in all_toks]))
+    # Tight vertical clustering preserves closely-spaced table rows inside a band.
+    y_lines = _group_tokens_into_lines(all_toks, y_tol_factor=0.45)
+    num_lines = len(y_lines)
+    if num_lines < 2:
+        return None
+
+    # Map each token id back to its column index.
+    tok_to_col: dict[int, int] = {id(tok): col_idx for col_idx, tok in tagged}
+    min_cols_per_line = max(2, math.ceil(0.45 * populated_cols))
+
+    line_col_maps: list[dict[int, list[OcrToken]]] = []
+    multi_col_line_count = 0
+    for line in y_lines:
+        col_map: dict[int, list[OcrToken]] = {}
+        for tok in line:
+            c_idx = tok_to_col[id(tok)]
+            col_map.setdefault(c_idx, []).append(tok)
+        line_col_maps.append(col_map)
+        if len(col_map) >= min_cols_per_line:
+            multi_col_line_count += 1
+
+    # Reject bands dominated by a single wrapped paragraph column (e.g. Comments column).
+    if multi_col_line_count < 2 or (multi_col_line_count / num_lines) < 0.75:
+        return None
+
+    # Check whether structured data values (numeric/currency/date) repeat vertically in the
+    # same column across most lines (strong signature of stacked data records vs. text headers).
+    structured_types = {"numeric", "currency", "date"}
+    has_repeated_structured_col = False
+    for c_idx in range(num_cols):
+        structured_lines = 0
+        for col_map in line_col_maps:
+            toks = col_map.get(c_idx)
+            if not toks:
+                continue
+            cell_txt = _join_cell_tokens(toks, rtl=rtl)
+            if classify_cell(cell_txt) in structured_types:
+                structured_lines += 1
+        if structured_lines >= 2 and (structured_lines / num_lines) >= 0.7:
+            has_repeated_structured_col = True
+            break
+
+    # Fallback for unruled all-text data bands: require >= 3 lines with clear inter-row gaps.
+    has_wide_text_gaps = False
+    if not has_repeated_structured_col and num_lines >= 3:
+        gaps = [
+            min(t.y1 for t in y_lines[i + 1]) - max(t.y2 for t in y_lines[i])
+            for i in range(num_lines - 1)
+        ]
+        if gaps and min(gaps) >= 0.65 * median_h:
+            has_wide_text_gaps = True
+
+    if not has_repeated_structured_col and not has_wide_text_gaps:
+        return None
+
+    # Compute clean monotonic vertical bounds for each implicit sub-row.
+    line_y_ranges = [(min(t.y1 for t in ln), max(t.y2 for t in ln)) for ln in y_lines]
+    sub_y_bounds = [y_top]
+    for i in range(num_lines - 1):
+        mid_y = round(0.5 * (line_y_ranges[i][1] + line_y_ranges[i + 1][0]))
+        sub_y_bounds.append(max(sub_y_bounds[-1], min(y_bot, mid_y)))
+    sub_y_bounds.append(max(sub_y_bounds[-1], y_bot))
+
+    expanded: list[tuple[list[str], list[BoundingBox | None]]] = []
+    for k, col_map in enumerate(line_col_maps):
+        sy1, sy2 = sub_y_bounds[k], sub_y_bounds[k + 1]
+        sub_row = [_join_cell_tokens(col_map.get(c, []), rtl=rtl) for c in range(num_cols)]
+        sub_boxes: list[BoundingBox | None] = [
+            BoundingBox.from_pixels(col_bounds[c], sy1, col_bounds[c + 1], sy2, page_w, page_h)
+            for c in range(num_cols)
+        ]
+        if any(sub_row):
+            expanded.append((sub_row, sub_boxes))
+
+    return expanded if len(expanded) >= 2 else None
+
+
+def map_tokens_to_table(
+    grid: DetectedGrid,
+    tokens: list[OcrToken],
+    page: PageImage,
+    *,
+    table_index: int,
+    backend_name: str,
+    min_confidence: float = 0.4,
+    implicit_rows: bool = True,
+    rtl: bool = False,
+) -> ExtractedTable | None:
+    """Populate a DetectedGrid's cells from full-page OCR tokens."""
+    cell_tokens: list[list[list[OcrToken]]] = [
+        [[] for _ in range(grid.num_cols)] for _ in range(grid.num_rows)
+    ]
+    matched_confs: list[float] = []
+
+    for tok in tokens:
+        if tok.confidence < min_confidence:
+            continue
+        if not _token_inside_grid(tok, grid, margin=6.0):
+            continue
+        row_idx = _find_cell_index(tok.cy, grid.row_bounds, tolerance=6.0)
+        col_idx = _find_cell_index(tok.cx, grid.col_bounds, tolerance=6.0)
+        if row_idx is not None and col_idx is not None:
+            cell_tokens[row_idx][col_idx].append(tok)
+            matched_confs.append(tok.confidence)
+
+    # Index horizontal merges by original grid row so row numbers stay aligned after splitting.
+    merges_by_orig_row: dict[int, list[tuple[int, int]]] = {}
+    for orig_r, c_start, c_end in grid.horizontal_merges:
+        merges_by_orig_row.setdefault(orig_r, []).append((c_start, c_end))
+
+    rows: list[list[str]] = []
+    cell_bboxes: list[list[BoundingBox | None]] = []
+    remapped_merges: list[tuple[int, int, int]] = []
+
+    for r in range(grid.num_rows):
+        y1, y2 = grid.row_bounds[r], grid.row_bounds[r + 1]
+        row_merges = merges_by_orig_row.get(r, [])
+
+        # Consolidate tokens that belong to a horizontally merged cell (e.g. spanning header
+        # text that straddles multiple sub-columns) into the leftmost column of the span.
+        if row_merges:
+            for c_start, c_end in row_merges:
+                merged_toks: list[OcrToken] = []
+                for c in range(c_start, min(c_end, grid.num_cols)):
+                    merged_toks.extend(cell_tokens[r][c])
+                    cell_tokens[r][c] = []
+                if merged_toks:
+                    cell_tokens[r][c_start] = merged_toks
+
+        # Optionally split tall unruled data bands (e.g. 5-row visual blocks) into sub-rows,
+        # skipping rows that have horizontal merges (banners / spanning headers).
+        subrows = None
+        if implicit_rows and not grid.is_borderless and not row_merges:
+            subrows = _try_split_implicit_subrows(
+                cell_tokens[r],
+                y1,
+                y2,
+                grid.col_bounds,
+                page.width,
+                page.height,
+                rtl=rtl,
+            )
+
+        if subrows is not None:
+            for sub_vals, sub_boxes in subrows:
+                rows.append(sub_vals)
+                cell_bboxes.append(sub_boxes)
+        else:
+            new_row_idx = len(rows)
+            row_vals = [_join_cell_tokens(cell_tokens[r][c], rtl=rtl) for c in range(grid.num_cols)]
+            row_boxes: list[BoundingBox | None] = [
+                BoundingBox.from_pixels(
+                    grid.col_bounds[c], y1, grid.col_bounds[c + 1], y2, page.width, page.height
+                )
+                for c in range(grid.num_cols)
+            ]
+            rows.append(row_vals)
+            cell_bboxes.append(row_boxes)
+            for c_start, c_end in row_merges:
+                remapped_merges.append((new_row_idx, c_start, c_end))
+
+    if not any(cell for row in rows for cell in row):
+        return None
+
+    col_spans = compute_column_x_spans(cell_bboxes)
+    table_bbox = BoundingBox.from_pixels(
+        grid.x1, grid.y1, grid.x2, grid.y2, page.width, page.height
+    )
+    avg_conf = (sum(matched_confs) / len(matched_confs)) if matched_confs else None
+
+    return ExtractedTable(
+        page_number=page.page_number,
+        image_index=page.image_index,
+        table_index_on_page=table_index,
+        rows=rows,
+        bbox=table_bbox,
+        cell_bboxes=cell_bboxes,
+        column_x_spans=col_spans,
+        horizontal_merges=remapped_merges or None,
+        backend=backend_name,
+        confidence=round(avg_conf, 4) if avg_conf is not None else None,
+    )

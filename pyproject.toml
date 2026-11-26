@@ -1,0 +1,106 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pdf-to-csv-table-extractor"
+version = "1.0.0"
+description = "100% local extraction of tables from PDFs and images into schema-matched CSVs or Pythonic formats using native OpenCV + RapidOCR, pluggable language packs, and CPU/CUDA/ROCm acceleration."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "Vitali Mogilevsky" }]
+keywords = [
+    "pdf",
+    "csv",
+    "table-extraction",
+    "opencv",
+    "ocr",
+    "scanned-pdf",
+    "image-to-csv",
+    "rapidocr",
+    "cuda",
+    "rocm",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Image Recognition",
+    "Topic :: Utilities",
+    "Typing :: Typed",
+]
+dependencies = [
+    "numpy>=1.26.0",
+    "onnxruntime>=1.18.0",
+    "opencv-python-headless>=4.9.0",
+    "pillow>=10.0.0",
+    "pypdfium2>=4.30.0",
+    "rapidfuzz>=3.6.0",
+    "rapidocr>=3.10.0",
+    "rich>=13.7.0",
+    "typer>=0.19.0",
+]
+
+[project.optional-dependencies]
+# Optional RTL text shaping for Arabic, Persian, and Urdu (`--lang ar|fa|ur`).
+# Kept optional because `python-bidi` is LGPL-licensed while core dependencies are permissive.
+rtl = [
+    "python-bidi>=0.6.0,<1.0",
+]
+dev = [
+    "mypy>=1.10.0",
+    "pytest>=8.0.0",
+    "pytest-cov>=5.0.0",
+    "ruff>=0.6.0",
+]
+
+[project.scripts]
+pdf2csv-tables = "pdf_table_extractor.cli:main"
+pdf-table-extractor = "pdf_table_extractor.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/vitali84/pdf-to-csv-table-extactor"
+Repository = "https://github.com/vitali84/pdf-to-csv-table-extactor"
+Issues = "https://github.com/vitali84/pdf-to-csv-table-extactor/issues"
+Changelog = "https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/CHANGELOG.md"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pdf_table_extractor"]
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "/src",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+    "/pyproject.toml",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "W"]
+ignore = ["B008"]
+
+[tool.mypy]
+python_version = "3.11"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+ignore_missing_imports = true
+mypy_path = "src"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

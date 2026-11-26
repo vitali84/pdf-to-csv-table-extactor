@@ -1,0 +1,530 @@
+"""Core data models and configuration for pdf-to-csv-table-extractor."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, overload
+
+if TYPE_CHECKING:
+    from PIL import Image
+
+PdfMode = Literal["render", "embedded"]
+PageSourceMode = Literal["render", "embedded", "image"]
+TextSourceMode = Literal["auto", "ocr", "native"]
+MergeMode = Literal["schema", "none", "all"]
+DeviceMode = Literal["auto", "cpu", "cuda", "rocm"]
+ColumnType = Literal["empty", "numeric", "currency", "date", "text", "mixed"]
+MatchReason = Literal["initial", "header_match", "continuation", "forced_all"]
+
+
+@dataclass(frozen=True, slots=True)
+class OcrToken:
+    """Single text token (from RapidOCR or native PDF text layer) with pixel bounding box."""
+
+    text: str
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    confidence: float = 1.0
+
+    @property
+    def cx(self) -> float:
+        return 0.5 * (self.x1 + self.x2)
+
+    @property
+    def cy(self) -> float:
+        return 0.5 * (self.y1 + self.y2)
+
+    @property
+    def width(self) -> float:
+        return max(1.0, self.x2 - self.x1)
+
+    @property
+    def height(self) -> float:
+        return max(1.0, self.y2 - self.y1)
+
+
+@dataclass(frozen=True, slots=True)
+class BoundingBox:
+    """Normalized bounding box in [0.0, 1.0] coordinates relative to page dimensions."""
+
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+
+    @property
+    def width(self) -> float:
+        return max(0.0, self.x2 - self.x1)
+
+    @property
+    def height(self) -> float:
+        return max(0.0, self.y2 - self.y1)
+
+    @property
+    def area(self) -> float:
+        return self.width * self.height
+
+    def to_pixels(self, image_width: int, image_height: int) -> tuple[int, int, int, int]:
+        """Convert normalized coordinates back to integer pixel bounds."""
+        return (
+            max(0, min(image_width, round(self.x1 * image_width))),
+            max(0, min(image_height, round(self.y1 * image_height))),
+            max(0, min(image_width, round(self.x2 * image_width))),
+            max(0, min(image_height, round(self.y2 * image_height))),
+        )
+
+    @classmethod
+    def from_pixels(
+        cls,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        image_width: int,
+        image_height: int,
+    ) -> BoundingBox:
+        """Create a normalized bounding box from pixel coordinates."""
+        w = max(1, image_width)
+        h = max(1, image_height)
+        return cls(
+            x1=max(0.0, min(1.0, x1 / w)),
+            y1=max(0.0, min(1.0, y1 / h)),
+            x2=max(0.0, min(1.0, x2 / w)),
+            y2=max(0.0, min(1.0, y2 / h)),
+        )
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "x1": round(self.x1, 4),
+            "y1": round(self.y1, 4),
+            "x2": round(self.x2, 4),
+            "y2": round(self.y2, 4),
+        }
+
+
+@dataclass(slots=True)
+class PageImage:
+    """Single raster image extracted or rendered from a PDF page."""
+
+    page_number: int
+    image_index: int
+    image: Image.Image
+    width: int
+    height: int
+    source_mode: PageSourceMode
+    skew_angle: float = 0.0
+    native_tokens: tuple[OcrToken, ...] | None = None
+    has_native_text: bool = False
+    has_raster_scan: bool = False
+
+
+@dataclass(slots=True)
+class ExtractedTable:
+    """Raw table extracted from one page image by an extraction backend."""
+
+    page_number: int
+    table_index_on_page: int
+    rows: list[list[str]]
+    bbox: BoundingBox | None = None
+    cell_bboxes: list[list[BoundingBox | None]] | None = None
+    column_x_spans: list[tuple[float, float]] | None = None
+    horizontal_merges: list[tuple[int, int, int]] | None = None
+    backend: str = "opencv"
+    confidence: float | None = None
+    title: str | None = None
+    image_index: int = 0
+
+    @property
+    def num_rows(self) -> int:
+        return len(self.rows)
+
+    @property
+    def num_columns(self) -> int:
+        return max((len(row) for row in self.rows), default=0)
+
+    @property
+    def is_empty(self) -> bool:
+        return not any(cell.strip() for row in self.rows for cell in row)
+
+
+@dataclass(frozen=True, slots=True)
+class TableSchema:
+    """Detected schema signature of a logical table."""
+
+    has_header: bool
+    headers: tuple[str, ...]
+    normalized_headers: tuple[str, ...]
+    num_columns: int
+    column_types: tuple[ColumnType, ...]
+    column_x_spans: tuple[tuple[float, float], ...] | None = None
+    title: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "has_header": self.has_header,
+            "headers": list(self.headers),
+            "normalized_headers": list(self.normalized_headers),
+            "num_columns": self.num_columns,
+            "column_types": list(self.column_types),
+        }
+        if self.title is not None:
+            data["title"] = self.title
+        if self.column_x_spans is not None:
+            data["column_x_spans"] = [
+                [round(span[0], 4), round(span[1], 4)] for span in self.column_x_spans
+            ]
+        return data
+
+
+@dataclass(frozen=True, slots=True)
+class TableSourceRef:
+    """Provenance record linking a logical group back to a detected table on a page."""
+
+    page_number: int
+    table_index_on_page: int
+    bbox: BoundingBox | None
+    row_count: int
+    header_deduplicated: bool = False
+    matched_as: MatchReason = "initial"
+    image_index: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "page_number": self.page_number,
+            "image_index": self.image_index,
+            "table_index_on_page": self.table_index_on_page,
+            "bbox": self.bbox.to_dict() if self.bbox else None,
+            "row_count": self.row_count,
+            "header_deduplicated": self.header_deduplicated,
+            "matched_as": self.matched_as,
+        }
+
+
+def _unique_column_names(headers: tuple[str, ...], num_columns: int) -> list[str]:
+    """Build unique, non-empty column names suitable for dict keys and DataFrame columns."""
+    raw = [
+        headers[i].strip() if i < len(headers) and headers[i].strip() else f"col_{i + 1}"
+        for i in range(num_columns)
+    ]
+    seen: dict[str, int] = {}
+    unique: list[str] = []
+    for name in raw:
+        count = seen.get(name, 0) + 1
+        seen[name] = count
+        unique.append(name if count == 1 else f"{name}_{count}")
+    return unique
+
+
+@dataclass(slots=True)
+class TableGroup:
+    """Logical table formed by merging one or more schema-compatible extracted tables."""
+
+    group_id: int
+    slug: str
+    schema: TableSchema
+    rows: list[list[str]] = field(default_factory=list)
+    sources: list[TableSourceRef] = field(default_factory=list)
+
+    @property
+    def headers(self) -> tuple[str, ...]:
+        """Detected headers (or synthetic `col_1..col_N` names when headerless)."""
+        return self.schema.headers
+
+    @property
+    def column_names(self) -> list[str]:
+        """Unique non-empty column names safe for dict keys and DataFrames."""
+        return _unique_column_names(self.schema.headers, self.schema.num_columns)
+
+    @property
+    def title(self) -> str | None:
+        """Optional banner/table title extracted from the document."""
+        return self.schema.title
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __iter__(self) -> Iterator[dict[str, str]]:
+        return iter(self.to_records())
+
+    def csv_rows(self) -> list[list[str]]:
+        """All rows ready for CSV serialization, including detected header when present."""
+        if self.schema.has_header:
+            return [list(self.schema.headers), *self.rows]
+        return [list(r) for r in self.rows]
+
+    def to_rows(self, *, include_header: bool = True) -> list[list[str]]:
+        """Return rows as a 2D list of strings."""
+        if include_header:
+            return self.csv_rows()
+        return [list(r) for r in self.rows]
+
+    def to_records(self) -> list[dict[str, str]]:
+        """Return rows as a list of `{column_name: value}` dicts (like `csv.DictReader`)."""
+        cols = self.column_names
+        records: list[dict[str, str]] = []
+        for row in self.rows:
+            padded = row + [""] * max(0, len(cols) - len(row))
+            records.append(dict(zip(cols, padded[: len(cols)], strict=True)))
+        return records
+
+    def to_columns(self) -> dict[str, list[str]]:
+        """Return a column-oriented `{column_name: [values...]}` dictionary."""
+        cols = self.column_names
+        data: dict[str, list[str]] = {c: [] for c in cols}
+        for row in self.rows:
+            for idx, col in enumerate(cols):
+                data[col].append(row[idx] if idx < len(row) else "")
+        return data
+
+    def to_csv_string(self, *, utf8_bom: bool = False) -> str:
+        """Serialize this logical table group to an in-memory RFC 4180 CSV string."""
+        from pdf_table_extractor.exporter import render_group_csv_text
+
+        return render_group_csv_text(self, utf8_bom=utf8_bom)
+
+    def to_json(self, *, indent: int | None = None) -> str:
+        """Serialize table records as a UTF-8 JSON array of objects."""
+        return json.dumps(self.to_records(), indent=indent, ensure_ascii=False)
+
+    def to_markdown(self) -> str:
+        """Render this table as a GitHub-Flavored Markdown table string."""
+        cols = list(self.schema.headers)
+        if not cols:
+            return ""
+
+        def _esc(val: str) -> str:
+            return (
+                val.replace("|", "\\|").replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+            )
+
+        lines: list[str] = []
+        if self.schema.title:
+            lines.append(f"### {self.schema.title}")
+            lines.append("")
+        lines.append("| " + " | ".join(_esc(c) for c in cols) + " |")
+        lines.append("| " + " | ".join("---" for _ in cols) + " |")
+        for row in self.rows:
+            padded = row + [""] * max(0, len(cols) - len(row))
+            lines.append("| " + " | ".join(_esc(v) for v in padded[: len(cols)]) + " |")
+        return "\n".join(lines)
+
+    def to_dataframe(self) -> Any:
+        """Convert this table into a `pandas.DataFrame` (requires optional `pandas`)."""
+        try:
+            import pandas as pd
+        except ImportError as exc:
+            raise ImportError(
+                "Converting to a DataFrame requires `pandas`. Install it with: pip install pandas"
+            ) from exc
+        return pd.DataFrame(self.to_columns())
+
+    def to_polars(self) -> Any:
+        """Convert this table into a `polars.DataFrame` (requires optional `polars`)."""
+        try:
+            import polars as pl
+        except ImportError as exc:
+            raise ImportError(
+                "Converting to a Polars DataFrame requires `polars`. "
+                "Install it with: pip install polars"
+            ) from exc
+        return pl.DataFrame(self.to_columns())
+
+    @property
+    def page_numbers(self) -> list[int]:
+        return sorted({src.page_number for src in self.sources})
+
+    def to_csv(self, path: str | Path, *, utf8_bom: bool = False) -> Path:
+        """Write this logical table group to a CSV file."""
+        from pdf_table_extractor.exporter import write_group_csv
+
+        return write_group_csv(self, Path(path), utf8_bom=utf8_bom)
+
+    def to_dict(self, csv_filename: str | None = None) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "group_id": self.group_id,
+            "slug": self.slug,
+            "schema": self.schema.to_dict(),
+            "data_row_count": len(self.rows),
+            "total_csv_rows": len(self.rows) + (1 if self.schema.has_header else 0),
+            "pages": self.page_numbers,
+            "sources": [src.to_dict() for src in self.sources],
+        }
+        if csv_filename is not None:
+            data["csv_file"] = csv_filename
+        return data
+
+
+@dataclass(slots=True)
+class ExtractionConfig:
+    """Configuration options controlling the full PDF-to-CSV extraction pipeline."""
+
+    backend: str = "opencv"
+    pdf_mode: PdfMode = "render"
+    fallback_render: bool = True
+    text_source: TextSourceMode = "auto"
+    dpi: int = 250
+    pages: str | None = None
+    deskew: bool = True
+    denoise: bool = False
+    borderless_tables: bool = True
+    implicit_rows: bool = True
+    min_confidence: int = 40
+    ocr_lang: str = "en"
+    lang_dir: Path | None = None
+    merge: MergeMode = "schema"
+    deduplicate_headers: bool = True
+    header_similarity: float = 0.85
+    min_column_similarity: float = 0.65
+    continuation_x_iou: float = 0.65
+    device: DeviceMode = "auto"
+    gpu_id: int = 0
+    strict_device: bool = False
+    workers: int = 0
+    utf8_bom: bool = False
+    debug_dir: Path | None = None
+
+
+@dataclass(slots=True)
+class ExtractionResult:
+    """Complete result returned by `extract_pdf_tables`."""
+
+    source_pdf: Path
+    backend: str
+    resolved_device: Literal["cpu", "cuda", "rocm"]
+    execution_provider: str
+    total_pages: int
+    processed_pages: list[int]
+    raw_tables: list[ExtractedTable]
+    groups: list[TableGroup]
+    warnings: list[str] = field(default_factory=list)
+    debug_images: list[Path] = field(default_factory=list)
+    default_utf8_bom: bool = False
+    native_text_pages: int = 0
+    ocr_pages: int = 0
+
+    @property
+    def source(self) -> Path:
+        """Path label for the processed input (PDF file, image file, or image directory)."""
+        return self.source_pdf
+
+    @property
+    def tables(self) -> list[TableGroup]:
+        """Pythonic alias for `groups` (all extracted logical tables)."""
+        return self.groups
+
+    def __len__(self) -> int:
+        return len(self.groups)
+
+    def __iter__(self) -> Iterator[TableGroup]:
+        return iter(self.groups)
+
+    @overload
+    def __getitem__(self, key: int) -> TableGroup: ...
+
+    @overload
+    def __getitem__(self, key: slice) -> list[TableGroup]: ...
+
+    @overload
+    def __getitem__(self, key: str) -> TableGroup: ...
+
+    def __getitem__(self, key: int | slice | str) -> TableGroup | list[TableGroup]:
+        if isinstance(key, (int, slice)):
+            return self.groups[key]
+        if isinstance(key, str):
+            for group in self.groups:
+                if group.slug == key:
+                    return group
+            raise KeyError(f"No table group with slug {key!r}")
+        raise TypeError(
+            f"ExtractionResult indices must be int, slice, or str, not {type(key).__name__}"
+        )
+
+    def to_records(self) -> dict[str, list[dict[str, str]]]:
+        """Return `{table_slug: list[dict[str, str]]}` for every logical table."""
+        return {group.slug: group.to_records() for group in self.groups}
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a complete Python dict representation including metadata and table records."""
+        return {
+            "source_pdf": str(self.source_pdf),
+            "backend": self.backend,
+            "resolved_device": self.resolved_device,
+            "execution_provider": self.execution_provider,
+            "total_pages": self.total_pages,
+            "processed_pages": list(self.processed_pages),
+            "native_text_pages": self.native_text_pages,
+            "ocr_pages": self.ocr_pages,
+            "warnings": list(self.warnings),
+            "tables": [
+                {
+                    **group.to_dict(),
+                    "records": group.to_records(),
+                }
+                for group in self.groups
+            ],
+        }
+
+    def to_json(self, *, indent: int | None = 2) -> str:
+        """Serialize the complete extraction result (metadata + records) as JSON."""
+        return json.dumps(self.to_dict(), indent=indent, ensure_ascii=False)
+
+    def to_dataframes(self) -> dict[str, Any]:
+        """Return `{table_slug: pandas.DataFrame}` for all logical tables (requires `pandas`)."""
+        return {group.slug: group.to_dataframe() for group in self.groups}
+
+    def to_polars(self) -> dict[str, Any]:
+        """Return `{table_slug: polars.DataFrame}` for all logical tables (requires `polars`)."""
+        return {group.slug: group.to_polars() for group in self.groups}
+
+    def to_markdown(self) -> str:
+        """Render all extracted tables as Markdown sections (useful for reports & LLM/RAG)."""
+        sections: list[str] = []
+        for group in self.groups:
+            header = f"## {group.slug} (pages {', '.join(str(p) for p in group.page_numbers)})"
+            sections.append(f"{header}\n\n{group.to_markdown()}")
+        return "\n\n".join(sections)
+
+    def export_csvs(
+        self,
+        output_dir: str | Path,
+        *,
+        write_manifest: bool = True,
+        utf8_bom: bool | None = None,
+        stem_override: str | None = None,
+    ) -> dict[str, Any]:
+        """Export all grouped tables to CSV files (and optional manifest.json)."""
+        from pdf_table_extractor.exporter import export_result
+
+        use_bom = self.default_utf8_bom if utf8_bom is None else utf8_bom
+        return export_result(
+            self,
+            Path(output_dir),
+            write_manifest=write_manifest,
+            utf8_bom=use_bom,
+            stem_override=stem_override,
+        )
+
+    def export_zip(
+        self,
+        zip_path: str | Path,
+        *,
+        include_manifest: bool = True,
+        utf8_bom: bool | None = None,
+        stem_override: str | None = None,
+    ) -> Path:
+        """Bundle all exported CSVs (and optional manifest.json) into a ZIP archive."""
+        from pdf_table_extractor.exporter import export_result_zip
+
+        use_bom = self.default_utf8_bom if utf8_bom is None else utf8_bom
+        return export_result_zip(
+            self,
+            Path(zip_path),
+            include_manifest=include_manifest,
+            utf8_bom=use_bom,
+            stem_override=stem_override,
+        )

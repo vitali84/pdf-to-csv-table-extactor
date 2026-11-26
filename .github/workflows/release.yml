@@ -1,0 +1,110 @@
+name: Release to PyPI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Publish target"
+        required: true
+        default: "testpypi"
+        type: choice
+        options:
+          - testpypi
+          - pypi
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & verify distributions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14"
+
+      - name: Verify git tag matches pyproject.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          uv run python -c '
+          import os, tomllib
+          with open("pyproject.toml", "rb") as f:
+              pkg_ver = tomllib.load(f)["project"]["version"]
+          tag_ver = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          assert pkg_ver == tag_ver, f"Tag v{tag_ver} != pyproject.toml version {pkg_ver}"
+          print(f"Verified release tag v{tag_ver} matches pyproject.toml")
+          '
+
+      - name: Run lint, strict mypy, and full test suite
+        run: |
+          uv sync --extra dev
+          uv run ruff check .
+          uv run ruff format --check .
+          uv run mypy --strict src
+          uv run mypy tests
+          uv run pytest
+
+      - name: Build and validate wheel + sdist
+        run: |
+          uv build
+          uv run --with twine twine check --strict dist/*
+
+      - name: Smoke-test installing built wheel and sdist
+        run: |
+          uv venv /tmp/smoke_whl
+          uv pip install --python /tmp/smoke_whl/bin/python dist/*.whl
+          /tmp/smoke_whl/bin/pdf2csv-tables --version
+          /tmp/smoke_whl/bin/pdf2csv-tables doctor
+          /tmp/smoke_whl/bin/python -c "import pdf_table_extractor; assert pdf_table_extractor.__version__"
+
+          uv venv /tmp/smoke_sdist
+          uv pip install --python /tmp/smoke_sdist/bin/python dist/*.tar.gz
+          /tmp/smoke_sdist/bin/pdf2csv-tables --version
+          /tmp/smoke_sdist/bin/pdf2csv-tables doctor
+          /tmp/smoke_sdist/bin/python -c "import pdf_table_extractor; assert pdf_table_extractor.__version__"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish-testpypi:
+    name: Publish to TestPyPI
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/pdf-to-csv-table-extractor
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/pdf-to-csv-table-extractor
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
