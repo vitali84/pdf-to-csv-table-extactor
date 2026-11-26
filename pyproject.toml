@@ -9,7 +9,7 @@ description = "100% local extraction of tables from PDFs and images into schema-
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.15"
 authors = [{ name = "Vitali Mogilevsky" }]
 keywords = [
     "pdf",
@@ -65,6 +65,7 @@ dev = [
 [project.scripts]
 pdf2csv-tables = "pdf_table_extractor.cli:main"
 pdf-table-extractor = "pdf_table_extractor.cli:main"
+pdf-to-csv-table-extractor = "pdf_table_extractor.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/vitali84/pdf-to-csv-table-extactor"
