@@ -1,5 +1,12 @@
 # PDF & Image to CSV Table Extractor
 
+[![PyPI version](https://img.shields.io/pypi/v/pdf-to-csv-table-extractor)](https://pypi.org/project/pdf-to-csv-table-extractor/)
+[![Python versions](https://img.shields.io/pypi/pyversions/pdf-to-csv-table-extractor)](https://pypi.org/project/pdf-to-csv-table-extractor/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/LICENSE)
+[![CI](https://github.com/vitali84/pdf-to-csv-table-extactor/actions/workflows/ci.yml/badge.svg)](https://github.com/vitali84/pdf-to-csv-table-extactor/actions/workflows/ci.yml)
+[![PyPI Downloads](https://img.shields.io/pypi/dm/pdf-to-csv-table-extractor)](https://pypistats.org/packages/pdf-to-csv-table-extractor)
+[![PyPkgScore](https://pypkgscore.com/badge/pdf-to-csv-table-extractor.svg)](https://pypkgscore.com/p/pdf-to-csv-table-extractor/)
+
 **100% local, private, zero-config** table extraction powered by a **native OpenCV multi-table engine + PDFium native text fast path + RapidOCR** — extracts **all tables from PDFs, single/multiple images, or folders of images** and automatically groups tables with matching columns into **separate, schema-matched CSV files** or Pythonic data structures, with automatic native-text vs. OCR routing, multi-core CPU parallelism, pluggable/installable RapidOCR language packs, repeated-header & headerless-continuation merging, stacked header flattening, implicit sub-row splitting, headless visual debugging, and **CPU / NVIDIA CUDA / AMD ROCm** acceleration.
 
 > **100% Local & Private:** Everything runs entirely on your own machine — no cloud services, no external API keys, no telemetry, and no documents ever leave your environment. Once language models are cached (or pre-installed via `pdf2csv-tables languages install`), extraction works completely **offline / air-gapped**.

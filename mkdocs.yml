@@ -1,0 +1,39 @@
+site_name: PDF & Image to CSV Table Extractor
+site_description: 100% local extraction of tables from PDFs and images into schema-matched CSVs or Pythonic formats using native OpenCV + RapidOCR.
+site_url: https://pdf-to-csv-table-extractor.readthedocs.io/
+repo_url: https://github.com/vitali84/pdf-to-csv-table-extactor
+repo_name: vitali84/pdf-to-csv-table-extactor
+
+theme:
+  name: material
+  palette:
+    - scheme: default
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - scheme: slate
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - content.code.copy
+    - navigation.sections
+    - navigation.top
+
+markdown_extensions:
+  - admonition
+  - tables
+  - fenced_code
+  - toc:
+      permalink: true
+
+nav:
+  - Overview: index.md
+  - CLI Usage: cli.md
+  - Python API: api.md
+  - Languages & GPU: languages-gpu.md
+  - Changelog: changelog.md

@@ -29,5 +29,6 @@ htmlcov/
 # Generated outputs
 debug_out/
 output/
+site/
 benchmarks/results.json
 *.tmp

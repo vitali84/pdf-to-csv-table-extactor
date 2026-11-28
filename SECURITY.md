@@ -1,0 +1,37 @@
+# Security Policy
+
+## Supported Versions
+
+Security fixes are provided for the latest minor release on the current major version line:
+
+| Version | Supported |
+| :--- | :---: |
+| `1.x` | :white_check_mark: |
+| Legacy `pdf-to-csv-cv.py` script (`< 1.0`) | :x: |
+
+## Reporting a Vulnerability
+
+Please **do not** report security vulnerabilities through public GitHub issues.
+
+Instead, report them privately using GitHub Security Advisories:
+
+- **Private Advisory:** https://github.com/vitali84/pdf-to-csv-table-extactor/security/advisories/new
+
+Please include:
+- A clear description of the vulnerability and its potential impact.
+- Minimal reproduction steps or a sample input (redacted if sensitive).
+- Affected package version, Python version, OS, and execution mode (`auto`, `ocr`, `native`, or custom language pack).
+
+### What to Expect
+
+- **Acknowledgment:** Within 3 business days.
+- **Triage & Fix:** Confirmed vulnerabilities are prioritized and patched in a new PyPI release published via OIDC Trusted Publishing (PEP 740).
+- **Disclosure:** Coordinated disclosure once a fix is released on PyPI.
+
+## Security Model & Hardening
+
+`pdf-to-csv-table-extractor` is designed for **100% local, offline document processing**:
+
+- **No telemetry or external API calls:** Documents never leave your machine. Network access occurs only when downloading RapidOCR ONNX models on first run or explicitly via `pdf2csv-tables languages install`.
+- **Untrusted language pack protections:** Installing `.zip` or folder language packs enforces Zip-Slip path containment, rejects POSIX symlinks, validates `language.json` relative paths (`strict_base_dir=True`), validates pack codes and `LangRec` names, and performs atomic directory swaps.
+- **Supply chain integrity:** PyPI distributions are built and published directly from GitHub Actions using PyPI Trusted Publishing (OIDC) with PEP 740 attestations.
