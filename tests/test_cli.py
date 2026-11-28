@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from pdf_table_extractor import __version__
 from pdf_table_extractor.cli import app
 from pdf_table_extractor.hardware import CPU_EP, HardwareReport
 from tests.conftest import SAMPLES_DIR, render_table_page_image
@@ -18,7 +19,7 @@ runner = CliRunner()
 def test_cli_version_and_doctor() -> None:
     ver_res = runner.invoke(app, ["--version"])
     assert ver_res.exit_code == 0
-    assert "1.0.0" in ver_res.stdout
+    assert __version__ in ver_res.stdout
 
     doc_res = runner.invoke(app, ["doctor"])
     assert doc_res.exit_code == 0
