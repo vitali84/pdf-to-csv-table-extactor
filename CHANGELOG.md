@@ -2,6 +2,12 @@
 
 All notable changes to `pdf-to-csv-table-extractor` will be documented in this file.
 
+## [1.0.2] - 2026-11-28
+
+### Added & Improved
+- **50 popular built-in OCR languages + script aliases:** Expanded `_BUILTIN_PACKS` from 39 to **50 popular languages** across the 15 RapidOCR script packs (adding Indonesian `id`, Swahili `sw`, Tagalog/Filipino `tl`, Malay `ms`, Uzbek `uz`, Azerbaijani `az`, Afrikaans `af`, Catalan `ca`, Croatian `hr`, Marathi `mr`, and Nepali `ne`) while keeping ~40 additional regional RapidOCR codes mapped as silent aliases on `latin`, `cyrillic`, `ar`, and `devanagari`.
+- **Documentation & package metadata:** Added prominent [TableCSV.com](https://tablecsv.com) web demo links, guide navigation, and expanded PyPI project URLs (`Live Web App`, `Commercial API`).
+
 ## [1.0.1] - 2026-11-28
 
 ### Security & Hardening
