@@ -42,6 +42,20 @@
 
 ---
 
+## How It Compares
+
+| Capability | `pdf-to-csv-table-extractor` | Camelot | Tabula-py | pdfplumber | Docling |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Zero external OS binaries** *(no Java / Ghostscript / Tesseract / Poppler)* | **Yes** | No *(Ghostscript)* | No *(Java JVM)* | **Yes** | **Yes** |
+| **Digital PDFs (fast native text layer)** | **Yes** *(0.95 s / 16p)* | Yes | Yes | Yes | Yes |
+| **Scanned PDFs, tilted scans & image folders** | **Yes** *(auto-deskew + RapidOCR)* | No | No | No | Yes *(heavier DL models)* |
+| **Stamped / hybrid scans** *(vector text + tilted scan)* | **Yes** *(automatic fallback)* | No | No | No | Yes |
+| **Multi-page schema-matched CSV merging** *(repeated + headerless)* | **Yes** *(automatic)* | Manual | Manual | Manual | Manual |
+| **Lightweight install & CPU / CUDA / ROCm** | **Yes** *(ONNX Runtime / PyTorch)* | CPU | CPU | CPU | PyTorch / heavy |
+| **Outputs** | CSV, ZIP, JSON, Markdown, DataFrame, Polars | CSV, JSON, DataFrame | CSV, JSON, DataFrame | Lists / dicts | Markdown, JSON, DocTags |
+
+---
+
 ## Pipeline Overview
 
 ```text
