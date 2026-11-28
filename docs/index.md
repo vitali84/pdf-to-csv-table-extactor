@@ -7,6 +7,7 @@
 - **Multi-core CPU & GPU acceleration:** configurable `--workers` / `-j`, plus NVIDIA CUDA (`onnxruntime-gpu`) and AMD ROCm (PyTorch ROCm HIP / MIGraphX).
 - **Python 3.11–3.14** across Linux, macOS, and Windows (MIT License).
 - **Hosted Web App:** Try it directly in your browser at **[TableCSV.com](https://tablecsv.com)** (in-memory processing, zero install required).
+- **Commercial API & Enterprise Support:** Need a managed REST API, custom layouts, or high-volume support? Reach out via the **[TableCSV Contact Form](https://tablecsv.com/?topic=api#contact)**.
 
 ## Installation
 

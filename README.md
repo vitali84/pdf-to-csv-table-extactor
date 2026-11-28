@@ -12,6 +12,8 @@
 > **100% Local & Private:** Everything runs entirely on your own machine — no cloud services, no external API keys, no telemetry, and no documents ever leave your environment. Once language models are cached (or pre-installed via `pdf2csv-tables languages install`), extraction works completely **offline / air-gapped**.
 >
 > **Try it in your browser:** Want to test PDFs or scans without installing Python? Use the hosted web app at **[TableCSV.com](https://tablecsv.com)** (processed strictly in memory, powered by this library).
+>
+> **Commercial API, High-Volume & Enterprise Support:** Need managed REST API access, custom document layouts, or on-premise VPC support? Reach out via the **[TableCSV Contact Form](https://tablecsv.com/?topic=api#contact)**.
 
 ---
 
