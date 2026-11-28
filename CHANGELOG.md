@@ -2,6 +2,19 @@
 
 All notable changes to `pdf-to-csv-table-extractor` will be documented in this file.
 
+## [1.0.1] - 2026-11-28
+
+### Security & Hardening
+- **PDF & image resource bounds:** Added `max_pages`, `max_page_pixels` (100 MP default), and `max_total_pixels` guardrails in `ExtractionConfig` and `pdf_loader`, preflighting PDF `/MediaBox` dimensions and embedded XObject sizes before rendering, validating `72 <= dpi <= 600`, and wrapping `PdfiumError` / `DecompressionBombError` cleanly as `ValueError`.
+- **CSV formula injection guard (CWE-1236):** Added `formula_guard` (`"none" | "non_numeric" | "strict"`) across `ExtractionConfig`, `TableGroup.to_csv*`, `export_csvs`, `export_zip`, and CLI `--sanitize-formulas`.
+- **ReDoS & grid bounds fixes:** Replaced backtracking currency/numeric/date regexes in `schema.py` with linear-time single-space patterns and bounded out-of-range horizontal merges (`0 <= c1 < width`) in `normalize_table_grid`.
+- **Language pack safety:** Added thread-safe `_REGISTERED_PACKS_LOCK`, enforced `strict_base_dir=True` during `load_installed_languages` and plugin discovery, and added ZIP archive entry (`64` files) and uncompressed size (`512 MiB`) limits before extraction.
+
+### Fixed & Improved
+- Normalized Unicode whitespace (including non-breaking spaces `\u00a0`) in `preprocess.clean_cell_text`.
+- Fixed CLI batch filename stem collision deduplication, escaped Rich markup in `languages` table rendering, and unified backend/export error handling.
+- Added hosted web demo and commercial API links to [TableCSV.com](https://tablecsv.com) across docs and package metadata.
+
 ## [1.0.0] - 2026-11-26
 
 ### Added
