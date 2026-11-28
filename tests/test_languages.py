@@ -92,6 +92,35 @@ def test_rapidocr_language_resolution_and_valid_model_routes() -> None:
         model_key = route_to_model_key(TaskType.REC, ver, lang_rec, mtype)
         assert model_key, f"No RapidOCR model key found for {user_lang} -> {ver}/{mtype}"
 
+    # Every single built-in language pack (50 popular languages across 15 RapidOCR script models)
+    # must resolve with zero warnings to a valid downloadable RapidOCR model key.
+    from pdf_table_extractor.languages import _BUILTIN_PACKS, is_rtl_language
+
+    assert len(_BUILTIN_PACKS) == 50
+    for pack in _BUILTIN_PACKS:
+        resolved = resolve_rapidocr_config(pack.code)
+        assert resolved.warnings == (), (
+            f"Unexpected warning for built-in {pack.code}: {resolved.warnings}"
+        )
+        assert resolved.ocr_version is not None and resolved.model_type is not None
+        mkey = route_to_model_key(
+            TaskType.REC, resolved.ocr_version, resolved.lang_rec, resolved.model_type
+        )
+        assert mkey, f"No RapidOCR model key found for built-in {pack.code}"
+
+    # Verify newly added popular languages + silent script aliases resolve cleanly.
+    assert resolve_rapidocr_lang("id")[0] == LangRec.LATIN
+    assert resolve_rapidocr_lang("sw")[0] == LangRec.LATIN
+    assert resolve_rapidocr_lang("fil")[0] == LangRec.LATIN
+    assert resolve_rapidocr_lang("ms")[0] == LangRec.LATIN
+    assert resolve_rapidocr_lang("sk")[0] == LangRec.LATIN
+    assert resolve_rapidocr_lang("mn")[0] == LangRec.CYRILLIC
+    assert resolve_rapidocr_lang("mr")[0] == LangRec.DEVANAGARI
+    assert resolve_rapidocr_lang("ne")[0] == LangRec.DEVANAGARI
+    assert resolve_rapidocr_lang("sa")[0] == LangRec.DEVANAGARI
+    assert resolve_rapidocr_lang("ug")[0] == LangRec.ARABIC
+    assert is_rtl_language("ug") is True
+
     # Unknown language falls back safely to English with actionable `languages add` hint.
     unk_rec, unk_warns = resolve_rapidocr_lang("he")
     assert unk_rec == LangRec.EN

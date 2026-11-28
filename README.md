@@ -40,8 +40,8 @@
   - Fuzzy-matches column headers across pages (Unicode-safe for Latin, Cyrillic, Hebrew, Arabic, CJK; absorbs OCR typos like `Descriptlon` ↔ `Description`).
   - Matches headerless continuations via column count, normalized/table-relative column spans (even on margin-shifted duplex scans), and column data-type profiles.
   - Keeps tables with different headers in **separate CSV files** — even when they share the same column count.
-- **Pluggable & user-installable RapidOCR language packs:**
-  - Built-in support for English, European Latin (`de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`, `sv`, `da`, `fi`, `no`, `cs`, `hu`, `ro`, `tr`, `vi`, ...), Cyrillic (`ru`, `uk`, `bg`, `sr`, `be`), Arabic (`ar`, `fa`, `ur`), Chinese (`zh`, `zh_tw`), Japanese (`ja`), Korean (`ko`), Devanagari (`hi`), Thai (`th`), Greek (`el`), Tamil (`ta`), Telugu (`te`), and Kannada (`ka`).
+- **Pluggable & user-installable RapidOCR language packs (50 popular built-in languages + script aliases):**
+  - Built-in support for **50 popular languages** across 15 RapidOCR script packs: English, Global Latin (`es`, `fr`, `de`, `pt`, `it`, `nl`, `pl`, `tr`, `vi`, `id`, `ms`, `tl`, `sw`, `uz`, `az`, `af`, `ro`, `hu`, `cs`, `sv`, `da`, `fi`, `no`, `ca`, `hr`, plus `latin` aliases for other Latin scripts), Cyrillic (`ru`, `uk`, `sr`, `bg`, `be`, plus `cyrillic` aliases), East Slavic, Right-to-Left Arabic script (`ar`, `fa`, `ur`), Chinese (`zh`, `zh_tw`), Japanese (`ja`), Korean (`ko`), Devanagari (`hi`, `mr`, `ne`, plus `devanagari` aliases), Thai (`th`), Greek (`el`), Tamil (`ta`), Telugu (`te`), and Kannada (`ka`).
   - Manage offline/cached models (`languages list`, `languages install`, `languages remove`), add custom ONNX recognition models + character dictionaries (`languages add`, `.zip`/folder packs), or plug in Python packages via `entry_points` (`pdf_table_extractor.languages`).
 - **Hardware acceleration:** Automatic `--device auto|cpu|cuda|rocm` routing, `pdf2csv-tables doctor` diagnostics, and multi-target Docker images (`cpu`, `cuda`, `rocm`).
 
