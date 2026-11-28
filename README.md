@@ -1,6 +1,7 @@
 # PDF & Image to CSV Table Extractor
 
 [![PyPI version](https://img.shields.io/pypi/v/pdf-to-csv-table-extractor)](https://pypi.org/project/pdf-to-csv-table-extractor/)
+[![Live Web App: tablecsv.com](https://img.shields.io/badge/Live_Web_App-tablecsv.com-4f46e5)](https://tablecsv.com)
 [![Python versions](https://img.shields.io/pypi/pyversions/pdf-to-csv-table-extractor)](https://pypi.org/project/pdf-to-csv-table-extractor/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/LICENSE)
 [![CI](https://github.com/vitali84/pdf-to-csv-table-extactor/actions/workflows/ci.yml/badge.svg)](https://github.com/vitali84/pdf-to-csv-table-extactor/actions/workflows/ci.yml)

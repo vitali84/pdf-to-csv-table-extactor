@@ -69,7 +69,8 @@ pdf-to-csv-table-extractor = "pdf_table_extractor.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/vitali84/pdf-to-csv-table-extactor"
-Demo = "https://tablecsv.com"
+"Live Web App" = "https://tablecsv.com"
+"Commercial API" = "https://tablecsv.com/?topic=api#contact"
 Repository = "https://github.com/vitali84/pdf-to-csv-table-extactor"
 Issues = "https://github.com/vitali84/pdf-to-csv-table-extactor/issues"
 Changelog = "https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/CHANGELOG.md"
