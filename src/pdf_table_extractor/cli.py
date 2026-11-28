@@ -32,6 +32,7 @@ from pdf_table_extractor.languages import (
 from pdf_table_extractor.models import (
     DeviceMode,
     ExtractionConfig,
+    FormulaGuardMode,
     MergeMode,
     PdfMode,
     TextSourceMode,
@@ -312,6 +313,16 @@ def extract_command(
         bool,
         typer.Option("--utf8-bom", help="Include UTF-8 BOM in CSV files for Excel compatibility."),
     ] = False,
+    formula_guard: Annotated[
+        FormulaGuardMode,
+        typer.Option(
+            "--sanitize-formulas",
+            help=(
+                "Spreadsheet formula injection protection (CWE-1236): "
+                "'none' (default), 'non_numeric' (preserves signed numbers), or 'strict'."
+            ),
+        ),
+    ] = "none",
     manifest: Annotated[
         bool,
         typer.Option("--manifest/--no-manifest", help="Write <stem>_manifest.json alongside CSVs."),
@@ -320,13 +331,21 @@ def extract_command(
     """Extract tables from PDFs, images, or folders of images into schema-matched CSVs."""
     jobs = _group_cli_inputs(inputs, separate_images=separate_images)
     # Reuse one backend instance across batch jobs so RapidOCR initializes only once.
-    shared_backend = get_backend("opencv")
-    used_stems: dict[str, int] = {}
+    try:
+        shared_backend = get_backend("opencv")
+    except Exception as exc:
+        err_console.print(f"[bold red]Failed to initialize backend:[/] {rich_escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    used_stems: set[str] = set()
     for job_label, job_source in jobs:
         base_stem = _job_base_stem(job_source)
-        seen_count = used_stems.get(base_stem, 0) + 1
-        used_stems[base_stem] = seen_count
-        export_stem = base_stem if seen_count == 1 else f"{base_stem}_{seen_count}"
+        export_stem = base_stem
+        suffix = 2
+        while export_stem in used_stems:
+            export_stem = f"{base_stem}_{suffix}"
+            suffix += 1
+        used_stems.add(export_stem)
 
         cfg = ExtractionConfig(
             backend="opencv",
@@ -350,6 +369,7 @@ def extract_command(
             strict_device=strict_device,
             workers=workers,
             utf8_bom=utf8_bom,
+            formula_guard=formula_guard,
             debug_dir=debug_dir,
         )
 
@@ -393,21 +413,29 @@ def extract_command(
                 )
                 raise typer.Exit(code=1) from exc
 
-        exported = result.export_csvs(
-            output_dir,
-            write_manifest=manifest,
-            utf8_bom=utf8_bom,
-            stem_override=export_stem,
-        )
-        if zip_bundle:
-            zip_path = output_dir / f"{export_stem}_tables.zip"
-            result.export_zip(
-                zip_path,
-                include_manifest=manifest,
+        try:
+            exported = result.export_csvs(
+                output_dir,
+                write_manifest=manifest,
                 utf8_bom=utf8_bom,
+                formula_guard=formula_guard,
                 stem_override=export_stem,
             )
-            console.print(f"[green]ZIP bundle:[/] {rich_escape(str(zip_path))}")
+            if zip_bundle:
+                zip_path = output_dir / f"{export_stem}_tables.zip"
+                result.export_zip(
+                    zip_path,
+                    include_manifest=manifest,
+                    utf8_bom=utf8_bom,
+                    formula_guard=formula_guard,
+                    stem_override=export_stem,
+                )
+                console.print(f"[green]ZIP bundle:[/] {rich_escape(str(zip_path))}")
+        except Exception as exc:
+            err_console.print(
+                f"[bold red]Error exporting {rich_escape(job_label)}:[/] {rich_escape(str(exc))}"
+            )
+            raise typer.Exit(code=1) from exc
 
         for warning in result.warnings:
             console.print(f"[yellow]Warning:[/] {rich_escape(warning)}")
@@ -531,16 +559,17 @@ def _render_languages_table(lang_dir: Path | None = None) -> None:
         size_mb = f" ({st.size_bytes / 1_000_000:.1f} MB)" if st.size_bytes > 0 else ""
         status_str = f"[green]installed{size_mb}[/]" if st.installed else "[dim]on-demand[/]"
         tbl.add_row(
-            st.code,
-            f"{st.name}{alias_suffix}",
-            st.source,
-            st.rapidocr_target,
+            rich_escape(st.code),
+            rich_escape(f"{st.name}{alias_suffix}"),
+            rich_escape(st.source),
+            rich_escape(st.rapidocr_target),
             status_str,
         )
 
     console.print(tbl)
     console.print(
-        f"[dim]Language pack directory (PDF2CSV_LANG_DIR): {get_languages_dir(lang_dir)}[/]"
+        f"[dim]Language pack directory (PDF2CSV_LANG_DIR): "
+        f"{rich_escape(str(get_languages_dir(lang_dir)))}[/]"
     )
     console.print(
         "[dim]Manage languages: `pdf2csv-tables languages install <lang|pack.zip>`, "

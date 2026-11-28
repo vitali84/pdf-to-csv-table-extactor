@@ -6,6 +6,7 @@
 - **Fast native PDF text path (`--text-source auto`):** reads exact text coordinates from digital PDFs (~40×–80× faster, e.g. 16-page `warn_report.pdf` in 0.95 s) with automatic RapidOCR fallback on scans, images, stamped/hybrid scans, and garbled fonts.
 - **Multi-core CPU & GPU acceleration:** configurable `--workers` / `-j`, plus NVIDIA CUDA (`onnxruntime-gpu`) and AMD ROCm (PyTorch ROCm HIP / MIGraphX).
 - **Python 3.11–3.14** across Linux, macOS, and Windows (MIT License).
+- **Hosted Web App:** Try it directly in your browser at **[TableCSV.com](https://tablecsv.com)** (in-memory processing, zero install required).
 
 ## Installation
 

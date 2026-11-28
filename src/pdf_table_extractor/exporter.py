@@ -10,9 +10,33 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from pdf_table_extractor.models import ExtractionResult, TableGroup
+from pdf_table_extractor.models import ExtractionResult, FormulaGuardMode, TableGroup
 
 _UNSAFE_STEM_CHARS_RE = re.compile(r"[^\w.\-]+")
+_FORMULA_TRIGGERS: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
+_SIGNED_NUMBER_RE = re.compile(r"^[+-]\s*(?:\d{1,3}(?:[,\s]\d{3})+|\d+)(?:[.,]\d+)?%?$")
+
+
+def sanitize_csv_cell(value: str, *, formula_guard: FormulaGuardMode = "none") -> str:
+    """Neutralize spreadsheet formula triggers (CWE-1236) according to `formula_guard`.
+
+    - `"none"`: preserve cell values verbatim (default for backwards compatibility).
+    - `"non_numeric"`: prefix leading `=`, `+`, `-`, `@`, `\\t`, `\\r` with `'` unless
+      the cell is a plain signed number such as `-42.50` or `+12%`.
+    - `"strict"`: prefix any cell starting with a formula trigger (or leading whitespace
+      followed by one) with `'`.
+    """
+    if formula_guard == "none" or not value:
+        return value
+    stripped = value.lstrip(" \t\r\n")
+    starts_trigger = value.startswith(_FORMULA_TRIGGERS) or stripped.startswith(
+        ("=", "+", "-", "@")
+    )
+    if not starts_trigger:
+        return value
+    if formula_guard == "non_numeric" and _SIGNED_NUMBER_RE.match(stripped):
+        return value
+    return "'" + value
 
 
 def _safe_export_stem(stem_override: str | None, source_pdf: Path) -> str:
@@ -28,7 +52,23 @@ def _safe_export_stem(stem_override: str | None, source_pdf: Path) -> str:
     return cleaned
 
 
-def render_group_csv_text(group: TableGroup, *, utf8_bom: bool = False) -> str:
+def _guarded_csv_rows(
+    group: TableGroup,
+    *,
+    formula_guard: FormulaGuardMode = "none",
+) -> list[list[str]]:
+    rows = group.csv_rows()
+    if formula_guard == "none":
+        return rows
+    return [[sanitize_csv_cell(cell, formula_guard=formula_guard) for cell in row] for row in rows]
+
+
+def render_group_csv_text(
+    group: TableGroup,
+    *,
+    utf8_bom: bool = False,
+    formula_guard: FormulaGuardMode = "none",
+) -> str:
     """Serialize a TableGroup to an RFC 4180 CSV string."""
     buf = io.StringIO()
     writer = csv.writer(
@@ -38,13 +78,19 @@ def render_group_csv_text(group: TableGroup, *, utf8_bom: bool = False) -> str:
         quoting=csv.QUOTE_MINIMAL,
         lineterminator="\n",
     )
-    for row in group.csv_rows():
+    for row in _guarded_csv_rows(group, formula_guard=formula_guard):
         writer.writerow(row)
     text = buf.getvalue()
     return ("\ufeff" + text) if utf8_bom else text
 
 
-def write_group_csv(group: TableGroup, path: Path, *, utf8_bom: bool = False) -> Path:
+def write_group_csv(
+    group: TableGroup,
+    path: Path,
+    *,
+    utf8_bom: bool = False,
+    formula_guard: FormulaGuardMode = "none",
+) -> Path:
     """Write a TableGroup to a UTF-8 CSV file with consistent LF line endings."""
     path.parent.mkdir(parents=True, exist_ok=True)
     encoding = "utf-8-sig" if utf8_bom else "utf-8"
@@ -56,7 +102,7 @@ def write_group_csv(group: TableGroup, path: Path, *, utf8_bom: bool = False) ->
             quoting=csv.QUOTE_MINIMAL,
             lineterminator="\n",
         )
-        for row in group.csv_rows():
+        for row in _guarded_csv_rows(group, formula_guard=formula_guard):
             writer.writerow(row)
     return path
 
@@ -92,6 +138,7 @@ def export_result(
     *,
     write_manifest: bool = True,
     utf8_bom: bool = False,
+    formula_guard: FormulaGuardMode = "none",
     stem_override: str | None = None,
 ) -> dict[str, Any]:
     """Export all logical table groups in `result` to CSVs + optional manifest.json."""
@@ -103,7 +150,7 @@ def export_result(
     for group in result.groups:
         filename = f"{stem}_{group.slug}.csv"
         dest = output_dir / filename
-        write_group_csv(group, dest, utf8_bom=utf8_bom)
+        write_group_csv(group, dest, utf8_bom=utf8_bom, formula_guard=formula_guard)
         csv_files.append(dest)
         csv_name_map[group.group_id] = filename
 
@@ -128,6 +175,7 @@ def export_result_zip_bytes(
     *,
     include_manifest: bool = True,
     utf8_bom: bool = False,
+    formula_guard: FormulaGuardMode = "none",
     stem_override: str | None = None,
 ) -> bytes:
     """Create an in-memory ZIP archive containing all CSVs and optional manifest.json."""
@@ -139,7 +187,7 @@ def export_result_zip_bytes(
         for group in result.groups:
             filename = f"{stem}_{group.slug}.csv"
             csv_name_map[group.group_id] = filename
-            csv_text = render_group_csv_text(group, utf8_bom=utf8_bom)
+            csv_text = render_group_csv_text(group, utf8_bom=utf8_bom, formula_guard=formula_guard)
             zf.writestr(filename, csv_text.encode("utf-8"))
 
         if include_manifest:
@@ -158,6 +206,7 @@ def export_result_zip(
     *,
     include_manifest: bool = True,
     utf8_bom: bool = False,
+    formula_guard: FormulaGuardMode = "none",
     stem_override: str | None = None,
 ) -> Path:
     """Write a ZIP archive containing all CSVs and optional manifest.json to disk."""
@@ -167,6 +216,7 @@ def export_result_zip(
             result,
             include_manifest=include_manifest,
             utf8_bom=utf8_bom,
+            formula_guard=formula_guard,
             stem_override=stem_override,
         )
     )

@@ -13,7 +13,7 @@ from pdf_table_extractor.models import PageImage
 
 _BOX_DRAWING_EDGE_RE = re.compile(r"^[\s│┃┆┇┊┋|─━┌┐└┘├┤┬┴┼]+|[\s│┃┆┇┊┋|─━┌┐└┘├┤┬┴┼]+$")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_MULTI_SPACE_RE = re.compile(r"[ \t]+")
+_MULTI_SPACE_RE = re.compile(r"\s+")
 
 
 def estimate_skew_angle(gray: np.ndarray, *, max_angle: float = 15.0) -> float:

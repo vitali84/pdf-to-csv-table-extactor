@@ -10,6 +10,8 @@
 **100% local, private, zero-config** table extraction powered by a **native OpenCV multi-table engine + PDFium native text fast path + RapidOCR** — extracts **all tables from PDFs, single/multiple images, or folders of images** and automatically groups tables with matching columns into **separate, schema-matched CSV files** or Pythonic data structures, with automatic native-text vs. OCR routing, multi-core CPU parallelism, pluggable/installable RapidOCR language packs, repeated-header & headerless-continuation merging, stacked header flattening, implicit sub-row splitting, headless visual debugging, and **CPU / NVIDIA CUDA / AMD ROCm** acceleration.
 
 > **100% Local & Private:** Everything runs entirely on your own machine — no cloud services, no external API keys, no telemetry, and no documents ever leave your environment. Once language models are cached (or pre-installed via `pdf2csv-tables languages install`), extraction works completely **offline / air-gapped**.
+>
+> **Try it in your browser:** Want to test PDFs or scans without installing Python? Use the hosted web app at **[TableCSV.com](https://tablecsv.com)** (processed strictly in memory, powered by this library).
 
 ---
 

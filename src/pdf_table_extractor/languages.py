@@ -30,6 +30,8 @@ from typing import Any, Literal
 
 LANGUAGE_ENTRY_POINT_GROUP = "pdf_table_extractor.languages"
 _PACK_CODE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+MAX_PACK_ZIP_FILES = 64
+MAX_PACK_ZIP_UNCOMPRESSED_BYTES = 512 * 1024 * 1024  # 512 MiB cap against ZIP bombs
 
 LanguageSource = Literal["builtin", "installed", "registered", "plugin"]
 
@@ -497,6 +499,7 @@ _BUILTIN_PACKS: tuple[LanguagePack, ...] = (
 )
 
 # In-process registry populated via `register_language(...)`.
+_REGISTERED_PACKS_LOCK = threading.RLock()
 _REGISTERED_PACKS: dict[str, LanguagePack] = {}
 # Cache plugin entry-point discovery keyed by the `entry_points` callable identity so
 # repeated per-page lookups avoid re-scanning dist-info while still honoring monkeypatches.
@@ -537,14 +540,16 @@ def register_language(pack: LanguagePack) -> LanguagePack:
         description=pack.description,
         pack_dir=pack.pack_dir,
     )
-    _REGISTERED_PACKS[code] = normalized
+    with _REGISTERED_PACKS_LOCK:
+        _REGISTERED_PACKS[code] = normalized
     return normalized
 
 
 def unregister_language(code: str) -> bool:
     """Remove an in-process registered language pack."""
     key = code.strip().lower().replace("-", "_")
-    return _REGISTERED_PACKS.pop(key, None) is not None
+    with _REGISTERED_PACKS_LOCK:
+        return _REGISTERED_PACKS.pop(key, None) is not None
 
 
 def discover_plugin_languages() -> list[LanguagePack]:
@@ -570,7 +575,10 @@ def discover_plugin_languages() -> list[LanguagePack]:
             if isinstance(result, LanguagePack):
                 items = (result,)
             elif isinstance(result, dict):
-                items = (LanguagePack.from_dict(result, source="plugin"),)
+                pack = LanguagePack.from_dict(result, source="plugin", strict_base_dir=True)
+                if pack.rapidocr_lang:
+                    _validate_rapidocr_lang_name(pack.rapidocr_lang)
+                items = (pack,)
             elif isinstance(result, (list, tuple)):
                 items = result
             else:
@@ -604,7 +612,7 @@ def discover_plugin_languages() -> list[LanguagePack]:
                             )
                         )
                     elif isinstance(item, dict):
-                        pack = LanguagePack.from_dict(item, source="plugin")
+                        pack = LanguagePack.from_dict(item, source="plugin", strict_base_dir=True)
                         if pack.rapidocr_lang:
                             _validate_rapidocr_lang_name(pack.rapidocr_lang)
                         discovered.append(pack)
@@ -631,7 +639,12 @@ def load_installed_languages(lang_dir: Path | str | None = None) -> list[Languag
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 installed.append(
-                    LanguagePack.from_dict(data, base_dir=manifest_path.parent, source="installed")
+                    LanguagePack.from_dict(
+                        data,
+                        base_dir=manifest_path.parent,
+                        source="installed",
+                        strict_base_dir=True,
+                    )
                 )
         except Exception:
             continue
@@ -657,7 +670,9 @@ def get_language_registry(
         _apply(plugin_pack)
     for installed_pack in load_installed_languages(lang_dir):
         _apply(installed_pack)
-    for registered_pack in _REGISTERED_PACKS.values():
+    with _REGISTERED_PACKS_LOCK:
+        registered_snapshot = list(_REGISTERED_PACKS.values())
+    for registered_pack in registered_snapshot:
         _apply(registered_pack)
 
     return packs, aliases
@@ -1055,7 +1070,14 @@ def install_language_pack_from_path(
         work_root = Path(tmp_dir).resolve()
         if src_path.is_file() and src_path.suffix.lower() == ".zip":
             with zipfile.ZipFile(src_path, "r") as zf:
-                for member in zf.infolist():
+                members = zf.infolist()
+                if len(members) > MAX_PACK_ZIP_FILES:
+                    raise ValueError(
+                        f"Language pack archive contains too many entries "
+                        f"({len(members)} > {MAX_PACK_ZIP_FILES})."
+                    )
+                total_uncompressed = 0
+                for member in members:
                     # Reject symlinks encoded in POSIX zip external attributes.
                     mode = member.external_attr >> 16
                     if stat.S_ISLNK(mode):
@@ -1065,6 +1087,12 @@ def install_language_pack_from_path(
                     target = (work_root / member.filename).resolve()
                     if not target.is_relative_to(work_root):
                         raise ValueError(f"Unsafe path in language pack archive: {member.filename}")
+                    total_uncompressed += max(0, int(member.file_size))
+                    if total_uncompressed > MAX_PACK_ZIP_UNCOMPRESSED_BYTES:
+                        raise ValueError(
+                            "Language pack archive exceeds maximum uncompressed size limit "
+                            f"({MAX_PACK_ZIP_UNCOMPRESSED_BYTES // (1024 * 1024)} MiB)."
+                        )
                 zf.extractall(work_root)
             _ensure_no_symlinks_in_tree(work_root)
             manifest_candidates = sorted(work_root.rglob("language.json"))
@@ -1252,9 +1280,10 @@ def remove_language(
         shutil.rmtree(pack_dir)
         removed = True
 
-    if canonical in _REGISTERED_PACKS:
-        del _REGISTERED_PACKS[canonical]
-        removed = True
+    with _REGISTERED_PACKS_LOCK:
+        if canonical in _REGISTERED_PACKS:
+            del _REGISTERED_PACKS[canonical]
+            removed = True
 
     # Also remove managed downloaded RapidOCR recognition model (and its dict) if present.
     pack = packs.get(canonical)

@@ -232,11 +232,11 @@ def test_rgba_transparent_png_composites_onto_white_and_extensionless_pdf(
     real_open = pdf_loader._open_image_frames
 
     def _spy_open(
-        src: object, *, frame_indices: set[int] | None = None
+        src: object, *, frame_indices: set[int] | None = None, **kwargs: object
     ) -> list[tuple[int, Image.Image]]:
         if isinstance(src, Path):
             decoded_paths.append(src.name)
-        return real_open(src, frame_indices=frame_indices)  # type: ignore[arg-type]
+        return real_open(src, frame_indices=frame_indices, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(pdf_loader, "_open_image_frames", _spy_open)
     lazy_pages, lazy_total, _, _ = load_input_pages(folder, pages="2")

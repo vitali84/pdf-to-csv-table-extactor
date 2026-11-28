@@ -69,6 +69,9 @@ def extract_tables(
         pages=cfg.pages,
         fallback_render=cfg.fallback_render,
         extract_native_text=(cfg.text_source != "ocr"),
+        max_pages=cfg.max_pages,
+        max_page_pixels=cfg.max_page_pixels,
+        max_total_pixels=cfg.max_total_pixels,
     )
     warnings.extend(load_warnings)
 
@@ -198,6 +201,7 @@ def extract_tables(
         warnings=warnings,
         debug_images=debug_images,
         default_utf8_bom=cfg.utf8_bom,
+        default_formula_guard=cfg.formula_guard,
         native_text_pages=native_text_pages,
         ocr_pages=ocr_pages,
     )

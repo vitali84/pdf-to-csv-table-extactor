@@ -18,6 +18,7 @@ MergeMode = Literal["schema", "none", "all"]
 DeviceMode = Literal["auto", "cpu", "cuda", "rocm"]
 ColumnType = Literal["empty", "numeric", "currency", "date", "text", "mixed"]
 MatchReason = Literal["initial", "header_match", "continuation", "forced_all"]
+FormulaGuardMode = Literal["none", "non_numeric", "strict"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,11 +282,16 @@ class TableGroup:
                 data[col].append(row[idx] if idx < len(row) else "")
         return data
 
-    def to_csv_string(self, *, utf8_bom: bool = False) -> str:
+    def to_csv_string(
+        self,
+        *,
+        utf8_bom: bool = False,
+        formula_guard: FormulaGuardMode = "none",
+    ) -> str:
         """Serialize this logical table group to an in-memory RFC 4180 CSV string."""
         from pdf_table_extractor.exporter import render_group_csv_text
 
-        return render_group_csv_text(self, utf8_bom=utf8_bom)
+        return render_group_csv_text(self, utf8_bom=utf8_bom, formula_guard=formula_guard)
 
     def to_json(self, *, indent: int | None = None) -> str:
         """Serialize table records as a UTF-8 JSON array of objects."""
@@ -338,11 +344,17 @@ class TableGroup:
     def page_numbers(self) -> list[int]:
         return sorted({src.page_number for src in self.sources})
 
-    def to_csv(self, path: str | Path, *, utf8_bom: bool = False) -> Path:
+    def to_csv(
+        self,
+        path: str | Path,
+        *,
+        utf8_bom: bool = False,
+        formula_guard: FormulaGuardMode = "none",
+    ) -> Path:
         """Write this logical table group to a CSV file."""
         from pdf_table_extractor.exporter import write_group_csv
 
-        return write_group_csv(self, Path(path), utf8_bom=utf8_bom)
+        return write_group_csv(self, Path(path), utf8_bom=utf8_bom, formula_guard=formula_guard)
 
     def to_dict(self, csv_filename: str | None = None) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -386,7 +398,26 @@ class ExtractionConfig:
     strict_device: bool = False
     workers: int = 0
     utf8_bom: bool = False
+    formula_guard: FormulaGuardMode = "none"
+    max_pages: int | None = None
+    max_page_pixels: int | None = 100_000_000
+    max_total_pixels: int | None = None
     debug_dir: Path | None = None
+
+    def __post_init__(self) -> None:
+        if not (72 <= self.dpi <= 600):
+            raise ValueError(f"dpi must be between 72 and 600, got {self.dpi}")
+        if self.max_pages is not None and self.max_pages < 1:
+            raise ValueError(f"max_pages must be >= 1 when set, got {self.max_pages}")
+        if self.max_page_pixels is not None and self.max_page_pixels < 1:
+            raise ValueError(f"max_page_pixels must be >= 1 when set, got {self.max_page_pixels}")
+        if self.max_total_pixels is not None and self.max_total_pixels < 1:
+            raise ValueError(f"max_total_pixels must be >= 1 when set, got {self.max_total_pixels}")
+        if self.formula_guard not in ("none", "non_numeric", "strict"):
+            raise ValueError(
+                f"Unsupported formula_guard: {self.formula_guard!r}. "
+                "Expected 'none', 'non_numeric', or 'strict'."
+            )
 
 
 @dataclass(slots=True)
@@ -404,6 +435,7 @@ class ExtractionResult:
     warnings: list[str] = field(default_factory=list)
     debug_images: list[Path] = field(default_factory=list)
     default_utf8_bom: bool = False
+    default_formula_guard: FormulaGuardMode = "none"
     native_text_pages: int = 0
     ocr_pages: int = 0
 
@@ -495,17 +527,20 @@ class ExtractionResult:
         *,
         write_manifest: bool = True,
         utf8_bom: bool | None = None,
+        formula_guard: FormulaGuardMode | None = None,
         stem_override: str | None = None,
     ) -> dict[str, Any]:
         """Export all grouped tables to CSV files (and optional manifest.json)."""
         from pdf_table_extractor.exporter import export_result
 
         use_bom = self.default_utf8_bom if utf8_bom is None else utf8_bom
+        use_guard = self.default_formula_guard if formula_guard is None else formula_guard
         return export_result(
             self,
             Path(output_dir),
             write_manifest=write_manifest,
             utf8_bom=use_bom,
+            formula_guard=use_guard,
             stem_override=stem_override,
         )
 
@@ -515,16 +550,19 @@ class ExtractionResult:
         *,
         include_manifest: bool = True,
         utf8_bom: bool | None = None,
+        formula_guard: FormulaGuardMode | None = None,
         stem_override: str | None = None,
     ) -> Path:
         """Bundle all exported CSVs (and optional manifest.json) into a ZIP archive."""
         from pdf_table_extractor.exporter import export_result_zip
 
         use_bom = self.default_utf8_bom if utf8_bom is None else utf8_bom
+        use_guard = self.default_formula_guard if formula_guard is None else formula_guard
         return export_result_zip(
             self,
             Path(zip_path),
             include_manifest=include_manifest,
             utf8_bom=use_bom,
+            formula_guard=use_guard,
             stem_override=stem_override,
         )

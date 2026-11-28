@@ -18,31 +18,35 @@ from pdf_table_extractor.models import (
     TableSourceRef,
 )
 
+_WS_RUN_RE = re.compile(r"\s+")
+_MAX_CLASSIFY_LEN = 128
 _NUMBER_PART = (
     r"(?:"
     r"\d{1,3}(?:,\d{3})+(?:\.\d+)?"
     r"|\d{1,3}(?:\.\d{3})+(?:,\d+)?"
-    r"|\d{1,3}(?:\s\d{3})+(?:[.,]\d+)?"
+    r"|\d{1,3}(?: \d{3})+(?:[.,]\d+)?"
     r"|\d+(?:[.,]\d+)?"
     r")"
 )
 _CURR_SYM = r"(?:[$€£¥₹₪₽₴₩₺]|USD|EUR|GBP|CAD|AUD|CHF|ILS|NIS|RUB|UAH|PLN|zł)"
+# Linear-time patterns (inputs are whitespace-collapsed to single ASCII spaces first,
+# eliminating adjacent `\s*` backtracking).
 _CURRENCY_RE = re.compile(
-    rf"^\s*[\(\-\+]?\s*{_CURR_SYM}\s*[\-\+]?\s*{_NUMBER_PART}\s*\)?\s*$"
-    rf"|^\s*[\(\-\+]?\s*{_NUMBER_PART}\s*{_CURR_SYM}\s*\)?\s*$",
+    rf"^(?:[\(\-\+] ?)?{_CURR_SYM} ?(?:[\-\+] ?)?{_NUMBER_PART} ?\)?$"
+    rf"|^(?:[\(\-\+] ?)?{_NUMBER_PART} ?{_CURR_SYM} ?\)?$",
     re.IGNORECASE,
 )
-_NUMERIC_RE = re.compile(rf"^\s*[\(\-\+#]?\s*{_NUMBER_PART}%?\s*\)?\s*$")
+_NUMERIC_RE = re.compile(rf"^(?:[\(\-\+#] ?)?{_NUMBER_PART}%? ?\)?$")
 _DATE_RE = re.compile(
-    r"^\s*(?:"
+    r"^(?:"
     r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
     r"|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}"
-    r"|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2},?\s+\d{2,4}"
-    r"|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{2,4}"
-    r")\s*$",
+    r"|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.? \d{1,2},? \d{2,4}"
+    r"|\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.? \d{2,4}"
+    r")$",
     re.IGNORECASE,
 )
-_YEAR_RE = re.compile(r"^\s*(?:19\d{2}|20\d{2}|2100)\s*$")
+_YEAR_RE = re.compile(r"^(?:19\d{2}|20\d{2}|2100)$")
 # Unicode-aware punctuation stripper so Cyrillic, Hebrew, Arabic, CJK, and accented Latin
 # headers preserve their characters during fuzzy schema matching.
 _NON_WORD_RE = re.compile(r"[^\w]+", re.UNICODE)
@@ -127,10 +131,13 @@ _HEADER_KEYWORDS: frozenset[str] = frozenset(
 
 
 def classify_cell(value: str) -> ColumnType:
-    """Classify a single cell string into a coarse semantic type."""
-    text = value.strip()
-    if not text:
+    """Classify a single cell string into a coarse semantic type (linear-time)."""
+    stripped = value.strip()
+    if not stripped:
         return "empty"
+    if len(stripped) > _MAX_CLASSIFY_LEN:
+        return "text"
+    text = _WS_RUN_RE.sub(" ", stripped)
     if _DATE_RE.match(text):
         return "date"
     if _CURRENCY_RE.match(text):
@@ -198,7 +205,8 @@ def normalize_table_grid(
     remapped_merges: list[tuple[int, int, int]] = []
     for new_r, (orig_r, _) in enumerate(kept_rows):
         for c1, c2 in orig_merges_by_row.get(orig_r, ()):
-            remapped_merges.append((new_r, c1, min(c2, width)))
+            if 0 <= c1 < width and c2 > c1:
+                remapped_merges.append((new_r, c1, min(c2, width)))
 
     x_spans: list[tuple[float, float]] | None = None
     if table.column_x_spans and len(table.column_x_spans) == width:
@@ -208,8 +216,8 @@ def normalize_table_grid(
     # or ultra-narrow interior slivers (skip columns covered by a non-empty horizontal merge).
     merged_cols: set[int] = set()
     for mr, c1, c2 in remapped_merges:
-        if rows[mr][c1]:
-            merged_cols.update(range(c1, c2))
+        if 0 <= c1 < width and c2 > c1 and rows[mr][c1]:
+            merged_cols.update(range(c1, min(c2, width)))
 
     keep_indices: list[int] = []
     for col_idx in range(width):
