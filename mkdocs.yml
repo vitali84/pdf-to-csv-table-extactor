@@ -1,6 +1,6 @@
 site_name: PDF & Image to CSV Table Extractor
 site_description: 100% local extraction of tables from PDFs and images into schema-matched CSVs or Pythonic formats using native OpenCV + RapidOCR.
-site_url: https://pdf-to-csv-table-extractor.readthedocs.io/
+site_url: https://pdf-to-csv-table-extactor.readthedocs.io/en/latest/
 repo_url: https://github.com/vitali84/pdf-to-csv-table-extactor
 repo_name: vitali84/pdf-to-csv-table-extactor
 
