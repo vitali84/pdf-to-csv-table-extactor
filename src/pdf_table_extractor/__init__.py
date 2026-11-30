@@ -40,8 +40,10 @@ from pdf_table_extractor.models import (
 from pdf_table_extractor.pdf_loader import (
     SUPPORTED_IMAGE_EXTENSIONS,
     InputSource,
+    OpenedInputPages,
     load_input_pages,
     load_pdf_pages,
+    open_input_pages,
 )
 from pdf_table_extractor.pipeline import extract_pdf_tables, extract_tables
 
@@ -63,6 +65,7 @@ __all__ = [
     "LanguagePack",
     "LanguageSpec",
     "LanguageStatus",
+    "OpenedInputPages",
     "PageImage",
     "ResolvedAccelerator",
     "TableExtractionBackend",
@@ -81,6 +84,7 @@ __all__ = [
     "list_languages",
     "load_input_pages",
     "load_pdf_pages",
+    "open_input_pages",
     "parse_language_spec",
     "probe_hardware",
     "register_language",

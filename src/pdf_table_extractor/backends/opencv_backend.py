@@ -7,8 +7,8 @@ import importlib.util
 import os
 import queue
 import threading
-from collections.abc import Callable, Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Any
 
 from pdf_table_extractor.cv_tables import (
@@ -60,14 +60,17 @@ def _compute_ort_intra_threads(num_workers: int = 1) -> int:
 def _resolve_page_workers(
     config: ExtractionConfig,
     accelerator: ResolvedAccelerator,
-    total_pages: int,
+    total_pages: int | None,
     num_ocr_pages: int,
+    *,
+    may_fallback_ocr: bool = False,
 ) -> int:
     """Determine how many parallel worker threads to use across pages.
 
     - `config.workers == 1`: deterministic single-threaded execution.
-    - `config.workers > 1`: honors user-requested worker count (clamped to `total_pages`,
-      and clamped to `1` when GPU OCR is active so workers do not contend for VRAM).
+    - `config.workers > 1`: honors user-requested worker count (clamped to `total_pages`
+      when known, and clamped to `1` when GPU OCR is active or possible so workers do not
+      contend for VRAM).
     - `config.workers == 0` (auto):
         * Pure native-text digital PDFs (zero OCR model RAM): scales up to 8 CPU workers
           for parallel OpenCV grid detection.
@@ -75,24 +78,28 @@ def _resolve_page_workers(
           throughput vs. memory bandwidth sweet spot on modern multi-core CPUs).
         * GPU OCR: stays at 1 worker so RapidOCR runs cleanly on the GPU.
     """
-    if total_pages <= 1 or config.workers == 1:
+    if config.workers == 1 or (total_pages is not None and total_pages <= 1):
         return 1
-    if num_ocr_pages > 0 and accelerator.resolved_device != "cpu":
+    if accelerator.resolved_device != "cpu" and (
+        num_ocr_pages > 0 or config.text_source == "ocr" or may_fallback_ocr
+    ):
         return 1
     if config.workers > 1:
-        return min(config.workers, total_pages)
+        return min(config.workers, total_pages) if total_pages is not None else config.workers
 
     logical = os.cpu_count() or 1
     if num_ocr_pages == 0:
         if logical < 4:
             return 1
-        return min(8, total_pages, max(2, logical // 3))
+        auto_cap = max(2, logical // 3)
+        return min(8, total_pages, auto_cap) if total_pages is not None else min(8, auto_cap)
 
     if logical < 4:
         return 1
     if logical < 8:
-        return min(2, total_pages)
-    return min(4, total_pages, max(2, logical // 6))
+        return min(2, total_pages) if total_pages is not None else 2
+    auto_cap = max(2, logical // 6)
+    return min(4, total_pages, auto_cap) if total_pages is not None else min(4, auto_cap)
 
 
 def _resolve_ocr_workers(
@@ -356,7 +363,6 @@ class OpenCVBackend:
         self._ort_intra_threads = ort_intra_threads
         self._lock = threading.RLock()
         self._pool_lock = threading.Lock()
-        self._worker_pool: list[OpenCVBackend] = []
         self._pool_idle: list[OpenCVBackend] = []
         self._worker_pool_threads: int | None = None
 
@@ -422,13 +428,14 @@ class OpenCVBackend:
     ) -> list[OcrToken]:
         # Pass a PIL RGB image directly: RapidOCR's LoadImage converts PIL RGB -> BGR,
         # whereas passing a numpy array assumes BGR and would swap red/blue channels.
-        rgb_img = page.image.convert("RGB")
+        img = page.image
         x_off = 0.0
         y_off = 0.0
         if crop_box is not None:
-            rgb_img = rgb_img.crop(crop_box)
+            img = img.crop(crop_box)
             x_off = float(crop_box[0])
             y_off = float(crop_box[1])
+        rgb_img = img if img.mode == "RGB" else img.convert("RGB")
 
         # Hold per-instance lock across session lookup & inference so direct multi-threaded
         # callers sharing one OpenCVBackend instance never race inside RapidOCR.__call__.
@@ -605,6 +612,13 @@ class OpenCVBackend:
         tables, _ = self.extract_with_metadata(page, config, accelerator)
         return tables
 
+    def _create_worker_backend(self, ort_intra_threads: int) -> OpenCVBackend:
+        """Instantiate a fresh worker backend instance (preserving subclass overrides)."""
+        try:
+            return type(self)(ort_intra_threads=ort_intra_threads)
+        except TypeError:
+            return type(self)()
+
     def _checkout_worker_backends(self, num_workers: int) -> list[OpenCVBackend]:
         """Thread-safely check out warm worker backends without thrashing sessions across jobs."""
         with self._pool_lock:
@@ -618,8 +632,7 @@ class OpenCVBackend:
                     self._worker_pool_threads = _compute_ort_intra_threads(num_workers)
                 threads = self._worker_pool_threads
                 for _ in range(missing):
-                    worker = OpenCVBackend(ort_intra_threads=threads)
-                    checked_out.append(worker)
+                    checked_out.append(self._create_worker_backend(threads))
             return checked_out
 
     def _return_worker_backends(self, workers: Sequence[OpenCVBackend]) -> None:
@@ -627,32 +640,62 @@ class OpenCVBackend:
             capacity = max(0, _MAX_CACHED_WORKERS - len(self._pool_idle))
             if capacity > 0:
                 self._pool_idle.extend(workers[:capacity])
-            self._worker_pool = list(self._pool_idle)
 
-    def extract_pages(
+    def extract_pages_streaming(
         self,
-        pages: list[PageImage],
+        pages: Iterable[PageImage],
         config: ExtractionConfig,
         accelerator: ResolvedAccelerator,
         *,
+        total_pages: int | None = None,
+        estimated_ocr_pages: int | None = None,
         on_progress: Callable[[int, int, str], None] | None = None,
         preprocess: bool = False,
         keep_debug_images: bool = False,
         resolved_lang: ResolvedRapidOCRLanguage | None = None,
-    ) -> list[tuple[list[ExtractedTable], bool, PageImage | None]]:
-        """Extract tables across multiple pages using a thread-safe worker pool on multi-core CPUs.
+    ) -> list[tuple[int, int, list[ExtractedTable], bool, PageImage | None]]:
+        """Stream pages through a bounded multi-threaded worker window in exact input order.
 
-        Each concurrent thread exclusively checks out its own `OpenCVBackend` / `RapidOCR`
-        session from a queue (preventing concurrent mutation of one RapidOCR instance) and runs
-        preprocessing (deskew/denoise), OpenCV grid detection, and OCR/native extraction in
-        parallel while returning results in exact input page order.
+        At most `num_workers` `PageImage` bitmaps are held in flight at any moment: the next page
+        is only pulled from `pages` once a worker finishes an earlier page and releases its bitmap.
+        Each worker exclusively checks out its own `OpenCVBackend` / `RapidOCR` session from a
+        thread-safe queue.
         """
-        if not pages:
-            return []
+        if isinstance(pages, Sequence):
+            if not pages:
+                return []
+            worker_total_pages: int | None = len(pages)
+            total_steps = len(pages)
+            ocr_count = (
+                estimated_ocr_pages
+                if estimated_ocr_pages is not None
+                else sum(
+                    1
+                    for p in pages
+                    if not _page_uses_native_text(p, config)
+                    or (config.text_source == "auto" and p.has_raster_scan)
+                )
+            )
+        else:
+            worker_total_pages = total_pages
+            total_steps = max(1, total_pages) if total_pages is not None else 1
+            ocr_count = (
+                estimated_ocr_pages
+                if estimated_ocr_pages is not None
+                else (
+                    0
+                    if config.text_source == "native"
+                    else (total_pages if total_pages is not None else 1)
+                )
+            )
 
-        ocr_count = sum(1 for p in pages if not _page_uses_native_text(p, config))
-        num_workers = _resolve_page_workers(config, accelerator, len(pages), ocr_count)
-        total_steps = len(pages)
+        num_workers = _resolve_page_workers(
+            config,
+            accelerator,
+            worker_total_pages,
+            ocr_count,
+            may_fallback_ocr=(config.text_source in ("auto", "ocr")),
+        )
 
         # Resolve language config at most once per document (skipping RapidOCR completely when
         # all pages are expected to use native PDF text).
@@ -676,12 +719,12 @@ class OpenCVBackend:
         )
 
         if num_workers <= 1:
-            results: list[tuple[list[ExtractedTable], bool, PageImage | None]] = []
+            results: list[tuple[int, int, list[ExtractedTable], bool, PageImage | None]] = []
             for idx, page in enumerate(pages, start=1):
                 if on_progress is not None:
                     on_progress(
                         idx,
-                        total_steps,
+                        max(total_steps, idx),
                         f"Page {page.page_number} (image {page.image_index + 1})",
                     )
                 work_page = (
@@ -695,7 +738,16 @@ class OpenCVBackend:
                     )
                 else:
                     tables, used_native = self.extract_with_metadata(work_page, config, accelerator)
-                results.append((tables, used_native, work_page if keep_debug_images else None))
+                results.append(
+                    (
+                        page.page_number,
+                        page.image_index,
+                        tables,
+                        used_native,
+                        work_page if keep_debug_images else None,
+                    )
+                )
+                del page, work_page
             return results
 
         workers = self._checkout_worker_backends(num_workers)
@@ -703,17 +755,20 @@ class OpenCVBackend:
         for w in workers:
             worker_queue.put(w)
 
-        ordered_results: list[tuple[list[ExtractedTable], bool, PageImage | None] | None] = [
-            None
-        ] * len(pages)
+        ordered_results: dict[
+            int, tuple[int, int, list[ExtractedTable], bool, PageImage | None]
+        ] = {}
         progress_lock = threading.Lock()
         completed_count = 0
 
-        def _run_one(page_idx: int) -> tuple[int, list[ExtractedTable], bool, PageImage | None]:
+        def _run_one(
+            seq_idx: int, page: PageImage
+        ) -> tuple[int, int, int, list[ExtractedTable], bool, PageImage | None]:
             nonlocal completed_count
+            page_num = page.page_number
+            img_idx = page.image_index
             worker = worker_queue.get()
             try:
-                page = pages[page_idx]
                 work_page = (
                     preprocess_page(page, deskew=config.deskew, denoise=config.denoise)
                     if preprocess
@@ -735,21 +790,86 @@ class OpenCVBackend:
                     completed_count += 1
                     on_progress(
                         completed_count,
-                        total_steps,
-                        f"Page {page.page_number} (image {page.image_index + 1})",
+                        max(total_steps, completed_count),
+                        f"Page {page_num} (image {img_idx + 1})",
                     )
-            return page_idx, tables, used_native, (work_page if keep_debug_images else None)
+            return (
+                seq_idx,
+                page_num,
+                img_idx,
+                tables,
+                used_native,
+                work_page if keep_debug_images else None,
+            )
+
+        in_flight: set[
+            Future[tuple[int, int, int, list[ExtractedTable], bool, PageImage | None]]
+        ] = set()
+
+        def _drain_completed(wait_all: bool = False) -> None:
+            while in_flight and (wait_all or len(in_flight) >= num_workers):
+                done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    in_flight.remove(fut)
+                    seq_idx, page_num, img_idx, tables, used_native, kept_page = fut.result()
+                    ordered_results[seq_idx] = (
+                        page_num,
+                        img_idx,
+                        tables,
+                        used_native,
+                        kept_page,
+                    )
 
         try:
             with ThreadPoolExecutor(max_workers=num_workers) as executor:
-                futures = [executor.submit(_run_one, page_idx) for page_idx in range(len(pages))]
-                for fut in futures:
-                    page_idx, tables, used_native, kept_page = fut.result()
-                    ordered_results[page_idx] = (tables, used_native, kept_page)
+                try:
+                    for seq_idx, page in enumerate(pages):
+                        in_flight.add(executor.submit(_run_one, seq_idx, page))
+                        del page
+                        # Drain BEFORE pulling the next page from `pages` so at most `num_workers`
+                        # rendered bitmaps are ever alive simultaneously.
+                        _drain_completed(wait_all=False)
+                    _drain_completed(wait_all=True)
+                except BaseException:
+                    for fut in in_flight:
+                        fut.cancel()
+                    raise
         finally:
             self._return_worker_backends(workers)
 
-        return [item for item in ordered_results if item is not None]
+        return [ordered_results[i] for i in range(len(ordered_results))]
+
+    def extract_pages(
+        self,
+        pages: Sequence[PageImage],
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+        *,
+        on_progress: Callable[[int, int, str], None] | None = None,
+        preprocess: bool = False,
+        keep_debug_images: bool = False,
+        resolved_lang: ResolvedRapidOCRLanguage | None = None,
+    ) -> list[tuple[list[ExtractedTable], bool, PageImage | None]]:
+        """Extract tables across multiple pages using a thread-safe worker pool on multi-core CPUs.
+
+        Each concurrent thread exclusively checks out its own `OpenCVBackend` / `RapidOCR`
+        session from a queue (preventing concurrent mutation of one RapidOCR instance) and runs
+        preprocessing (deskew/denoise), OpenCV grid detection, and OCR/native extraction in
+        parallel while returning results in exact input page order.
+        """
+        streamed = self.extract_pages_streaming(
+            pages,
+            config,
+            accelerator,
+            on_progress=on_progress,
+            preprocess=preprocess,
+            keep_debug_images=keep_debug_images,
+            resolved_lang=resolved_lang,
+        )
+        return [
+            (tables, used_native, kept_page)
+            for _page_num, _img_idx, tables, used_native, kept_page in streamed
+        ]
 
 
 _DEFAULT_EXTRACT_WITH_METADATA = OpenCVBackend.extract_with_metadata

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pdf-to-csv-table-extractor"
-version = "1.0.2"
+version = "1.0.3"
 description = "100% local extraction of tables from PDFs and images into schema-matched CSVs or Pythonic formats using native OpenCV + RapidOCR, pluggable language packs, and CPU/CUDA/ROCm acceleration."
 readme = "README.md"
 license = "MIT"

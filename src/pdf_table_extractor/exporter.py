@@ -14,7 +14,16 @@ from pdf_table_extractor.models import ExtractionResult, FormulaGuardMode, Table
 
 _UNSAFE_STEM_CHARS_RE = re.compile(r"[^\w.\-]+")
 _FORMULA_TRIGGERS: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
-_SIGNED_NUMBER_RE = re.compile(r"^[+-]\s*(?:\d{1,3}(?:[,\s]\d{3})+|\d+)(?:[.,]\d+)?%?$")
+_SIGNED_NUMBER_RE = re.compile(r"^[+-]\s*(?:\d{1,3}(?:[,\s]\d{3})+|\d+)(?:[.,]\d+)?%?\Z")
+_VALID_FORMULA_GUARDS: tuple[FormulaGuardMode, ...] = ("none", "non_numeric", "strict")
+
+
+def _validate_formula_guard(formula_guard: str) -> None:
+    if formula_guard not in _VALID_FORMULA_GUARDS:
+        raise ValueError(
+            f"Unsupported formula_guard: {formula_guard!r}. "
+            "Expected 'none', 'non_numeric', or 'strict'."
+        )
 
 
 def sanitize_csv_cell(value: str, *, formula_guard: FormulaGuardMode = "none") -> str:
@@ -26,6 +35,7 @@ def sanitize_csv_cell(value: str, *, formula_guard: FormulaGuardMode = "none") -
     - `"strict"`: prefix any cell starting with a formula trigger (or leading whitespace
       followed by one) with `'`.
     """
+    _validate_formula_guard(formula_guard)
     if formula_guard == "none" or not value:
         return value
     stripped = value.lstrip(" \t\r\n")
@@ -34,16 +44,23 @@ def sanitize_csv_cell(value: str, *, formula_guard: FormulaGuardMode = "none") -
     )
     if not starts_trigger:
         return value
-    if formula_guard == "non_numeric" and _SIGNED_NUMBER_RE.match(stripped):
+    if (
+        formula_guard == "non_numeric"
+        and not value.startswith(("\t", "\r", "\n"))
+        and _SIGNED_NUMBER_RE.match(value.lstrip(" "))
+    ):
         return value
     return "'" + value
 
 
 def _safe_export_stem(stem_override: str | None, source_pdf: Path) -> str:
     """Return a filesystem-safe filename stem with no path separators or traversal."""
-    raw = (
-        stem_override if (stem_override is not None and stem_override.strip()) else source_pdf.stem
-    )
+    if stem_override is not None and stem_override.strip():
+        raw = stem_override
+    elif source_pdf.is_dir():
+        raw = source_pdf.name or source_pdf.resolve().name
+    else:
+        raw = source_pdf.stem
     # Strip any directory components and replace path-unsafe characters.
     leaf = Path(raw.replace("\\", "/")).name
     cleaned = _UNSAFE_STEM_CHARS_RE.sub("_", leaf).strip("._")
@@ -57,6 +74,7 @@ def _guarded_csv_rows(
     *,
     formula_guard: FormulaGuardMode = "none",
 ) -> list[list[str]]:
+    _validate_formula_guard(formula_guard)
     rows = group.csv_rows()
     if formula_guard == "none":
         return rows
@@ -70,6 +88,7 @@ def render_group_csv_text(
     formula_guard: FormulaGuardMode = "none",
 ) -> str:
     """Serialize a TableGroup to an RFC 4180 CSV string."""
+    _validate_formula_guard(formula_guard)
     buf = io.StringIO()
     writer = csv.writer(
         buf,
@@ -92,6 +111,7 @@ def write_group_csv(
     formula_guard: FormulaGuardMode = "none",
 ) -> Path:
     """Write a TableGroup to a UTF-8 CSV file with consistent LF line endings."""
+    _validate_formula_guard(formula_guard)
     path.parent.mkdir(parents=True, exist_ok=True)
     encoding = "utf-8-sig" if utf8_bom else "utf-8"
     with path.open("w", encoding=encoding, newline="") as fh:
@@ -142,6 +162,7 @@ def export_result(
     stem_override: str | None = None,
 ) -> dict[str, Any]:
     """Export all logical table groups in `result` to CSVs + optional manifest.json."""
+    _validate_formula_guard(formula_guard)
     output_dir.mkdir(parents=True, exist_ok=True)
     stem = _safe_export_stem(stem_override, result.source_pdf)
     csv_files: list[Path] = []
@@ -179,6 +200,7 @@ def export_result_zip_bytes(
     stem_override: str | None = None,
 ) -> bytes:
     """Create an in-memory ZIP archive containing all CSVs and optional manifest.json."""
+    _validate_formula_guard(formula_guard)
     stem = _safe_export_stem(stem_override, result.source_pdf)
     csv_name_map: dict[int, str] = {}
     buf = io.BytesIO()

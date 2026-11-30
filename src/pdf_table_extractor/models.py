@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -212,12 +213,20 @@ def _unique_column_names(headers: tuple[str, ...], num_columns: int) -> list[str
         headers[i].strip() if i < len(headers) and headers[i].strip() else f"col_{i + 1}"
         for i in range(num_columns)
     ]
-    seen: dict[str, int] = {}
+    used: set[str] = set()
     unique: list[str] = []
     for name in raw:
-        count = seen.get(name, 0) + 1
-        seen[name] = count
-        unique.append(name if count == 1 else f"{name}_{count}")
+        if name not in used:
+            used.add(name)
+            unique.append(name)
+        else:
+            suffix = 2
+            candidate = f"{name}_{suffix}"
+            while candidate in used:
+                suffix += 1
+                candidate = f"{name}_{suffix}"
+            used.add(candidate)
+            unique.append(candidate)
     return unique
 
 
@@ -371,6 +380,18 @@ class TableGroup:
         return data
 
 
+def _require_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an int, got {value!r}")
+    return value
+
+
+def _require_finite_real(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return float(value)
+
+
 @dataclass(slots=True)
 class ExtractionConfig:
     """Configuration options controlling the full PDF-to-CSV extraction pipeline."""
@@ -405,14 +426,64 @@ class ExtractionConfig:
     debug_dir: Path | None = None
 
     def __post_init__(self) -> None:
-        if not (72 <= self.dpi <= 600):
-            raise ValueError(f"dpi must be between 72 and 600, got {self.dpi}")
-        if self.max_pages is not None and self.max_pages < 1:
-            raise ValueError(f"max_pages must be >= 1 when set, got {self.max_pages}")
-        if self.max_page_pixels is not None and self.max_page_pixels < 1:
-            raise ValueError(f"max_page_pixels must be >= 1 when set, got {self.max_page_pixels}")
-        if self.max_total_pixels is not None and self.max_total_pixels < 1:
-            raise ValueError(f"max_total_pixels must be >= 1 when set, got {self.max_total_pixels}")
+        if self.pdf_mode not in ("render", "embedded"):
+            raise ValueError(
+                f"Unsupported pdf_mode: {self.pdf_mode!r}. Expected 'render' or 'embedded'."
+            )
+        if self.text_source not in ("auto", "ocr", "native"):
+            raise ValueError(
+                f"Unsupported text_source: {self.text_source!r}. "
+                "Expected 'auto', 'ocr', or 'native'."
+            )
+        if self.merge not in ("schema", "none", "all"):
+            raise ValueError(
+                f"Unsupported merge mode: {self.merge!r}. Expected 'schema', 'none', or 'all'."
+            )
+        if self.device not in ("auto", "cpu", "cuda", "rocm"):
+            raise ValueError(
+                f"Unsupported device: {self.device!r}. Expected 'auto', 'cpu', 'cuda', or 'rocm'."
+            )
+        dpi = _require_int(self.dpi, "dpi")
+        if not (72 <= dpi <= 600):
+            raise ValueError(f"dpi must be between 72 and 600, got {dpi}")
+        min_confidence = _require_int(self.min_confidence, "min_confidence")
+        if not (0 <= min_confidence <= 100):
+            raise ValueError(f"min_confidence must be between 0 and 100, got {min_confidence}")
+        header_similarity = _require_finite_real(self.header_similarity, "header_similarity")
+        if not (0.0 <= header_similarity <= 1.0):
+            raise ValueError(
+                f"header_similarity must be between 0.0 and 1.0, got {header_similarity}"
+            )
+        min_column_similarity = _require_finite_real(
+            self.min_column_similarity, "min_column_similarity"
+        )
+        if not (0.0 <= min_column_similarity <= 1.0):
+            raise ValueError(
+                f"min_column_similarity must be between 0.0 and 1.0, got {min_column_similarity}"
+            )
+        continuation_x_iou = _require_finite_real(self.continuation_x_iou, "continuation_x_iou")
+        if not (0.0 <= continuation_x_iou <= 1.0):
+            raise ValueError(
+                f"continuation_x_iou must be between 0.0 and 1.0, got {continuation_x_iou}"
+            )
+        gpu_id = _require_int(self.gpu_id, "gpu_id")
+        if gpu_id < 0:
+            raise ValueError(f"gpu_id must be >= 0, got {gpu_id}")
+        workers = _require_int(self.workers, "workers")
+        if workers < 0:
+            raise ValueError(f"workers must be >= 0 (0 = auto), got {workers}")
+        if self.max_pages is not None:
+            max_pages = _require_int(self.max_pages, "max_pages")
+            if max_pages < 1:
+                raise ValueError(f"max_pages must be >= 1 when set, got {max_pages}")
+        if self.max_page_pixels is not None:
+            max_page_pixels = _require_int(self.max_page_pixels, "max_page_pixels")
+            if max_page_pixels < 1:
+                raise ValueError(f"max_page_pixels must be >= 1 when set, got {max_page_pixels}")
+        if self.max_total_pixels is not None:
+            max_total_pixels = _require_int(self.max_total_pixels, "max_total_pixels")
+            if max_total_pixels < 1:
+                raise ValueError(f"max_total_pixels must be >= 1 when set, got {max_total_pixels}")
         if self.formula_guard not in ("none", "non_numeric", "strict"):
             raise ValueError(
                 f"Unsupported formula_guard: {self.formula_guard!r}. "

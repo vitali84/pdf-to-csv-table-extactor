@@ -15,6 +15,7 @@ from rich.text import Text
 
 from pdf_table_extractor import __version__
 from pdf_table_extractor.backends import get_backend
+from pdf_table_extractor.exporter import _safe_export_stem
 from pdf_table_extractor.hardware import (
     CUDA_EP,
     MIGRAPHX_EP,
@@ -120,8 +121,8 @@ def _group_cli_inputs(
 def _job_base_stem(job_source: InputSource) -> str:
     if isinstance(job_source, Path):
         if job_source.is_dir():
-            resolved = job_source.resolve() if not job_source.stem else job_source
-            return resolved.stem or "output"
+            resolved = job_source.resolve() if not job_source.name else job_source
+            return resolved.name or "output"
         return job_source.stem or "output"
     if isinstance(job_source, list) and job_source and isinstance(job_source[0], Path):
         return job_source[0].stem or "output"
@@ -339,7 +340,7 @@ def extract_command(
 
     used_stems: set[str] = set()
     for job_label, job_source in jobs:
-        base_stem = _job_base_stem(job_source)
+        base_stem = _safe_export_stem(_job_base_stem(job_source), output_dir)
         export_stem = base_stem
         suffix = 2
         while export_stem in used_stems:
@@ -494,11 +495,11 @@ def doctor_command() -> None:
     info.add_column("Item", style="bold cyan", no_wrap=True)
     info.add_column("Status")
 
-    info.add_row("Package Version", __version__)
-    info.add_row("Python", hw.python_version)
-    info.add_row("Platform", hw.platform)
-    info.add_row("Recommended --device", f"[bold green]{hw.recommended_device}[/]")
-    info.add_row("Detected GPU Vendor", hw.gpu_vendor)
+    info.add_row("Package Version", rich_escape(__version__))
+    info.add_row("Python", rich_escape(hw.python_version))
+    info.add_row("Platform", rich_escape(hw.platform))
+    info.add_row("Recommended --device", f"[bold green]{rich_escape(hw.recommended_device)}[/]")
+    info.add_row("Detected GPU Vendor", rich_escape(hw.gpu_vendor))
     if hw.gpu_names:
         gpu_summary = ", ".join(hw.gpu_names)
     elif CUDA_EP in hw.onnxruntime_providers:
@@ -507,10 +508,10 @@ def doctor_command() -> None:
         gpu_summary = "AMD ROCm detected via ONNX Runtime"
     else:
         gpu_summary = "None detected"
-    info.add_row("Detected GPUs", gpu_summary)
+    info.add_row("Detected GPUs", rich_escape(gpu_summary))
     info.add_row(
         "ONNX Runtime",
-        f"{hw.onnxruntime_version} — providers: {', '.join(hw.onnxruntime_providers)}"
+        rich_escape(f"{hw.onnxruntime_version} — providers: {', '.join(hw.onnxruntime_providers)}")
         if hw.onnxruntime_installed
         else "[red]Not installed[/]",
     )
@@ -521,16 +522,17 @@ def doctor_command() -> None:
         )
     else:
         torch_detail = "Not installed (only optional for PyTorch ROCm/CUDA RapidOCR engine)"
-    info.add_row("PyTorch", torch_detail)
+    info.add_row("PyTorch", rich_escape(torch_detail))
 
     engine_str = ", ".join(
-        f"[green]{k}[/]" if ok else f"[red]{k} (missing)[/]"
+        f"[green]{rich_escape(k)}[/]" if ok else f"[red]{rich_escape(k)} (missing)[/]"
         for k, ok in hw.available_backends.items()
     )
     info.add_row("OCR Engine", engine_str)
     info.add_row(
         "Languages Directory",
-        f"{get_languages_dir()} ({len(installed_langs)} model(s) cached/installed)",
+        f"{rich_escape(str(get_languages_dir()))} "
+        f"({len(installed_langs)} model(s) cached/installed)",
     )
     console.print(info)
 

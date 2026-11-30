@@ -67,9 +67,9 @@
   Input: PDF / Image(s) / Folder / bytes
                    │
                    ▼
-   1. Document Loader (pypdfium2 raster + native text boxes / PIL, EXIF, lazy --pages)
+   1. Streaming Document Loader (pypdfium2 raster + native text boxes / PIL, EXIF, lazy --pages)
                    │
-                   ▼   [Multi-core CPU worker pool via --workers / -j / PDF2CSV_WORKERS]
+                   ▼   [Bounded in-flight streaming window via --workers / -j / PDF2CSV_WORKERS]
    2. Preprocessing (auto-deskew on scans; skipped on straight digital PDFs)
                    │
                    ▼
@@ -296,7 +296,7 @@ pdf2csv-tables extract samples/twotables_1.pdf -o output/
 
 Key extraction & performance flags:
 - `--text-source auto|ocr|native` *(default: `auto`)* — use fast native PDF text boxes on digital PDFs with automatic RapidOCR fallback on scans/images/garbled fonts; `ocr` forces RapidOCR on every page; `native` uses only the PDF text layer.
-- `--workers / -j <N>` or `PDF2CSV_WORKERS=<N>` *(default: `0` = auto)* — parallel CPU page workers (`0` auto-scales up to 8 workers for native-text grids and up to 4 workers for CPU OCR; `1` runs sequentially; GPU OCR stays single-worker to avoid VRAM contention).
+- `--workers / -j <N>` or `PDF2CSV_WORKERS=<N>` *(default: `0` = auto)* — parallel CPU page workers with bounded page-by-page streaming (`0` auto-scales up to 8 workers for native-text grids and up to 4 workers for CPU OCR; `1` streams strictly 1 rendered page at a time for minimal RAM; `N` keeps at most `N` rendered pages in flight while preserving exact page order; GPU OCR stays single-worker to avoid VRAM contention).
 - `--min-confidence <0-100>` *(default: `40`)* — minimum OCR token confidence threshold.
 - `--implicit-rows / --no-implicit-rows` *(default: enabled)* — split tall unruled visual bands into individual rows.
 - `--fallback-render / --no-fallback-render` *(default: enabled)* — fall back to page rendering when `--pdf-mode embedded` encounters vector pages.

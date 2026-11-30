@@ -360,3 +360,377 @@ def test_text_source_modes_validation_and_parallel_ocr_parity(
     assert res_par.ocr_pages == 3
     assert len(res_seq.groups) == len(res_par.groups) == 2
     assert [g.rows for g in res_seq.groups] == [g.rows for g in res_par.groups]
+    assert [t.page_number for t in res_seq.raw_tables] == [
+        t.page_number for t in res_par.raw_tables
+    ]
+
+
+def test_streaming_single_worker_renders_one_page_at_a_time_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `workers=1` truly streams 1 PDF page at a time (never pre-renders the whole PDF)."""
+    from pdf_table_extractor import pdf_loader
+    from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
+
+    num_pages = 6
+    pdf_path = save_images_as_pdf(
+        [Image.new("RGB", (300, 200), (255, 255, 255)) for _ in range(num_pages)],
+        tmp_path / "six_pages.pdf",
+    )
+
+    events: list[str] = []
+    live_pages = 0
+    max_live_pages = 0
+    real_render = pdf_loader._render_page
+
+    def _spy_render(page: object, page_number: int, *args: object, **kwargs: object) -> object:
+        nonlocal live_pages, max_live_pages
+        live_pages += 1
+        max_live_pages = max(max_live_pages, live_pages)
+        events.append(f"render:{page_number}")
+        return real_render(page, page_number, *args, **kwargs)  # type: ignore[arg-type]
+
+    class _CountingOpenCVBackend(OpenCVBackend):
+        def extract_with_metadata(
+            self,
+            page: PageImage,
+            config: ExtractionConfig,
+            accelerator: ResolvedAccelerator,
+            *,
+            resolved_lang: object = None,
+            is_rtl: bool | None = None,
+        ) -> tuple[list[ExtractedTable], bool]:
+            nonlocal live_pages
+            _ = (config, accelerator, resolved_lang, is_rtl)
+            events.append(f"extract:{page.page_number}")
+            live_pages -= 1
+            return (
+                [
+                    ExtractedTable(
+                        page_number=page.page_number,
+                        table_index_on_page=1,
+                        rows=[["Page", "Value"], [f"P{page.page_number}", str(page.page_number)]],
+                        backend="opencv",
+                    )
+                ],
+                True,
+            )
+
+    monkeypatch.setattr(pdf_loader, "_render_page", _spy_render)
+    result = extract_tables(
+        pdf_path,
+        ExtractionConfig(device="cpu", dpi=72, workers=1, merge="schema"),
+        backend=_CountingOpenCVBackend(),
+    )
+
+    assert max_live_pages == 1
+    assert events == [
+        item for p in range(1, num_pages + 1) for item in (f"render:{p}", f"extract:{p}")
+    ]
+    assert result.processed_pages == list(range(1, num_pages + 1))
+    assert [t.page_number for t in result.raw_tables] == list(range(1, num_pages + 1))
+    assert len(result.groups) == 1
+    assert result.groups[0].rows == [[f"P{p}", str(p)] for p in range(1, num_pages + 1)]
+
+
+def test_multithread_streaming_bounds_in_flight_pages_and_preserves_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify multi-threaded streaming bounds live pages to <= workers AND keeps exact page order
+    even when later pages complete much faster than earlier pages.
+    """
+    import threading
+    import time
+
+    from pdf_table_extractor import pdf_loader
+    from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
+
+    num_pages = 8
+    num_workers = 3
+    pdf_path = save_images_as_pdf(
+        [Image.new("RGB", (300, 200), (255, 255, 255)) for _ in range(num_pages)],
+        tmp_path / "eight_pages.pdf",
+    )
+
+    lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+    completion_order: list[int] = []
+    real_render = pdf_loader._render_page
+
+    def _spy_render(page: object, page_number: int, *args: object, **kwargs: object) -> object:
+        nonlocal in_flight, max_in_flight
+        with lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        return real_render(page, page_number, *args, **kwargs)  # type: ignore[arg-type]
+
+    class _OutOfOrderWorkerBackend(OpenCVBackend):
+        def _checkout_worker_backends(self, count: int) -> list[OpenCVBackend]:
+            return [_OutOfOrderWorkerBackend() for _ in range(count)]
+
+        def extract_with_metadata(
+            self,
+            page: PageImage,
+            config: ExtractionConfig,
+            accelerator: ResolvedAccelerator,
+            *,
+            resolved_lang: object = None,
+            is_rtl: bool | None = None,
+        ) -> tuple[list[ExtractedTable], bool]:
+            nonlocal in_flight
+            _ = (config, accelerator, resolved_lang, is_rtl)
+            # Deliberately make earlier pages slower than later pages to force out-of-order finish.
+            delay = (num_pages - page.page_number) * 0.015
+            time.sleep(delay)
+            with lock:
+                completion_order.append(page.page_number)
+                in_flight -= 1
+            return (
+                [
+                    ExtractedTable(
+                        page_number=page.page_number,
+                        table_index_on_page=1,
+                        rows=[["Page", "Seq"], [f"P{page.page_number}", str(page.page_number)]],
+                        backend="opencv",
+                    )
+                ],
+                True,
+            )
+
+    monkeypatch.setattr(pdf_loader, "_render_page", _spy_render)
+    result = extract_tables(
+        pdf_path,
+        ExtractionConfig(device="cpu", dpi=72, workers=num_workers, merge="schema"),
+        backend=_OutOfOrderWorkerBackend(),
+    )
+
+    # 1. Bounded window: never more than `num_workers` pages rendered & in flight simultaneously.
+    assert max_in_flight <= num_workers
+    # 2. Prove threads actually finished out of order (not accidentally serialized).
+    assert completion_order != list(range(1, num_pages + 1))
+    # 3. Output pages, raw tables, and merged rows MUST still be in strict page 1..8 order!
+    assert result.processed_pages == list(range(1, num_pages + 1))
+    assert [t.page_number for t in result.raw_tables] == list(range(1, num_pages + 1))
+    assert len(result.groups) == 1
+    assert result.groups[0].page_numbers == list(range(1, num_pages + 1))
+    assert result.groups[0].rows == [[f"P{p}", str(p)] for p in range(1, num_pages + 1)]
+
+
+def test_deterministic_out_of_order_streaming_preserves_order(tmp_path: Path) -> None:
+    """Deterministic barrier/event check proving out-of-order worker finish preserves page order."""
+    import threading
+
+    from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
+
+    pdf_path = save_images_as_pdf(
+        [Image.new("RGB", (200, 150), (255, 255, 255)) for _ in range(4)],
+        tmp_path / "four_pages.pdf",
+    )
+    page2_done = threading.Event()
+    completion_order: list[int] = []
+    lock = threading.Lock()
+
+    class _BarrierBackend(OpenCVBackend):
+        def extract_with_metadata(
+            self,
+            page: PageImage,
+            config: ExtractionConfig,
+            accelerator: ResolvedAccelerator,
+            *,
+            resolved_lang: object = None,
+            is_rtl: bool | None = None,
+        ) -> tuple[list[ExtractedTable], bool]:
+            _ = (config, accelerator, resolved_lang, is_rtl)
+            if page.page_number == 1:
+                assert page2_done.wait(timeout=5.0), "Page 2 did not finish before page 1 timeout"
+            with lock:
+                completion_order.append(page.page_number)
+            if page.page_number == 2:
+                page2_done.set()
+            return (
+                [
+                    ExtractedTable(
+                        page_number=page.page_number,
+                        table_index_on_page=1,
+                        rows=[["P"], [str(page.page_number)]],
+                        backend="opencv",
+                    )
+                ],
+                True,
+            )
+
+    res = extract_tables(
+        pdf_path,
+        ExtractionConfig(device="cpu", dpi=72, workers=2, merge="schema"),
+        backend=_BarrierBackend(),
+    )
+    assert completion_order.index(2) < completion_order.index(1)
+    assert res.groups[0].rows == [["1"], ["2"], ["3"], ["4"]]
+
+
+def test_streaming_exception_cleanup_pre_iter_and_mid_run(
+    sample_test_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1 & F17: Pre-iteration failure and mid-stream worker exceptions close PdfDocument and
+    return worker backends cleanly without deadlocks.
+    """
+    from pdf_table_extractor import pdf_loader
+    from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
+
+    close_calls = 0
+    real_open_doc = pdf_loader._open_pdf_document
+
+    def _spy_open_doc(src: object) -> object:
+        doc = real_open_doc(src)  # type: ignore[arg-type]
+        real_close = doc.close
+
+        def _counting_close() -> None:
+            nonlocal close_calls
+            close_calls += 1
+            real_close()
+
+        monkeypatch.setattr(doc, "close", _counting_close)
+        return doc
+
+    monkeypatch.setattr(pdf_loader, "_open_pdf_document", _spy_open_doc)
+
+    # 1. Error before first next(opened.pages) (resolve_rapidocr_config raises) closes PdfDocument.
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.resolve_rapidocr_config",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom before iter")),
+    )
+    with pytest.raises(RuntimeError, match="boom before iter"):
+        extract_tables(sample_test_pdf, ExtractionConfig(device="cpu", text_source="ocr"))
+    assert close_calls == 1
+    monkeypatch.undo()
+
+    # 2. Mid-run worker exception closes PdfDocument and returns worker backends to _pool_idle.
+    close_calls = 0
+    monkeypatch.setattr(pdf_loader, "_open_pdf_document", _spy_open_doc)
+    four_pdf = save_images_as_pdf(
+        [Image.new("RGB", (200, 150), (255, 255, 255)) for _ in range(4)],
+        tmp_path / "mid_fail.pdf",
+    )
+
+    class _FailingMidStreamBackend(OpenCVBackend):
+        def extract_with_metadata(
+            self,
+            page: PageImage,
+            config: ExtractionConfig,
+            accelerator: ResolvedAccelerator,
+            *,
+            resolved_lang: object = None,
+            is_rtl: bool | None = None,
+        ) -> tuple[list[ExtractedTable], bool]:
+            _ = (config, accelerator, resolved_lang, is_rtl)
+            if page.page_number == 3:
+                raise RuntimeError("boom on page 3")
+            return [], True
+
+    failing_backend = _FailingMidStreamBackend()
+    with pytest.raises(RuntimeError, match="boom on page 3"):
+        extract_tables(
+            four_pdf,
+            ExtractionConfig(device="cpu", dpi=72, workers=2),
+            backend=failing_backend,
+        )
+    assert close_calls == 1
+    assert len(failing_backend._pool_idle) == 2
+
+    # 3. F17: Non-opencv backend must not invoke is_rtl_language.
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.is_rtl_language",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not check RTL")),
+    )
+
+    class _NoOpCustomBackend:
+        name = "custom_stub"
+
+        def extract(
+            self,
+            page: PageImage,
+            config: ExtractionConfig,
+            accelerator: ResolvedAccelerator,
+        ) -> list[ExtractedTable]:
+            _ = (page, config, accelerator)
+            return []
+
+    extract_tables(sample_test_pdf, ExtractionConfig(device="cpu"), backend=_NoOpCustomBackend())
+
+
+def test_hybrid_stamped_pdf_gpu_clamps_to_single_worker_and_exports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F2, F3 & F4: Package root exports open_input_pages/OpenedInputPages, __version__ == 1.0.3,
+    and GPU mode clamps hybrid/stamped PDFs under text_source='auto' to 1 worker.
+    """
+    import pdf_table_extractor
+    from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
+    from pdf_table_extractor.hardware import CUDA_EP, HardwareReport
+    from tests.test_backends import _build_stamped_scanned_pdf
+
+    assert pdf_table_extractor.__version__ == "1.0.3"
+    assert hasattr(pdf_table_extractor, "open_input_pages")
+    assert hasattr(pdf_table_extractor, "OpenedInputPages")
+    assert "open_input_pages" in pdf_table_extractor.__all__
+    assert "OpenedInputPages" in pdf_table_extractor.__all__
+
+    # Build a 2-page stamped PDF (each page has vector text + large raster scan).
+    stamped_p1 = _build_stamped_scanned_pdf(
+        Image.new("RGB", (300, 400), (255, 255, 255)), "Page 1", tmp_path / "sp1.pdf"
+    )
+    import pypdfium2 as pdfium
+
+    merged_doc = pdfium.PdfDocument.new()
+    for _ in range(2):
+        src_doc = pdfium.PdfDocument(str(stamped_p1))
+        merged_doc.import_pages(src_doc)
+        src_doc.close()
+    two_page_stamped = tmp_path / "stamped_2p.pdf"
+    merged_doc.save(str(two_page_stamped))
+    merged_doc.close()
+
+    cuda_hw = HardwareReport(
+        python_version="3.12.0",
+        platform="Linux (x86_64)",
+        onnxruntime_installed=True,
+        onnxruntime_version="1.32.0",
+        onnxruntime_providers=(CUDA_EP,),
+        torch_installed=False,
+        torch_version=None,
+        torch_cuda_available=False,
+        torch_cuda_version=None,
+        torch_hip_version=None,
+        gpu_vendor="nvidia",
+        gpu_names=("Mock GPU",),
+        recommended_device="cuda",
+        available_backends={"opencv": True, "rapidocr": True},
+    )
+    monkeypatch.setattr("pdf_table_extractor.hardware.probe_hardware", lambda: cuda_hw)
+
+    class _NoParallelGPU(OpenCVBackend):
+        def extract_pages_streaming(self, *args: object, **kwargs: object) -> list[Any]:
+            raise AssertionError("GPU hybrid/auto must clamp to 1 worker and avoid parallel batch")
+
+        def extract_with_metadata(
+            self,
+            page: PageImage,
+            config: ExtractionConfig,
+            accelerator: ResolvedAccelerator,
+            *,
+            resolved_lang: object = None,
+            is_rtl: bool | None = None,
+        ) -> tuple[list[ExtractedTable], bool]:
+            _ = (page, config, accelerator, resolved_lang, is_rtl)
+            return [], False
+
+    from typing import Any
+
+    res = extract_tables(
+        two_page_stamped,
+        ExtractionConfig(device="cuda", text_source="auto", workers=4),
+        backend=_NoParallelGPU(),
+    )
+    assert res.resolved_device == "cuda"
+    assert res.ocr_pages == 2

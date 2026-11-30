@@ -823,3 +823,109 @@ def test_tilted_stamped_hybrid_pdf_auto_deskews_and_extracts(tmp_path: Path) -> 
         ["Keyboard", "Hardware", "$89.00"],
         ["Monitor", "Display", "$299.00"],
     ]
+
+
+def test_streaming_iterator_total_pages_none_and_crop_before_rgb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F2, F6 & F13: Iterator with total_pages=None parallelizes on CPU, GPU clamps auto/ocr,
+    and _run_page_ocr crops before converting to RGB.
+    """
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from pdf_table_extractor.backends.opencv_backend import OpenCVBackend, _resolve_page_workers
+    from pdf_table_extractor.languages import resolve_rapidocr_config
+    from pdf_table_extractor.models import ExtractedTable, PageImage
+
+    cuda_acc = ResolvedAccelerator("cuda", "cuda", 0, (CUDA_EP, CPU_EP), CUDA_EP, "cuda:0")
+    assert (
+        _resolve_page_workers(
+            ExtractionConfig(workers=4, text_source="auto"),
+            cuda_acc,
+            8,
+            0,
+            may_fallback_ocr=True,
+        )
+        == 1
+    )
+    assert (
+        _resolve_page_workers(ExtractionConfig(workers=4, text_source="ocr"), cuda_acc, 8, 0) == 1
+    )
+    assert _resolve_page_workers(ExtractionConfig(workers=4), _cpu_acc(), None, 4) == 4
+
+    # Iterator with total_pages=None MUST use workers > 1 on CPU (not forced to 1).
+    class _RecordingSubclassBackend(OpenCVBackend):
+        def extract_with_metadata(
+            self,
+            page: PageImage,
+            config: ExtractionConfig,
+            accelerator: ResolvedAccelerator,
+            *,
+            resolved_lang: object = None,
+            is_rtl: bool | None = None,
+        ) -> tuple[list[ExtractedTable], bool]:
+            _ = (config, accelerator, resolved_lang, is_rtl)
+            return [
+                ExtractedTable(
+                    page_number=page.page_number,
+                    table_index_on_page=1,
+                    rows=[["V"], [f"{type(self).__name__}:{page.page_number}"]],
+                )
+            ], True
+
+    backend = _RecordingSubclassBackend()
+    checked_out_counts: list[int] = []
+    real_checkout = backend._checkout_worker_backends
+
+    def _spy_checkout(n: int) -> list[OpenCVBackend]:
+        checked_out_counts.append(n)
+        return real_checkout(n)
+
+    monkeypatch.setattr(backend, "_checkout_worker_backends", _spy_checkout)
+
+    def _page_gen() -> Any:
+        for i in range(1, 5):
+            yield PageImage(i, 0, Image.new("RGB", (100, 100), (255, 255, 255)), 100, 100, "image")
+
+    streamed = backend.extract_pages_streaming(
+        _page_gen(),
+        ExtractionConfig(device="cpu", workers=3, text_source="native"),
+        _cpu_acc(),
+        total_pages=None,
+    )
+    assert checked_out_counts == [3]
+    assert [tbls[0].rows[1][0] for _, _, tbls, _, _ in streamed] == [
+        "_RecordingSubclassBackend:1",
+        "_RecordingSubclassBackend:2",
+        "_RecordingSubclassBackend:3",
+        "_RecordingSubclassBackend:4",
+    ]
+
+    # _run_page_ocr crops before converting non-RGB images and skips convert when already RGB.
+    convert_sizes: list[tuple[int, int]] = []
+    grayscale = Image.new("L", (400, 400), 255)
+    real_convert = grayscale.convert
+
+    def _spy_convert(*args: Any, **kwargs: Any) -> Image.Image:
+        convert_sizes.append(grayscale.size)
+        return real_convert(*args, **kwargs)
+
+    monkeypatch.setattr(grayscale, "convert", _spy_convert)
+    ocr_backend = OpenCVBackend()
+    monkeypatch.setattr(
+        ocr_backend,
+        "_get_ocr",
+        lambda _c, _a, _r: lambda _img: SimpleNamespace(txts=(), scores=(), boxes=()),
+    )
+    l_page = PageImage(1, 0, grayscale, 400, 400, "image")
+    ocr_backend._run_page_ocr(
+        l_page,
+        ExtractionConfig(),
+        _cpu_acc(),
+        resolve_rapidocr_config("en"),
+        crop_box=(50, 50, 150, 150),
+    )
+    # Full-page convert was NOT called on the 400x400 image before cropping!
+    assert convert_sizes == []

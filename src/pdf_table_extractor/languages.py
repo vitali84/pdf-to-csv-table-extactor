@@ -1195,7 +1195,29 @@ def install_language_pack_from_path(
                             "Language pack archive exceeds maximum uncompressed size limit "
                             f"({MAX_PACK_ZIP_UNCOMPRESSED_BYTES // (1024 * 1024)} MiB)."
                         )
-                zf.extractall(work_root)
+
+                actual_uncompressed = 0
+                chunk_size = 64 * 1024
+                for member in members:
+                    target = (work_root / member.filename).resolve()
+                    if member.is_dir():
+                        target.mkdir(parents=True, exist_ok=True)
+                        continue
+                    if target == work_root:
+                        raise ValueError(f"Unsafe path in language pack archive: {member.filename}")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(member, "r") as src_stream, target.open("wb") as dst_stream:
+                        while True:
+                            chunk = src_stream.read(chunk_size)
+                            if not chunk:
+                                break
+                            actual_uncompressed += len(chunk)
+                            if actual_uncompressed > MAX_PACK_ZIP_UNCOMPRESSED_BYTES:
+                                raise ValueError(
+                                    "Language pack archive exceeds maximum uncompressed size limit "
+                                    f"({MAX_PACK_ZIP_UNCOMPRESSED_BYTES // (1024 * 1024)} MiB)."
+                                )
+                            dst_stream.write(chunk)
             _ensure_no_symlinks_in_tree(work_root)
             manifest_candidates = sorted(work_root.rglob("language.json"))
             if not manifest_candidates:

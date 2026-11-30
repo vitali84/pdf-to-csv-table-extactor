@@ -9,7 +9,13 @@ from pathlib import Path
 
 import pytest
 
-from pdf_table_extractor.exporter import render_group_csv_text, sanitize_csv_cell
+from pdf_table_extractor.exporter import (
+    export_result,
+    export_result_zip_bytes,
+    render_group_csv_text,
+    sanitize_csv_cell,
+    write_group_csv,
+)
 from pdf_table_extractor.languages import (
     MAX_PACK_ZIP_FILES,
     install_language_pack_from_path,
@@ -18,6 +24,7 @@ from pdf_table_extractor.languages import (
 from pdf_table_extractor.models import (
     ExtractedTable,
     ExtractionConfig,
+    ExtractionResult,
     TableGroup,
     TableSchema,
 )
@@ -142,3 +149,164 @@ def test_normalize_table_grid_handles_out_of_bounds_merges() -> None:
     rows, _, merges = normalize_table_grid(tbl)
     assert len(rows) == 2
     assert merges == []
+
+
+def test_formula_guard_validation_and_tab_cr_newline_hardening(tmp_path: Path) -> None:
+    """F10: Validate formula_guard across entry points & prevent tab/cr/newline bypasses."""
+    assert sanitize_csv_cell("\t-42", formula_guard="non_numeric") == "'\t-42"
+    assert sanitize_csv_cell("\r-42", formula_guard="non_numeric") == "'\r-42"
+    assert sanitize_csv_cell("-42\n", formula_guard="non_numeric") == "'-42\n"
+    assert sanitize_csv_cell("  -42.5%", formula_guard="non_numeric") == "  -42.5%"
+
+    with pytest.raises(ValueError, match="Unsupported formula_guard"):
+        sanitize_csv_cell("=1+1", formula_guard="bad")  # type: ignore[arg-type]
+
+    empty_group = TableGroup(
+        group_id=1,
+        slug="empty",
+        schema=TableSchema(False, (), (), 0, ()),
+        rows=[],
+    )
+    with pytest.raises(ValueError, match="Unsupported formula_guard"):
+        render_group_csv_text(empty_group, formula_guard="bad")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Unsupported formula_guard"):
+        write_group_csv(empty_group, tmp_path / "x.csv", formula_guard="bad")  # type: ignore[arg-type]
+
+    empty_result = ExtractionResult(
+        source_pdf=tmp_path / "empty.pdf",
+        backend="opencv",
+        resolved_device="cpu",
+        execution_provider="CPUExecutionProvider",
+        total_pages=0,
+        processed_pages=[],
+        raw_tables=[],
+        groups=[],
+    )
+    with pytest.raises(ValueError, match="Unsupported formula_guard"):
+        export_result(empty_result, tmp_path / "out", formula_guard="bad")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Unsupported formula_guard"):
+        export_result_zip_bytes(empty_result, formula_guard="bad")  # type: ignore[arg-type]
+
+
+def test_extraction_config_full_validation() -> None:
+    """F11: ExtractionConfig validates modes, workers, gpu_id, and threshold bounds."""
+    with pytest.raises(ValueError, match="workers must be >= 0"):
+        ExtractionConfig(workers=-1)
+    with pytest.raises(ValueError, match="gpu_id must be >= 0"):
+        ExtractionConfig(gpu_id=-1)
+    with pytest.raises(ValueError, match="Unsupported pdf_mode"):
+        ExtractionConfig(pdf_mode="bad")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Unsupported text_source"):
+        ExtractionConfig(text_source="bad")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Unsupported merge mode"):
+        ExtractionConfig(merge="bad")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Unsupported device"):
+        ExtractionConfig(device="tpu")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="min_confidence"):
+        ExtractionConfig(min_confidence=101)
+    with pytest.raises(ValueError, match="min_confidence"):
+        ExtractionConfig(min_confidence=-1)
+    with pytest.raises(ValueError, match="header_similarity"):
+        ExtractionConfig(header_similarity=1.5)
+    with pytest.raises(ValueError, match="min_column_similarity"):
+        ExtractionConfig(min_column_similarity=-0.1)
+    with pytest.raises(ValueError, match="continuation_x_iou"):
+        ExtractionConfig(continuation_x_iou=float("nan"))
+
+
+def test_extraction_config_rejects_bool_float_and_non_finite() -> None:
+    """C1: Reject bool, float-for-int, and non-finite/non-real values in ExtractionConfig."""
+    # Integer fields must reject float and bool (even though bool subclasses int in Python).
+    bad_int_cases: list[tuple[str, object]] = [
+        ("workers", 1.5),
+        ("workers", True),
+        ("workers", False),
+        ("gpu_id", 0.5),
+        ("gpu_id", True),
+        ("gpu_id", False),
+        ("dpi", 250.5),
+        ("dpi", True),
+        ("dpi", False),
+        ("min_confidence", 40.5),
+        ("min_confidence", True),
+        ("min_confidence", False),
+        ("max_pages", 1.5),
+        ("max_pages", True),
+        ("max_page_pixels", 100.5),
+        ("max_page_pixels", True),
+        ("max_total_pixels", 100.5),
+        ("max_total_pixels", True),
+    ]
+    for field_name, bad_val in bad_int_cases:
+        with pytest.raises(ValueError, match=field_name):
+            ExtractionConfig(**{field_name: bad_val})  # type: ignore[arg-type]
+
+    # Float threshold fields must reject bool, non-finite floats, and non-numeric types.
+    for field_name in ("header_similarity", "min_column_similarity", "continuation_x_iou"):
+        for bad_val in (True, False, float("nan"), float("inf"), float("-inf"), "0.5", None):
+            with pytest.raises(ValueError, match=field_name):
+                ExtractionConfig(**{field_name: bad_val})  # type: ignore[arg-type]
+
+    # Valid ints (non-bool) remain accepted on float threshold fields.
+    cfg_zero = ExtractionConfig(
+        header_similarity=0,
+        min_column_similarity=1,
+        continuation_x_iou=0,
+    )
+    assert cfg_zero.header_similarity == 0
+    assert cfg_zero.min_column_similarity == 1
+
+
+def test_language_pack_zip_stream_guard_rejects_forged_file_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F15: Streaming ZIP extractor aborts on actual decompressed bytes even with forged header."""
+    import io
+    import struct
+
+    # 1. Oversized valid ZIP exceeding MAX_PACK_ZIP_UNCOMPRESSED_BYTES is rejected cleanly.
+    oversized_zip = tmp_path / "oversized.zip"
+    with zipfile.ZipFile(oversized_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("pack/language.json", json.dumps({"code": "bomb", "rapidocr_lang": "LATIN"}))
+        zf.writestr("pack/payload.bin", b"A" * 10_000)
+
+    monkeypatch.setattr("pdf_table_extractor.languages.MAX_PACK_ZIP_UNCOMPRESSED_BYTES", 4096)
+    with pytest.raises(ValueError, match="maximum uncompressed size limit"):
+        install_language_pack_from_path(oversized_zip, lang_dir=tmp_path / "langs")
+
+    # 2. Forged small central-directory `file_size=10` on disk is rejected by ZipFile / stream.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("pack/language.json", json.dumps({"code": "bomb", "rapidocr_lang": "LATIN"}))
+        zf.writestr("pack/payload.bin", b"A" * 10_000)
+
+    raw = bytearray(buf.getvalue())
+    cd_idx = raw.rfind(b"PK\x01\x02")
+    assert cd_idx != -1
+    struct.pack_into("<I", raw, cd_idx + 24, 10)
+    forged_zip = tmp_path / "forged_bomb.zip"
+    forged_zip.write_bytes(bytes(raw))
+
+    with pytest.raises((ValueError, zipfile.BadZipFile)):
+        install_language_pack_from_path(forged_zip, lang_dir=tmp_path / "langs")
+
+    # 3. Even if a stream yields more bytes than declared `member.file_size == 10`, the chunked
+    #    stream reader aborts at MAX_PACK_ZIP_UNCOMPRESSED_BYTES before extracting full payload.
+    small_header_zip = tmp_path / "small_header.zip"
+    with zipfile.ZipFile(small_header_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("pack/language.json", json.dumps({"code": "bomb", "rapidocr_lang": "LATIN"}))
+        zf.writestr("pack/payload.bin", b"A" * 10)
+
+    real_open = zipfile.ZipFile.open
+
+    def _bomb_open(
+        self: zipfile.ZipFile, name: str | zipfile.ZipInfo, *args: object, **kwargs: object
+    ) -> object:
+        member_name = name.filename if isinstance(name, zipfile.ZipInfo) else name
+        if member_name == "pack/payload.bin":
+            return io.BytesIO(b"A" * 100_000)
+        return real_open(self, name, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", _bomb_open)
+    with pytest.raises(ValueError, match="maximum uncompressed size limit"):
+        install_language_pack_from_path(small_header_zip, lang_dir=tmp_path / "langs")

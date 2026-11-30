@@ -2,6 +2,15 @@
 
 All notable changes to `pdf-to-csv-table-extractor` will be documented in this file.
 
+## [1.0.3] - 2026-11-29
+
+### Performance & Memory
+- **Page-by-page streaming & bounded multi-threaded memory window:** Replaced eager full-document page rendering with lazy streaming (`open_input_pages` / `OpenedInputPages`, exported at package root, and `OpenCVBackend.extract_pages_streaming`). Single-worker mode (`workers=1`) now holds at most **1 rendered page** in RAM at a time, and multi-threaded mode (`workers=N`) bounds in-flight rendered bitmaps to **`<= N`** while preserving exact output page and row order. Note: passing `--debug-dir` / `debug_dir` retains processed page images in memory until final debug overlay export.
+
+### Fixed & Hardened
+- **Resource lifecycle, GPU worker clamp & input bounds:** Closed `pypdfium2.PdfDocument` and multi-frame TIFF handles reliably via `OpenedInputPages.close()` and context-manager support (`with open_input_pages(...)`), clamped GPU execution to 1 worker on hybrid/stamped PDFs and `text_source="auto"|"ocr"`, streamed multi-frame TIFFs through a single handle, and fixed cumulative `max_total_pixels` enforcement.
+- **Validation, CLI & security hardening:** Validated `ExtractionConfig` parameters and `formula_guard` across all export entry points, disallowed `\t`/`\r` and trailing newline bypasses in `"non_numeric"` CSV guard, fixed `_unique_column_names` `_N` suffix collisions, normalized CLI batch export stems before deduplication, preserved dotted directory names, escaped dynamic Rich markup in `doctor`, and streamed language-pack ZIP extraction with real decompressed byte counting.
+
 ## [1.0.2] - 2026-11-28
 
 ### Added & Improved

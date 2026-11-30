@@ -357,3 +357,146 @@ def test_native_pdf_text_extraction_and_garbled_cmap_rejection(
         ("שלום", 85.0, 145.0),
         ("עולם", 10.0, 70.0),
     ]
+
+
+def test_opened_input_pages_close_before_iter_and_context_manager(
+    sample_test_pdf: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1: OpenedInputPages.close() and __enter__/__exit__ close PdfDocument even before iter."""
+    from pdf_table_extractor import OpenedInputPages, open_input_pages, pdf_loader
+
+    close_calls = 0
+    real_open_doc = pdf_loader._open_pdf_document
+
+    def _spy_open_doc(src: object) -> object:
+        doc = real_open_doc(src)  # type: ignore[arg-type]
+        real_close = doc.close
+
+        def _counting_close() -> None:
+            nonlocal close_calls
+            close_calls += 1
+            real_close()
+
+        monkeypatch.setattr(doc, "close", _counting_close)
+        return doc
+
+    monkeypatch.setattr(pdf_loader, "_open_pdf_document", _spy_open_doc)
+
+    # 1. Explicit .close() before calling next(opened.pages) closes PdfDocument exactly once.
+    opened = open_input_pages(sample_test_pdf, dpi=72)
+    assert isinstance(opened, OpenedInputPages)
+    opened.close()
+    opened.close()
+    assert close_calls == 1
+
+    # 2. Context manager __enter__/__exit__ closes PdfDocument cleanly without iteration.
+    close_calls = 0
+    with open_input_pages(sample_test_pdf, dpi=72) as ctx_opened:
+        assert ctx_opened.total_pages == 1
+    assert close_calls == 1
+
+
+def test_max_total_pixels_exact_boundary_and_multiframe_tiff_single_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F7 & F14: Exact max_total_pixels enforcement and single-handle multi-frame TIFF streaming."""
+    from pdf_table_extractor import open_input_pages
+
+    # 1. Multi-frame TIFF in bytes: frame 1 = 10x10 (100 px), frame 2 = 1x1 (1 px).
+    f1 = Image.new("RGB", (10, 10), (255, 255, 255))
+    f2 = Image.new("RGB", (1, 1), (255, 255, 255))
+    tiff_buf = io.BytesIO()
+    f1.save(tiff_buf, format="TIFF", save_all=True, append_images=[f2])
+    tiff_bytes = tiff_buf.getvalue()
+
+    open_count = 0
+    close_count = 0
+    real_img_open = Image.open
+
+    def _spy_img_open(*args: object, **kwargs: object) -> Image.Image:
+        nonlocal open_count, close_count
+        open_count += 1
+        im = real_img_open(*args, **kwargs)  # type: ignore[arg-type]
+        real_close = im.close
+
+        def _counting_close() -> None:
+            nonlocal close_count
+            close_count += 1
+            real_close()
+
+        im.close = _counting_close  # type: ignore[method-assign]
+        return im
+
+    monkeypatch.setattr("pdf_table_extractor.pdf_loader.Image.open", _spy_img_open)
+
+    # At exact boundary 100 px, frame 2 (1x1 -> 101 px) MUST fail citing (100 px), NOT (1 px).
+    with (
+        open_input_pages(tiff_bytes, max_total_pixels=100) as opened_tiff,
+        pytest.raises(ValueError, match=r"exceeds max_total_pixels \(100 px\)"),
+    ):
+        list(opened_tiff.pages)
+    assert open_count == 1
+    assert close_count == 1
+
+    # Early close before iterating multi-frame TIFF also closes the single handle once.
+    open_count = 0
+    close_count = 0
+    with open_input_pages(tiff_bytes):
+        pass
+    assert open_count == 1
+    assert close_count == 1
+    monkeypatch.undo()
+
+    # 2. Directory of images: 10x10 + 1x1 with max_total_pixels=100 -> cites (100 px), not (0 px).
+    img_dir = tmp_path / "budget_dir"
+    img_dir.mkdir()
+    f1.save(img_dir / "page_1.png")
+    f2.save(img_dir / "page_2.png")
+    with (
+        open_input_pages(img_dir, max_total_pixels=100) as opened_dir,
+        pytest.raises(ValueError, match=r"exceeds max_total_pixels \(100 px\)"),
+    ):
+        list(opened_dir.pages)
+
+    # 3. Sequence of inputs: 10x10 + 1x1 with max_total_pixels=100 -> cites (100 px), not (0 px).
+    with (
+        open_input_pages(
+            [img_dir / "page_1.png", img_dir / "page_2.png"], max_total_pixels=100
+        ) as opened_seq,
+        pytest.raises(ValueError, match=r"exceeds max_total_pixels \(100 px\)"),
+    ):
+        list(opened_seq.pages)
+
+
+def test_sequence_estimated_ocr_pages_and_hybrid_estimation(
+    sample_test_pdf: Path, tmp_path: Path
+) -> None:
+    """F2 & F12: Sequence estimates native PDF OCR pages and _estimate_pdf_ocr_pages detects
+    hybrid/stamped PDFs (vector text >= 3 chars + large raster image).
+    """
+    from pdf_table_extractor import open_input_pages
+    from tests.test_backends import _build_stamped_scanned_pdf
+
+    foo_pdf = SAMPLES_DIR / "foo.pdf"
+    scan_png = tmp_path / "scan.png"
+    Image.new("RGB", (100, 100), (255, 255, 255)).save(scan_png)
+
+    # Pure native PDFs in sequence -> estimated_ocr_pages == 0
+    with open_input_pages([foo_pdf, foo_pdf]) as opened_native:
+        assert opened_native.selected_count == 2
+        assert opened_native.estimated_ocr_pages == 0
+
+    # Mixed sequence [native PDF, raster PNG] -> estimated_ocr_pages == 1
+    with open_input_pages([foo_pdf, scan_png]) as opened_mixed:
+        assert opened_mixed.selected_count == 2
+        assert opened_mixed.estimated_ocr_pages == 1
+
+    # Stamped/hybrid PDF (>= 3 vector chars + large raster scan) -> estimated_ocr_pages == 1
+    stamped_pdf = _build_stamped_scanned_pdf(
+        Image.new("RGB", (400, 500), (255, 255, 255)),
+        "Page 1 of 1",
+        tmp_path / "stamped_est.pdf",
+    )
+    with open_input_pages(stamped_pdf) as opened_stamped:
+        assert opened_stamped.estimated_ocr_pages == 1
+    assert sample_test_pdf.is_file()

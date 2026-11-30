@@ -392,3 +392,72 @@ def test_cli_flags_and_error_handling(
     )
     assert strict_cuda.exit_code == 1
     assert "CUDA" in (strict_cuda.stderr or strict_cuda.output)
+
+
+def test_cli_normalized_stem_collision_dotted_dir_and_doctor_markup(tmp_path: Path) -> None:
+    """F3, F8 & F16: Normalized stem collision prevention, dotted folder name preservation,
+    Rich-bracket escaping in doctor, and 1.0.3 CLI version.
+    """
+    ver_res = runner.invoke(app, ["--version"])
+    assert ver_res.exit_code == 0
+    assert "1.0.3" in ver_res.stdout
+
+    # 1. Batch inputs whose raw stems differ (`report[1]` vs `report(1)`) but sanitize identically.
+    straight_pdf = SAMPLES_DIR / "foo.pdf"
+    p_brackets = tmp_path / "report[1].pdf"
+    p_parens = tmp_path / "report(1).pdf"
+    p_brackets.write_bytes(straight_pdf.read_bytes())
+    p_parens.write_bytes(straight_pdf.read_bytes())
+
+    coll_out = tmp_path / "coll_out"
+    res_coll = runner.invoke(
+        app,
+        [
+            "extract",
+            str(p_brackets),
+            str(p_parens),
+            "-o",
+            str(coll_out),
+            "--text-source",
+            "native",
+            "--device",
+            "cpu",
+        ],
+    )
+    assert res_coll.exit_code == 0, res_coll.stdout
+    assert (coll_out / "report_1_manifest.json").is_file()
+    assert (coll_out / "report_1_2_manifest.json").is_file()
+    assert len(list(coll_out.glob("*.csv"))) == 2
+
+    # 2. Dotted folder name `scans_v1.2/` preserves `.2` instead of truncating at dot.
+    dotted_dir = tmp_path / "scans_v1.2"
+    dotted_dir.mkdir()
+    img = render_table_page_image(
+        [
+            {
+                "y_start": 200,
+                "col_widths": [360, 360],
+                "rows": [["ColA", "ColB"], ["1", "2"]],
+            }
+        ],
+        title="Dotted Folder",
+    )
+    img.save(dotted_dir / "page_1.png")
+    dotted_out = tmp_path / "dotted_out"
+    res_dotted = runner.invoke(
+        app,
+        ["extract", str(dotted_dir), "-o", str(dotted_out), "--device", "cpu"],
+    )
+    assert res_dotted.exit_code == 0, res_dotted.stdout
+    assert (dotted_out / "scans_v1.2_manifest.json").is_file()
+    assert any(p.name.startswith("scans_v1.2_") for p in dotted_out.glob("*.csv"))
+
+    # 3. `doctor` renders literal `[dev]` in PDF2CSV_LANG_DIR without Rich tag stripping.
+    bracket_lang_dir = tmp_path / "packs[dev]"
+    doc_res = runner.invoke(
+        app,
+        ["doctor"],
+        env={"PDF2CSV_LANG_DIR": str(bracket_lang_dir), "COLUMNS": "200"},
+    )
+    assert doc_res.exit_code == 0, doc_res.stdout
+    assert "packs[dev]" in " ".join(doc_res.stdout.split())

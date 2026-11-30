@@ -138,6 +138,64 @@ def test_exporter_csv_bom_manifest_and_zip(tmp_path: Path) -> None:
         assert "report_manifest.json" in names
 
 
+def test_exporter_preserves_dotted_directory_stem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C2: Python API export_csvs()/export_zip()/export_result() preserve dotted dir names."""
+    from pdf_table_extractor import ExtractionConfig, extract_tables
+
+    dotted_dir = tmp_path / "scans_v1.2"
+    dotted_dir.mkdir()
+    Image.new("RGB", (40, 40), (255, 255, 255)).save(dotted_dir / "page1.png")
+
+    # End-to-end extraction from dotted directory + export_csvs() / export_zip()
+    res = extract_tables(dotted_dir, ExtractionConfig(text_source="native"))
+    exported = res.export_csvs(tmp_path / "py_out")
+    assert exported["manifest_path"].name == "scans_v1.2_manifest.json"
+
+    zip_file = res.export_zip(tmp_path / "py_zip" / "scans_v1.2_tables.zip")
+    with zipfile.ZipFile(zip_file) as zf:
+        assert "scans_v1.2_manifest.json" in zf.namelist()
+
+    # Non-empty groups also preserve `.2` in CSV filenames and ZIP entries.
+    group = _sample_group(has_header=True)
+    dir_result = ExtractionResult(
+        source_pdf=dotted_dir,
+        backend="opencv",
+        resolved_device="cpu",
+        execution_provider="CPUExecutionProvider",
+        total_pages=1,
+        processed_pages=[1],
+        raw_tables=[],
+        groups=[group],
+    )
+    out = export_result(dir_result, tmp_path / "dir_csvs")
+    assert out["manifest_path"].name == "scans_v1.2_manifest.json"
+    assert [p.name for p in out["csv_files"]] == ["scans_v1.2_table_01_date_amount.csv"]
+
+    zip_out = dir_result.export_zip(tmp_path / "dir_zip" / "bundle.zip")
+    with zipfile.ZipFile(zip_out) as zf:
+        assert set(zf.namelist()) == {
+            "scans_v1.2_table_01_date_amount.csv",
+            "scans_v1.2_manifest.json",
+        }
+
+    # Relative "." directory resolves to the actual directory name instead of empty stem.
+    monkeypatch.chdir(dotted_dir)
+    dot_result = ExtractionResult(
+        source_pdf=Path("."),
+        backend="opencv",
+        resolved_device="cpu",
+        execution_provider="CPUExecutionProvider",
+        total_pages=1,
+        processed_pages=[1],
+        raw_tables=[],
+        groups=[group],
+    )
+    dot_out = export_result(dot_result, tmp_path / "dot_out")
+    assert dot_out["manifest_path"].name == "scans_v1.2_manifest.json"
+
+
 def test_debug_viz_overlays_cover_headers_continuations_unmatched_and_nobbox(
     tmp_path: Path,
 ) -> None:
@@ -376,3 +434,23 @@ def test_pythonic_table_group_and_result_formats(
     assert dfs["table_01_state_handgun"]["pandas_cols"]["State"] == ["Alabama", "Alaska"]
     pl_dfs = result.to_polars()
     assert pl_dfs["table_01_state_handgun"]["polars_cols"]["State"] == ["Alabama", "Alaska"]
+
+
+def test_unique_column_names_suffix_collision() -> None:
+    """F9: _unique_column_names prevents duplicate _N suffixes across orderings."""
+    from pdf_table_extractor.models import _unique_column_names
+
+    cols_a = _unique_column_names(("A", "A", "A_2"), 3)
+    assert len(cols_a) == len(set(cols_a)) == 3
+    cols_b = _unique_column_names(("A_2", "A", "A"), 3)
+    assert len(cols_b) == len(set(cols_b)) == 3
+
+    grp = TableGroup(
+        group_id=1,
+        slug="table_01_a",
+        schema=TableSchema(True, ("A", "A", "A_2"), ("a", "a", "a_2"), 3, ("text", "text", "text")),
+        rows=[["1", "2", "3"]],
+    )
+    recs = grp.to_records()
+    assert len(recs[0]) == 3
+    assert set(recs[0].values()) == {"1", "2", "3"}
