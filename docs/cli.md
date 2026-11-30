@@ -37,6 +37,7 @@ pdf2csv-tables extract page1.png page2.png --separate-images -o output/
 | `--device` | `auto` | `auto`, `cpu`, `cuda`, or `rocm` (`--gpu-id`, `--strict-device`) |
 | `--zip` | `false` | Also write a `.zip` archive of all CSVs + manifest |
 | `--utf8-bom` | `false` | Prefix UTF-8 BOM for Microsoft Excel compatibility |
+| `--sanitize-formulas` | `none` | CWE-1236 CSV formula protection: `none`, `non_numeric`, or `strict` |
 | `--debug-dir` | none | Render bounding-box overlay PNGs for visual inspection |
 
 ## Diagnostics & Language Management

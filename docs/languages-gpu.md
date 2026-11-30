@@ -2,7 +2,7 @@
 
 ## RapidOCR Language Packs
 
-Default OCR language is English (`en`). Built-in RapidOCR language packs cover European Latin (`de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`, `sv`, `da`, `fi`, `no`, `cs`, `hu`, `ro`, `tr`, `vi`, ...), Cyrillic (`ru`, `uk`, `bg`, `sr`, `be`), Arabic (`ar`, `fa`, `ur`), Chinese (`zh`, `zh_tw`), Japanese (`ja`), Korean (`ko`), Devanagari (`hi`), Thai (`th`), Greek (`el`), Tamil (`ta`), Telugu (`te`), and Kannada (`ka`).
+Default OCR language is English (`en`). Built-in RapidOCR packs cover **50 popular languages** across 15 script models (plus ~40 silent regional script aliases): Global Latin (`de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`, `sv`, `da`, `fi`, `no`, `cs`, `hu`, `ro`, `tr`, `vi`, `id`, `ms`, `tl`, `sw`, `uz`, `az`, `af`, `ca`, `hr`, ...), Cyrillic (`ru`, `uk`, `bg`, `sr`, `be`), Right-to-Left Arabic script (`ar`, `fa`, `ur`), Chinese (`zh`, `zh_tw`), Japanese (`ja`), Korean (`ko`), Devanagari (`hi`, `mr`, `ne`), Thai (`th`), Greek (`el`), Tamil (`ta`), Telugu (`te`), and Kannada (`ka`). See the full interactive table at [TableCSV 50 OCR Languages](https://tablecsv.com/languages).
 
 - Pre-download models for air-gapped/offline use: `pdf2csv-tables languages install de ru ja`
 - Configure cache location via `--lang-dir` or `PDF2CSV_LANG_DIR`
