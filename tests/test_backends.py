@@ -1121,10 +1121,11 @@ def test_ocr_cache_key_and_worker_pool_thread_budget(
 
 def test_adaptive_det_scale_downscales_normal_pages_and_protects_dense_or_small_text() -> None:
     import numpy as np
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw
 
     from pdf_table_extractor.backends import opencv_backend as ob
     from pdf_table_extractor.cv_tables import DetectedGrid
+    from tests.conftest import _load_font
 
     # 1. Dense bordered grids: >=10 cols, narrow columns (<110px), or short rows (<26px).
     normal_grid = DetectedGrid(
@@ -1143,16 +1144,9 @@ def test_adaptive_det_scale_downscales_normal_pages_and_protects_dense_or_small_
     assert ob._is_dense_bordered_grid([short_row_grid]) is True
 
     # 2. Glyph height estimator distinguishes normal ~26px text, small ~12px text, and blank pages.
-    font_candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-    ]
-    font_path = next((p for p in font_candidates if Path(p).is_file()), None)
-    assert font_path is not None
-
     normal_img = Image.new("L", (1200, 600), 255)
     ndraw = ImageDraw.Draw(normal_img)
-    big_font = ImageFont.truetype(font_path, 34)
+    big_font = _load_font(34)
     for r in range(5):
         ndraw.text(
             (80, 60 + r * 80), "INV-2026-00412 ACME CORP TOTAL $4,250.00", fill=20, font=big_font
@@ -1162,7 +1156,7 @@ def test_adaptive_det_scale_downscales_normal_pages_and_protects_dense_or_small_
 
     tiny_img = Image.new("L", (1200, 600), 255)
     tdraw = ImageDraw.Draw(tiny_img)
-    tiny_font = ImageFont.truetype(font_path, 15)
+    tiny_font = _load_font(15)
     for r in range(6):
         tdraw.text((80, 60 + r * 40), "ALABAMA 1234 5678 9012 3456 7890", fill=20, font=tiny_font)
     tiny_gh = ob._estimate_glyph_height_px(np.asarray(tiny_img), [])
@@ -1200,24 +1194,18 @@ def test_selective_rec_skips_prose_boxes_restores_use_rec_and_handles_zero_table
     from types import SimpleNamespace
 
     import numpy as np
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw
 
     from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
     from pdf_table_extractor.cv_tables import DetectedGrid
     from pdf_table_extractor.languages import resolve_rapidocr_config
     from pdf_table_extractor.models import PageImage
-
-    font_candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-    ]
-    font_path = next((p for p in font_candidates if Path(p).is_file()), None)
-    assert font_path is not None
+    from tests.conftest import _load_font
 
     # Build a 2125x2750 page with large text (prose + table cells) so Adaptive Det downscales.
     page_img = Image.new("RGB", (2125, 2750), (255, 255, 255))
     draw = ImageDraw.Draw(page_img)
-    font = ImageFont.truetype(font_path, 36)
+    font = _load_font(36)
     for idx in range(6):
         draw.text(
             (150, 120 + idx * 70),
@@ -1393,12 +1381,13 @@ def test_round2_opencv_backend_flanked_native_degenerate_box_mixed_font_nan_and_
     from types import SimpleNamespace
 
     import numpy as np
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw
 
     from pdf_table_extractor.backends import opencv_backend as ob
     from pdf_table_extractor.cv_tables import DetectedGrid, OcrToken
     from pdf_table_extractor.languages import resolve_rapidocr_config
     from pdf_table_extractor.models import PageImage
+    from tests.conftest import _load_font
 
     # 1. High #1: Flanked native table between two raster tables must NOT be wiped out.
     g_raster_top = DetectedGrid(50, 50, 450, 170, (50, 110, 170), (50, 250, 450))
@@ -1523,15 +1512,9 @@ def test_round2_opencv_backend_flanked_native_degenerate_box_mixed_font_nan_and_
 
     # 3. Medium #4: _estimate_glyph_height_px measures each grid individually (ignoring huge
     #    headings between tables) and also checks outside regions when include_outside=True.
-    font_candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-    ]
-    font_path = next((p for p in font_candidates if Path(p).is_file()), None)
-    assert font_path is not None
-    big_f = ImageFont.truetype(font_path, 38)
-    huge_f = ImageFont.truetype(font_path, 52)
-    tiny_f = ImageFont.truetype(font_path, 15)
+    big_f = _load_font(38)
+    huge_f = _load_font(52)
+    tiny_f = _load_font(15)
 
     # 3a. Two separated grids: 38px top grid, 52px heading in between, 15px bottom grid.
     mix_img = Image.new("L", (1200, 1000), 255)
