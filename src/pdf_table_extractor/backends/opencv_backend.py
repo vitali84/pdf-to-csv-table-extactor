@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import math
 import os
 import queue
 import threading
@@ -12,9 +13,14 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
+import cv2
+import numpy as np
+from PIL import Image
+
 from pdf_table_extractor.cv_tables import (
     DetectedGrid,
     OcrToken,
+    _token_inside_grid,
     detect_bordered_tables,
     detect_borderless_tables,
     map_tokens_to_table,
@@ -41,6 +47,15 @@ _MAX_HIGH_DPI_SIDE_LEN = 4096
 _MAX_CACHED_WORKERS = 8
 _TABLE_ROI_CROP_AREA_RATIO = 0.65
 _TABLE_ROI_PAD_PX = 12
+_ADAPTIVE_DET_MIN_GLYPH_PX = 19.0
+_ADAPTIVE_DET_TARGET_GLYPH_PX = 15.0
+_ADAPTIVE_DET_COMPACT_TARGET_GLYPH_PX = 18.0
+_ADAPTIVE_DET_MIN_LONG_SIDE = 1152
+_ADAPTIVE_DET_MIN_SHORT_SIDE = 736
+_ADAPTIVE_DET_MIN_SCALE_DELTA = 0.88
+# Quantize adaptive Det long-side targets to coarse buckets so multi-page documents reuse identical
+# tensor shapes on GPU backends (avoids MIOpen / cuDNN kernel JIT churn across pages).
+_ADAPTIVE_DET_BUCKETS: tuple[int, ...] = (1280, 1600, 1920)
 
 
 def _compute_max_side_len(dpi: int) -> int:
@@ -48,6 +63,132 @@ def _compute_max_side_len(dpi: int) -> int:
     if dpi <= 250:
         return _DEFAULT_MAX_SIDE_LEN
     return min(_MAX_HIGH_DPI_SIDE_LEN, max(_DEFAULT_MAX_SIDE_LEN, round(dpi * 11.5)))
+
+
+def _is_dense_bordered_grid(grids: Sequence[DetectedGrid]) -> bool:
+    """Return True if any bordered grid is dense enough to require full-resolution Det."""
+    for g in grids:
+        col_widths = [g.col_bounds[i + 1] - g.col_bounds[i] for i in range(g.num_cols)]
+        row_heights = [g.row_bounds[i + 1] - g.row_bounds[i] for i in range(g.num_rows)]
+        min_cw = min(col_widths) if col_widths else 999
+        med_rh = float(np.median(row_heights)) if row_heights else 999.0
+        if g.num_cols >= 10 or min_cw < 110 or med_rh < 26.0:
+            return True
+    return False
+
+
+def _is_compact_bordered_grid(grids: Sequence[DetectedGrid]) -> bool:
+    """Return True for tightly stacked multi-row tables that benefit from finer Det boxes."""
+    for g in grids:
+        row_heights = [g.row_bounds[i + 1] - g.row_bounds[i] for i in range(g.num_rows)]
+        med_rh = float(np.median(row_heights)) if row_heights else 999.0
+        if g.num_rows >= 20 or med_rh < 36.0:
+            return True
+    return False
+
+
+def _measure_roi_glyph_height(roi: np.ndarray, *, min_components: int = 15) -> float | None:
+    """Measure 70th-percentile ink glyph height (cap/digit height) in `roi`, or `None` if sparse."""
+    if roi.size == 0:
+        return None
+    bw = cv2.adaptiveThreshold(roi, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 25, 12)
+    # Strip horizontal/vertical table rules so border segments do not skew glyph heights.
+    h_k = cv2.getStructuringElement(cv2.MORPH_RECT, (45, 1))
+    v_k = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 45))
+    bw = cv2.subtract(bw, cv2.morphologyEx(bw, cv2.MORPH_OPEN, h_k))
+    bw = cv2.subtract(bw, cv2.morphologyEx(bw, cv2.MORPH_OPEN, v_k))
+
+    n_labels, _labels, stats, _ = cv2.connectedComponentsWithStats(bw, connectivity=8)
+    glyph_hs: list[int] = []
+    for i in range(1, n_labels):
+        cw = int(stats[i, cv2.CC_STAT_WIDTH])
+        ch = int(stats[i, cv2.CC_STAT_HEIGHT])
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        if 6 <= ch <= 65 and 2 <= cw <= 80 and area >= 10:
+            glyph_hs.append(ch)
+    if len(glyph_hs) < min_components:
+        return None
+    return float(np.percentile(glyph_hs, 70))
+
+
+def _estimate_glyph_height_px(
+    gray: np.ndarray,
+    grids: Sequence[DetectedGrid],
+    *,
+    include_outside: bool = False,
+) -> float:
+    """Fast (<10 ms) OpenCV estimator of 70th-percentile cap/digit glyph height in pixels.
+
+    Measures each bordered grid individually (taking the minimum so inter-table headings cannot
+    bias upward), and optionally checks the masked non-grid region when searching for borderless
+    tables alongside bordered ones.
+    """
+    h, w = gray.shape[:2]
+    if grids:
+        samples: list[float] = []
+        for g in grids:
+            gx1 = max(0, min(w, g.x1))
+            gy1 = max(0, min(h, g.y1))
+            gx2 = max(gx1, min(w, g.x2))
+            gy2 = max(gy1, min(h, g.y2))
+            est = _measure_roi_glyph_height(gray[gy1:gy2, gx1:gx2], min_components=15)
+            if est is not None:
+                samples.append(est)
+        if include_outside:
+            masked = gray.copy()
+            for g in grids:
+                gx1 = max(0, min(w, g.x1))
+                gy1 = max(0, min(h, g.y1))
+                gx2 = max(gx1, min(w, g.x2))
+                gy2 = max(gy1, min(h, g.y2))
+                masked[gy1:gy2, gx1:gx2] = 255
+            outside_est = _measure_roi_glyph_height(masked, min_components=25)
+            if outside_est is not None:
+                samples.append(outside_est)
+        return min(samples) if samples else 16.0
+
+    est = _measure_roi_glyph_height(gray, min_components=15)
+    # Conservatively keep full resolution when text is too sparse or faint to measure reliably.
+    return est if est is not None else 16.0
+
+
+def _pick_adaptive_det_scale(
+    work_w: int,
+    work_h: int,
+    max_side_len: int,
+    glyph_h: float,
+    is_dense_grid: bool,
+    *,
+    is_compact_grid: bool = False,
+) -> float:
+    """Return safe Det downscale factor (<= 1.0) keeping glyphs crisp & short side >= 736."""
+    long_side = max(work_w, work_h)
+    short_side = min(work_w, work_h)
+    if long_side <= _ADAPTIVE_DET_MIN_LONG_SIDE or short_side <= _ADAPTIVE_DET_MIN_SHORT_SIDE:
+        return 1.0
+    target_glyph_px = (
+        _ADAPTIVE_DET_COMPACT_TARGET_GLYPH_PX if is_compact_grid else _ADAPTIVE_DET_TARGET_GLYPH_PX
+    )
+    min_glyph_px = max(_ADAPTIVE_DET_MIN_GLYPH_PX, target_glyph_px + 2.0)
+    if is_dense_grid or glyph_h < min_glyph_px:
+        return 1.0
+
+    effective_max = min(max_side_len, long_side)
+    glyph_scale = target_glyph_px / glyph_h
+    raw_side = round((long_side * glyph_scale) / 32.0) * 32
+    # Prevent downscaling short side below DBNet's Det.limit_side_len (736), which would cause
+    # RapidOCR to upscale the downscaled image back to 736 (blurrier and slower).
+    min_long_for_short = (
+        math.ceil((_ADAPTIVE_DET_MIN_SHORT_SIDE * long_side / short_side) / 32.0) * 32
+    )
+    min_needed = max(raw_side, _ADAPTIVE_DET_MIN_LONG_SIDE, min_long_for_short)
+    target_long = next((b for b in _ADAPTIVE_DET_BUCKETS if b >= min_needed), effective_max)
+    if target_long >= effective_max:
+        return 1.0
+    scale = target_long / float(long_side)
+    if scale >= _ADAPTIVE_DET_MIN_SCALE_DELTA:
+        return 1.0
+    return scale
 
 
 def _read_cgroup_cpu_limit(
@@ -246,10 +387,6 @@ def _compute_table_union_crop(
     if not force and (crop_area / (page_w * page_h)) >= _TABLE_ROI_CROP_AREA_RATIO:
         return None
     return (ux1, uy1, ux2, uy2)
-
-
-def _token_in_box(tok: OcrToken, box: tuple[int, int, int, int]) -> bool:
-    return box[0] <= tok.cx <= box[2] and box[1] <= tok.cy <= box[3]
 
 
 def _count_populated_grid_cells(
@@ -471,7 +608,6 @@ class OpenCVBackend:
         self._lock = threading.RLock()
         self._pool_lock = threading.Lock()
         self._pool_idle: list[OpenCVBackend] = []
-        self._worker_pool_threads: int | None = None
 
     def _get_ocr(
         self,
@@ -573,6 +709,9 @@ class OpenCVBackend:
 
         tokens: list[OcrToken] = []
         for text, score, box in zip(txts, scores, boxes, strict=True):
+            conf = float(score)
+            if not math.isfinite(conf):
+                continue
             cleaned = clean_cell_text(str(text))
             if not cleaned:
                 continue
@@ -585,7 +724,196 @@ class OpenCVBackend:
                     y1=min(ys),
                     x2=max(xs),
                     y2=max(ys),
-                    confidence=float(score),
+                    confidence=conf,
+                )
+            )
+        return tokens
+
+    def _run_selective_page_ocr(
+        self,
+        page: PageImage,
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+        resolved: ResolvedRapidOCRLanguage,
+        *,
+        bordered_grids: Sequence[DetectedGrid],
+        detect_borderless: bool,
+        crop_box: tuple[int, int, int, int] | None = None,
+    ) -> list[OcrToken]:
+        """Run Adaptive Det + Selective Rec so only table cells are recognized at full resolution.
+
+        1. Measure text glyph height (<10 ms) and bordered grid density; safely shrink large-glyph
+           pages for the Det pass only while keeping tiny/dense grids at untouched full resolution.
+        2. Run Det-only (`use_det=True, use_cls=False, use_rec=False`) to locate all text boxes.
+        3. Detect any borderless tables purely from box geometry, discard every box outside
+           bordered + borderless tables, and crop ONLY table boxes from the original full-res image
+           for Rec. Falls back seamlessly to `_run_page_ocr` for custom/mock OCR callables.
+        """
+        with self._lock:
+            ocr = self._get_ocr(config, accelerator, resolved)
+            supports_selective = callable(getattr(ocr, "crop_text_regions", None)) and callable(
+                getattr(ocr, "recognize_txt", None)
+            )
+            if not supports_selective:
+                return self._run_page_ocr(page, config, accelerator, resolved, crop_box=crop_box)
+
+            img = page.image
+            x_off = 0.0
+            y_off = 0.0
+            if crop_box is not None:
+                img = img.crop(crop_box)
+                x_off = float(crop_box[0])
+                y_off = float(crop_box[1])
+            rgb_img = img if img.mode == "RGB" else img.convert("RGB")
+            work_rgb = np.asarray(rgb_img)
+            work_h, work_w = work_rgb.shape[:2]
+
+            max_side_len = _compute_max_side_len(config.dpi)
+            is_dense = _is_dense_bordered_grid(bordered_grids)
+            is_compact = _is_compact_bordered_grid(bordered_grids)
+            det_scale = 1.0
+            if (
+                not is_dense
+                and max(work_w, work_h) > _ADAPTIVE_DET_MIN_LONG_SIDE
+                and min(work_w, work_h) > _ADAPTIVE_DET_MIN_SHORT_SIDE
+            ):
+                work_gray = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2GRAY)
+                glyph_grids: Sequence[DetectedGrid] = () if crop_box is not None else bordered_grids
+                glyph_h = _estimate_glyph_height_px(
+                    work_gray,
+                    glyph_grids,
+                    include_outside=bool(detect_borderless and crop_box is None),
+                )
+                det_scale = _pick_adaptive_det_scale(
+                    work_w,
+                    work_h,
+                    max_side_len,
+                    glyph_h,
+                    is_dense,
+                    is_compact_grid=is_compact,
+                )
+
+            if det_scale < 1.0:
+                dw = max(32, round(work_w * det_scale))
+                dh = max(32, round(work_h * det_scale))
+                det_pil = Image.fromarray(
+                    cv2.resize(work_rgb, (dw, dh), interpolation=cv2.INTER_AREA)
+                )
+                sx = work_w / float(dw)
+                sy = work_h / float(dh)
+            else:
+                det_pil = rgb_img
+                sx = 1.0
+                sy = 1.0
+
+            prev_use_rec = getattr(ocr, "use_rec", True)
+            try:
+                det_res = ocr(det_pil, use_det=True, use_cls=False, use_rec=False)
+            finally:
+                if hasattr(ocr, "use_rec"):
+                    ocr.use_rec = prev_use_rec
+
+            raw_boxes = getattr(det_res, "boxes", None)
+            if raw_boxes is None or len(raw_boxes) == 0:
+                return []
+
+            work_boxes: list[np.ndarray] = []
+            geom_tokens: list[OcrToken] = []
+            for bx in raw_boxes:
+                pts = np.asarray(bx, dtype=np.float32)
+                if det_scale < 1.0:
+                    scaled = np.empty_like(pts)
+                    scaled[:, 0] = np.clip(pts[:, 0] * sx, 0.0, float(work_w))
+                    scaled[:, 1] = np.clip(pts[:, 1] * sy, 0.0, float(work_h))
+                else:
+                    scaled = pts
+                bx_min_x = float(np.min(scaled[:, 0]))
+                bx_max_x = float(np.max(scaled[:, 0]))
+                bx_min_y = float(np.min(scaled[:, 1]))
+                bx_max_y = float(np.max(scaled[:, 1]))
+                # Skip degenerate/edge-clipped boxes (< 2 px): cv2.warpPerspective treats dsize=0
+                # as full image dimensions, which would feed full-page crops into recognize_txt().
+                if (bx_max_x - bx_min_x) < 2.0 or (bx_max_y - bx_min_y) < 2.0:
+                    continue
+                if len(scaled) >= 4:
+                    edge_w = max(
+                        float(np.linalg.norm(scaled[0] - scaled[1])),
+                        float(np.linalg.norm(scaled[2] - scaled[3])),
+                    )
+                    edge_h = max(
+                        float(np.linalg.norm(scaled[0] - scaled[3])),
+                        float(np.linalg.norm(scaled[1] - scaled[2])),
+                    )
+                    if edge_w < 2.0 or edge_h < 2.0:
+                        continue
+                work_boxes.append(scaled)
+                geom_tokens.append(
+                    OcrToken(
+                        text="x",
+                        x1=bx_min_x + x_off,
+                        y1=bx_min_y + y_off,
+                        x2=bx_max_x + x_off,
+                        y2=bx_max_y + y_off,
+                        confidence=1.0,
+                    )
+                )
+
+            target_grids: list[DetectedGrid] = list(bordered_grids)
+            if detect_borderless and crop_box is None:
+                target_grids.extend(
+                    detect_borderless_tables(page, geom_tokens, list(bordered_grids))
+                )
+            if not target_grids:
+                return []
+
+            kept_pairs = [
+                (wbx, tok)
+                for wbx, tok in zip(work_boxes, geom_tokens, strict=True)
+                if any(_token_inside_grid(tok, g, margin=6.0) for g in target_grids)
+            ]
+            if not kept_pairs:
+                return []
+
+            from rapidocr.main import RapidOCRError
+
+            bgr = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2BGR)
+            crops = ocr.crop_text_regions(
+                bgr, np.array([pair[0] for pair in kept_pairs], dtype=np.float32)
+            )
+            try:
+                rec_res = ocr.recognize_txt(crops)
+            except RapidOCRError:
+                return []
+            except ModuleNotFoundError as exc:
+                if "bidi" in str(exc).lower():
+                    raise ModuleNotFoundError(
+                        "RTL OCR requires the optional dependency 'python-bidi'. "
+                        "Install it with: pip install 'pdf-to-csv-table-extractor[rtl]'"
+                    ) from exc
+                raise
+
+        txts = getattr(rec_res, "txts", None)
+        scores = getattr(rec_res, "scores", None)
+        if txts is None or scores is None:
+            return []
+
+        min_conf = max(0.0, min(1.0, config.min_confidence / 100.0))
+        tokens: list[OcrToken] = []
+        for text, score, (_wbx, tok) in zip(txts, scores, kept_pairs, strict=True):
+            conf = float(score)
+            if not math.isfinite(conf) or conf < min_conf:
+                continue
+            cleaned = clean_cell_text(str(text))
+            if not cleaned:
+                continue
+            tokens.append(
+                OcrToken(
+                    text=cleaned,
+                    x1=tok.x1,
+                    y1=tok.y1,
+                    x2=tok.x2,
+                    y2=tok.y2,
+                    confidence=conf,
                 )
             )
         return tokens
@@ -605,6 +933,30 @@ class OpenCVBackend:
         actually populate each detected bordered grid; unpopulated raster grids automatically
         fall back to RapidOCR so tables are never silently dropped.
         """
+        use_legacy_ocr = (
+            "_run_page_ocr" in self.__dict__
+            or getattr(type(self), "_run_page_ocr", None) is not _DEFAULT_RUN_PAGE_OCR
+        )
+
+        def _dispatch_ocr(
+            lang_cfg: ResolvedRapidOCRLanguage,
+            target_grids: Sequence[DetectedGrid],
+            *,
+            detect_borderless: bool,
+            crop_box: tuple[int, int, int, int] | None,
+        ) -> list[OcrToken]:
+            if use_legacy_ocr:
+                return self._run_page_ocr(page, config, accelerator, lang_cfg, crop_box=crop_box)
+            return self._run_selective_page_ocr(
+                page,
+                config,
+                accelerator,
+                lang_cfg,
+                bordered_grids=target_grids,
+                detect_borderless=detect_borderless,
+                crop_box=crop_box,
+            )
+
         if _page_uses_native_text(page, config):
             native_tokens = list(page.native_tokens or ())
             if config.text_source == "auto" and bordered_grids:
@@ -623,16 +975,29 @@ class OpenCVBackend:
                         crop_box = _compute_table_union_crop(
                             unpopulated, page.width, page.height, force=True
                         )
+                        target_grids: Sequence[DetectedGrid] = unpopulated
+                        detect_bl = False
                     elif not config.borderless_tables:
                         crop_box = _compute_table_union_crop(unpopulated, page.width, page.height)
+                        target_grids = unpopulated
+                        detect_bl = False
                     else:
                         crop_box = None
+                        target_grids = bordered_grids
+                        detect_bl = True
 
-                    ocr_tokens = self._run_page_ocr(
-                        page, config, accelerator, lang_cfg, crop_box=crop_box
+                    ocr_tokens = _dispatch_ocr(
+                        lang_cfg,
+                        target_grids,
+                        detect_borderless=detect_bl,
+                        crop_box=crop_box,
                     )
                     if crop_box is not None:
-                        kept_native = [t for t in native_tokens if not _token_in_box(t, crop_box)]
+                        kept_native = [
+                            t
+                            for t in native_tokens
+                            if not any(_token_inside_grid(t, g, margin=6.0) for g in unpopulated)
+                        ]
                         return kept_native + ocr_tokens, False
                     return ocr_tokens, False
             return native_tokens, True
@@ -646,7 +1011,12 @@ class OpenCVBackend:
         if not config.borderless_tables and bordered_grids:
             crop_box = _compute_table_union_crop(bordered_grids, page.width, page.height)
 
-        tokens = self._run_page_ocr(page, config, accelerator, lang_cfg, crop_box=crop_box)
+        tokens = _dispatch_ocr(
+            lang_cfg,
+            bordered_grids,
+            detect_borderless=config.borderless_tables,
+            crop_box=crop_box,
+        )
         return tokens, False
 
     def _extract_with_context(
@@ -747,24 +1117,17 @@ class OpenCVBackend:
                 if self._ort_intra_threads is not None:
                     worker._ort_intra_threads = self._ort_intra_threads
                 elif (
-                    worker._ort_intra_threads is None or worker._ort_intra_threads > target_threads
+                    worker._ocr is None
+                    or worker._ort_intra_threads is None
+                    or worker._ort_intra_threads > target_threads
                 ):
                     worker._ort_intra_threads = target_threads
                 checked_out.append(worker)
 
             missing = num_workers - len(checked_out)
             if missing > 0:
-                if self._ort_intra_threads is not None:
-                    threads = self._ort_intra_threads
-                elif (
-                    self._worker_pool_threads is None or target_threads < self._worker_pool_threads
-                ):
-                    self._worker_pool_threads = target_threads
-                    threads = target_threads
-                else:
-                    threads = self._worker_pool_threads
                 for _ in range(missing):
-                    checked_out.append(self._create_worker_backend(threads))
+                    checked_out.append(self._create_worker_backend(target_threads))
             return checked_out
 
     def _return_worker_backends(self, workers: Sequence[OpenCVBackend]) -> None:
@@ -1005,3 +1368,4 @@ class OpenCVBackend:
 
 
 _DEFAULT_EXTRACT_WITH_METADATA = OpenCVBackend.extract_with_metadata
+_DEFAULT_RUN_PAGE_OCR = OpenCVBackend._run_page_ocr

@@ -516,3 +516,48 @@ def test_sequence_estimated_ocr_pages_and_hybrid_estimation(
     with open_input_pages(stamped_pdf) as opened_stamped:
         assert opened_stamped.estimated_ocr_pages == 1
     assert sample_test_pdf.is_file()
+
+
+def test_multiframe_tiff_inside_directory_streaming_and_page_selection(tmp_path: Path) -> None:
+    """Round 2 Low #4: Multi-frame TIFF inside a folder streams cleanly with exact page numbers."""
+    from pdf_table_extractor import open_input_pages
+
+    folder = tmp_path / "mixed_folder"
+    folder.mkdir()
+
+    # page 1: 40x30 PNG, pages 2-3: 2-frame TIFF (50x40, 60x50), page 4: 70x60 PNG.
+    Image.new("RGB", (40, 30), (255, 255, 255)).save(folder / "doc_1.png")
+    t1 = Image.new("RGB", (50, 40), (240, 240, 240))
+    t2 = Image.new("RGB", (60, 50), (220, 220, 220))
+    t1.save(folder / "doc_2.tiff", format="TIFF", save_all=True, append_images=[t2])
+    Image.new("RGB", (70, 60), (200, 200, 200)).save(folder / "doc_3.png")
+
+    # 1. Full folder streams all 4 logical pages with exact dimensions & sequential page numbers.
+    with open_input_pages(folder) as opened:
+        assert opened.total_pages == 4
+        assert opened.selected_count == 4
+        streamed = list(opened.pages)
+    assert [(p.page_number, p.width, p.height) for p in streamed] == [
+        (1, 40, 30),
+        (2, 50, 40),
+        (3, 60, 50),
+        (4, 70, 60),
+    ]
+
+    # 2. Sub-selecting frame 2 of the TIFF (global page 3) + final PNG (page 4).
+    with open_input_pages(folder, pages="3-4") as opened_sub:
+        assert opened_sub.total_pages == 4
+        assert opened_sub.selected_count == 2
+        sub_pages = list(opened_sub.pages)
+    assert [(p.page_number, p.width, p.height) for p in sub_pages] == [
+        (3, 60, 50),
+        (4, 70, 60),
+    ]
+
+    # 3. Accumulated pixel budget propagates cleanly across the multi-frame TIFF frames.
+    #    40*30 (1200) + 50*40 (2000) = 3200 <= 3500; frame 2 adds 3000 -> 6200 > 3500!
+    with (
+        open_input_pages(folder, max_total_pixels=3500) as opened_budget,
+        pytest.raises(ValueError, match="max_total_pixels"),
+    ):
+        list(opened_budget.pages)

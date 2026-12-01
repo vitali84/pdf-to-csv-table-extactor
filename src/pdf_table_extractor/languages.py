@@ -1462,43 +1462,48 @@ def remove_language(
             del _REGISTERED_PACKS[canonical]
             removed = True
 
-    # Also remove managed downloaded RapidOCR recognition model (and its dict) if present.
+    # Also remove managed downloaded RapidOCR recognition models (ONNX & Torch + dicts) if present.
     pack = packs.get(canonical)
     if pack is not None and pack.rapidocr_lang:
         try:
-            from rapidocr import LangRec
+            from rapidocr import EngineType, LangRec
 
             member = getattr(LangRec, pack.rapidocr_lang, None)
             if member is not None:
-                info_tuple = _rapidocr_model_info_for_lang(member)
-                if info_tuple is not None:
+                rapid_dir = get_languages_dir(lang_dir) / "rapidocr"
+                existing_files: list[Path] = []
+                seen_paths: set[Path] = set()
+                for eng in (EngineType.ONNXRUNTIME, EngineType.TORCH):
+                    info_tuple = _rapidocr_model_info_for_lang(member, engine_type=eng)
+                    if info_tuple is None:
+                        continue
                     _, _, info = info_tuple
-                    rapid_dir = get_languages_dir(lang_dir) / "rapidocr"
                     model_file = rapid_dir / Path(info["model_dir"]).name
                     dict_url = info.get("dict_url")
                     dict_file = (rapid_dir / Path(dict_url).name) if dict_url else None
+                    for cand in (model_file, dict_file):
+                        if cand is not None and cand not in seen_paths and cand.is_file():
+                            seen_paths.add(cand)
+                            existing_files.append(cand)
 
-                    if model_file.is_file() or (dict_file is not None and dict_file.is_file()):
-                        shared_others = [
-                            p.code
-                            for p in _BUILTIN_PACKS
-                            if p.rapidocr_lang == pack.rapidocr_lang and p.code != canonical
-                        ]
-                        if shared_others:
-                            _warnings.warn(
-                                f"Removing cached RapidOCR {pack.rapidocr_lang} model for "
-                                f"{canonical!r} also removes the shared model used by: "
-                                f"{', '.join(shared_others[:6])}"
-                                + ("..." if len(shared_others) > 6 else ""),
-                                UserWarning,
-                                stacklevel=2,
-                            )
-                        if model_file.is_file():
-                            model_file.unlink()
-                            removed = True
-                        if dict_file is not None and dict_file.is_file():
-                            dict_file.unlink()
-                            removed = True
+                if existing_files:
+                    shared_others = [
+                        p.code
+                        for p in _BUILTIN_PACKS
+                        if p.rapidocr_lang == pack.rapidocr_lang and p.code != canonical
+                    ]
+                    if shared_others:
+                        _warnings.warn(
+                            f"Removing cached RapidOCR {pack.rapidocr_lang} model for "
+                            f"{canonical!r} also removes the shared model used by: "
+                            f"{', '.join(shared_others[:6])}"
+                            + ("..." if len(shared_others) > 6 else ""),
+                            UserWarning,
+                            stacklevel=2,
+                        )
+                    for path_to_remove in existing_files:
+                        path_to_remove.unlink()
+                        removed = True
         except Exception:
             pass
 
@@ -1515,7 +1520,7 @@ def _dir_size_bytes(path: Path) -> int:
 
 def list_languages(lang_dir: Path | str | None = None) -> list[LanguageStatus]:
     """Return full status inventory for built-in, plugin, installed, and registered languages."""
-    from rapidocr import LangRec
+    from rapidocr import EngineType, LangRec
 
     packs, _ = get_language_registry(lang_dir)
     statuses: list[LanguageStatus] = []
@@ -1539,15 +1544,20 @@ def list_languages(lang_dir: Path | str | None = None) -> list[LanguageStatus]:
             member = getattr(LangRec, pack.rapidocr_lang, None)
             if member is not None:
                 try:
-                    info_tuple = _rapidocr_model_info_for_lang(member)
-                    if info_tuple is not None:
+                    seen_cached: set[Path] = set()
+                    for eng in (EngineType.ONNXRUNTIME, EngineType.TORCH):
+                        info_tuple = _rapidocr_model_info_for_lang(member, engine_type=eng)
+                        if info_tuple is None:
+                            continue
                         _, _, info = info_tuple
                         fname = Path(info["model_dir"]).name
                         cached = _find_cached_rapidocr_model(fname, lang_dir=lang_dir)
-                        if cached is not None:
+                        if cached is not None and cached not in seen_cached:
+                            seen_cached.add(cached)
                             installed = True
-                            model_file = str(cached)
-                            size_bytes = cached.stat().st_size
+                            if model_file is None:
+                                model_file = str(cached)
+                            size_bytes += cached.stat().st_size
                 except Exception:
                     pass
 

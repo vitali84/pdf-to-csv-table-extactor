@@ -2,6 +2,17 @@
 
 All notable changes to `pdf-to-csv-table-extractor` will be documented in this file.
 
+## [1.0.4] - 2026-12-01
+
+### Performance
+- **Adaptive Det + Selective Rec OCR pipeline:** Added fast OpenCV glyph-height & grid-density analysis snapping normal-font pages into fixed GPU-friendly Det buckets (`1280`, `1600`, `1920`) to eliminate ROCm/CUDA kernel JIT churn across multi-page documents while preserving full resolution on dense/tiny grids and narrow crops. `Det` now locates boxes first so `Rec` runs strictly on table cells cropped from the original full-resolution image (skipping non-table prose completely and running 0 ms `Rec` on prose-only pages). Delivers **~2.5×–2.9× faster** scanned table extraction on CPU and **~2.0×–2.9× faster** OCR on GPU (`AMD Radeon RX 9070 XT` ROCm 7.1) with zero golden accuracy regressions.
+- **Container cgroup-aware CPU budgeting & cold worker-pool recovery:** Detected Linux cgroup v2 and v1 (including nested hierarchies) quotas to avoid ONNX Runtime thread oversubscription in 1–2 vCPU containers, made the thread formula strictly monotonic across CPU counts, and fixed cold idle workers from native-text batches so subsequent OCR batches regain their full thread budget.
+
+### Fixed & Hardened
+- **Hybrid/mixed pages & OCR robustness:** Preserved flanked native tables sitting between raster tables on mixed pages, filtered degenerate `< 2 px` scaled/clipped boxes before `crop_text_regions()`, guarded `NaN` OCR confidence scores, and honored class-level `_run_page_ocr` overrides consistently.
+- **Language pack & ROCm Torch support:** Added `--engine onnx|torch|both` to `install_language()` / CLI (updating the `rocm` Docker stage to `--engine both`), updated `list_languages()` and `remove_language()` to track and clean up PyTorch `.pth` weights and dicts alongside ONNX weights, rejected `copy_files=False` / removed `--no-copy`, emitted warnings on invalid installed manifests, honored custom `rapidocr_lang`, and rejected empty manifests.
+- **Schema, PDF/image ingestion & correctness:** Fixed stale post-flatten merges and 1-column banner guards in `schema.py`, cleared mismatched `column_x_spans` in `_group_all`, preserved native PDF `|` characters (`strip_pipes=False`), kept pure-LTR lines left-to-right under `rtl=True`, set `DEFAULT_MAX_PAGE_PIXELS = 85_000_000` with explicit `DecompressionBombError` handling, fixed `parse_page_ranges("5-", 3)` and bare `"-"`, tightened `_SIGNED_NUMBER_RE`, pinned `rapidocr>=3.10.0,<4.0`, and expanded cache keys in `OpenCVBackend._get_ocr`.
+
 ## [1.0.3] - 2026-11-29
 
 ### Performance & Memory

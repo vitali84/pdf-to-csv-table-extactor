@@ -464,12 +464,6 @@ def _line_bidi_counts(line: Sequence[OcrToken]) -> tuple[int, int]:
     return rtl_chars, ltr_chars
 
 
-def _line_is_rtl(line: Sequence[OcrToken]) -> bool:
-    """Return True when a cell line is dominated by RTL (Hebrew/Arabic) characters."""
-    rtl_chars, ltr_chars = _line_bidi_counts(line)
-    return rtl_chars > 0 and rtl_chars >= ltr_chars
-
-
 def _join_cell_tokens(tokens: list[OcrToken], *, rtl: bool = False) -> str:
     """Sort tokens inside a cell into reading order and join into clean cell text."""
     if not tokens:

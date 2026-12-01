@@ -689,3 +689,53 @@ def test_review_fixes_copy_files_torch_engine_custom_lang_rec_and_empty_manifest
 
     with pytest.raises(ValueError, match="Unsupported engine"):
         install_language("en", lang_dir=lang_dir, engine="invalid")  # type: ignore[arg-type]
+
+
+def test_list_and_remove_language_support_torch_and_both_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 2 Medium #2: list_languages & remove_language track Torch .pth weights and dicts."""
+    lang_dir = tmp_path / "torch_langs"
+    # Isolate default RapidOCR package models dir so ambient ONNX weights don't mask Torch checks.
+    monkeypatch.setattr(
+        "pdf_table_extractor.languages._rapidocr_default_models_dir",
+        lambda: tmp_path / "empty_pkg_models",
+    )
+
+    def _fake_dl(inp: Any) -> None:
+        p = Path(inp.save_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"mock-weight-payload")
+
+    monkeypatch.setattr("rapidocr.utils.download_file.DownloadFile.run", _fake_dl)
+
+    # 1. Torch-only install for 'ru' must show installed=True in list_languages and delete cleanly.
+    ru_paths = install_language("ru", lang_dir=lang_dir, include_base_models=False, engine="torch")
+    assert any(p.suffix == ".pth" for p in ru_paths)
+
+    statuses = {s.code: s for s in list_languages(lang_dir)}
+    assert statuses["ru"].installed is True
+    assert statuses["ru"].model_file is not None and statuses["ru"].model_file.endswith(".pth")
+    assert statuses["ru"].size_bytes > 0
+
+    with pytest.warns(UserWarning, match="shared model"):
+        assert remove_language("ru", lang_dir=lang_dir) is True
+    assert all(not p.exists() for p in ru_paths)
+    assert {s.code: s for s in list_languages(lang_dir)}["ru"].installed is False
+
+    # 2. Both-engine install for 'de' sums cached ONNX + Torch weights and removes both cleanly.
+    de_paths = install_language("de", lang_dir=lang_dir, include_base_models=False, engine="both")
+    assert any(p.suffix == ".onnx" for p in de_paths)
+    assert any(p.suffix == ".pth" for p in de_paths)
+
+    de_status = {s.code: s for s in list_languages(lang_dir)}["de"]
+    assert de_status.installed is True
+    expected_model_bytes = sum(
+        p.stat().st_size for p in set(de_paths) if p.suffix in (".onnx", ".pth")
+    )
+    assert de_status.size_bytes >= expected_model_bytes
+
+    with pytest.warns(UserWarning, match="shared model"):
+        assert remove_language("de", lang_dir=lang_dir) is True
+    assert all(not p.exists() for p in de_paths)
+    assert {s.code: s for s in list_languages(lang_dir)}["de"].installed is False

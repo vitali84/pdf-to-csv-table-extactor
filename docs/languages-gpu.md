@@ -11,7 +11,7 @@ Default OCR language is English (`en`). Built-in RapidOCR packs cover **50 popul
 
 ## GPU Acceleration
 
-Digital PDFs run in milliseconds on CPU via the native PDF text fast path. For scanned PDFs, image folders, and `--text-source ocr` workloads, GPU acceleration provides ~3×–6× faster single-stream OCR throughput.
+Digital PDFs run in milliseconds on CPU via the native PDF text fast path. For scanned PDFs, image folders, and `--text-source ocr` workloads, GPU acceleration provides ~2×–2.8× faster OCR throughput than tuned multi-core CPU (and ~3×–6× faster than single-core CPU).
 
 ### NVIDIA CUDA
 

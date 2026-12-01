@@ -2,6 +2,12 @@
 
 See [CHANGELOG.md on GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/CHANGELOG.md) for the complete release history.
 
+## 1.0.4 — 2026-12-01
+
+- **Adaptive Det + Selective Rec OCR pipeline:** Downscales normal-font pages into fixed GPU-friendly Det buckets (`1280`, `1600`, `1920`) while keeping dense/tiny grids at full resolution, filters out non-table prose boxes after `Det`, and runs `Rec` strictly on table cells cropped from the original full-resolution image (~2.5×–2.9× faster scanned extraction on CPU and ~2.0×–2.9× faster on GPU with full golden accuracy preserved).
+- **Container cgroup CPU quotas & worker-pool recovery:** Walks Linux cgroup v2/v1 quotas to prevent ONNX Runtime oversubscription in 1–2 vCPU containers and avoids leaving idle native-text workers throttled for subsequent OCR batches.
+- **PyTorch ROCm language management & hardening:** Added `--engine onnx|torch|both` to `languages install`, tracked/cleaned up `.pth` weights in `list_languages()` and `remove_language()`, fixed flanked native tables on mixed raster+native pages, skipped degenerate `< 2 px` boxes and `NaN` OCR confidences, tightened `schema.py` merge/header handling, preserved native PDF `|` characters, and pinned `rapidocr>=3.10.0,<4.0`.
+
 ## 1.0.3 — 2026-11-29
 
 - **Page-by-page streaming & bounded multi-threaded memory window:** Streams PDFs, multi-frame TIFFs, image folders, and sequences lazily (`open_input_pages` / `OpenedInputPages` + `OpenCVBackend.extract_pages_streaming`), keeping at most **1 rendered page** in RAM when `workers=1` and **`<= N` pages** in flight when `workers=N` while preserving exact page order (note: `--debug-dir` retains page images in RAM until debug overlay export).

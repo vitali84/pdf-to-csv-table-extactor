@@ -3,7 +3,7 @@
 **100% local, private, zero-config** table extraction powered by a **native OpenCV multi-table engine + PDFium native text fast path + RapidOCR** — extracts all tables from PDFs, single/multiple images, or folders of images and groups tables with matching schemas into separate CSVs or Pythonic data structures.
 
 - **Zero external OS binaries:** no Java, Ghostscript, Tesseract, or Poppler required (`pypdfium2` + `opencv-python-headless` + `rapidocr` via ONNX Runtime).
-- **Fast native PDF text path (`--text-source auto`):** reads exact text coordinates from digital PDFs (~40×–80× faster, e.g. 16-page `warn_report.pdf` in 0.95 s) with automatic RapidOCR fallback on scans, images, stamped/hybrid scans, and garbled fonts.
+- **Fast native PDF text path (`--text-source auto`):** reads exact text coordinates from digital PDFs (~30×–70× faster, e.g. 16-page `warn_report.pdf` in 0.80 s) with automatic Adaptive Det + Selective Rec RapidOCR fallback on scans, images, stamped/hybrid scans, and garbled fonts.
 - **Constant-RAM page-by-page streaming (`v1.0.3+`):** streams PDFs, multi-frame TIFFs, and image folders lazily (`<= 1` rendered page in RAM when `workers=1`, `<= N` pages in flight when `workers=N`).
 - **50 built-in OCR languages (+ script aliases):** includes right-to-left Arabic, Persian, and Urdu (`[rtl]` extra) plus pluggable custom ONNX packs.
 - **Multi-core CPU & GPU acceleration:** configurable `--workers` / `-j`, plus NVIDIA CUDA (`onnxruntime-gpu`) and AMD ROCm (PyTorch ROCm HIP / MIGraphX).

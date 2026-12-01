@@ -1102,7 +1102,8 @@ def test_ocr_cache_key_and_worker_pool_thread_budget(
     assert [w._ort_intra_threads for w in explicit_workers] == [2, 2, 2]
     backend._return_worker_backends(explicit_workers)
 
-    # Auto pool lowers worker threads when a later batch grows (prevents CPU oversubscription).
+    # Auto pool lowers worker threads when a later batch grows (prevents oversubscription),
+    # and does NOT leave cold workers stuck at a lower count when a smaller OCR batch follows.
     monkeypatch.setattr(ob, "_detect_available_cpus", lambda: 12)
     auto_backend = ob.OpenCVBackend()
     small_batch = auto_backend._checkout_worker_backends(2)
@@ -1111,3 +1112,473 @@ def test_ocr_cache_key_and_worker_pool_thread_budget(
     large_batch = auto_backend._checkout_worker_backends(8)
     assert all(w._ort_intra_threads == 1 for w in large_batch)
     auto_backend._return_worker_backends(large_batch)
+    # All 8 workers never loaded an OCR session (_ocr is None), so a subsequent 2-worker OCR
+    # batch must restore target_threads=4 instead of staying stuck at 1 thread!
+    recovered_batch = auto_backend._checkout_worker_backends(2)
+    assert [w._ort_intra_threads for w in recovered_batch] == [4, 4]
+    auto_backend._return_worker_backends(recovered_batch)
+
+
+def test_adaptive_det_scale_downscales_normal_pages_and_protects_dense_or_small_text() -> None:
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+    from pdf_table_extractor.cv_tables import DetectedGrid
+
+    # 1. Dense bordered grids: >=10 cols, narrow columns (<110px), or short rows (<26px).
+    normal_grid = DetectedGrid(
+        100, 200, 1900, 900, (200, 260, 320, 380, 440), (100, 460, 820, 1180, 1540, 1900)
+    )
+    assert ob._is_dense_bordered_grid([normal_grid]) is False
+
+    wide_cols = tuple(100 + i * 160 for i in range(11))  # 10 cols
+    wide_grid = DetectedGrid(100, 200, 1700, 400, (200, 300, 400), wide_cols)
+    assert ob._is_dense_bordered_grid([wide_grid]) is True
+
+    narrow_grid = DetectedGrid(100, 200, 500, 400, (200, 300, 400), (100, 180, 340, 500))
+    assert ob._is_dense_bordered_grid([narrow_grid]) is True
+
+    short_row_grid = DetectedGrid(100, 200, 1000, 260, (200, 220, 240, 260), (100, 400, 700, 1000))
+    assert ob._is_dense_bordered_grid([short_row_grid]) is True
+
+    # 2. Glyph height estimator distinguishes normal ~26px text, small ~12px text, and blank pages.
+    font_candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    ]
+    font_path = next((p for p in font_candidates if Path(p).is_file()), None)
+    assert font_path is not None
+
+    normal_img = Image.new("L", (1200, 600), 255)
+    ndraw = ImageDraw.Draw(normal_img)
+    big_font = ImageFont.truetype(font_path, 34)
+    for r in range(5):
+        ndraw.text(
+            (80, 60 + r * 80), "INV-2026-00412 ACME CORP TOTAL $4,250.00", fill=20, font=big_font
+        )
+    normal_gh = ob._estimate_glyph_height_px(np.asarray(normal_img), [])
+    assert normal_gh >= 22.0
+
+    tiny_img = Image.new("L", (1200, 600), 255)
+    tdraw = ImageDraw.Draw(tiny_img)
+    tiny_font = ImageFont.truetype(font_path, 15)
+    for r in range(6):
+        tdraw.text((80, 60 + r * 40), "ALABAMA 1234 5678 9012 3456 7890", fill=20, font=tiny_font)
+    tiny_gh = ob._estimate_glyph_height_px(np.asarray(tiny_img), [])
+    assert tiny_gh < 18.0
+
+    blank_gh = ob._estimate_glyph_height_px(np.full((600, 600), 255, dtype=np.uint8), [])
+    assert blank_gh < 18.0
+
+    # 3. Scale picker snaps normal 250-DPI pages to fixed GPU-friendly buckets (keeping short>=736),
+    #    uses a finer bucket on compact multi-row tables, and returns 1.0 on dense/tiny/cropped.
+    scale_norm = ob._pick_adaptive_det_scale(2125, 2750, 2560, glyph_h=26.0, is_dense_grid=False)
+    assert round(2750 * scale_norm) == 1600
+    assert round(2125 * scale_norm) >= 736
+
+    scale_compact = ob._pick_adaptive_det_scale(
+        2750, 2125, 2560, glyph_h=26.0, is_dense_grid=False, is_compact_grid=True
+    )
+    scale_compact_jitter = ob._pick_adaptive_det_scale(
+        2750, 2125, 2560, glyph_h=27.0, is_dense_grid=False, is_compact_grid=True
+    )
+    assert round(2750 * scale_compact) == 1920
+    # Slight page-to-page glyph height jitter snaps to the exact same bucket (zero GPU JIT churn).
+    assert scale_compact == scale_compact_jitter
+
+    assert ob._pick_adaptive_det_scale(2750, 2125, 2560, glyph_h=24.0, is_dense_grid=True) == 1.0
+    assert ob._pick_adaptive_det_scale(2125, 2750, 2560, glyph_h=15.0, is_dense_grid=False) == 1.0
+    # Wide cropped table ROI (short side 454 <= 736) must NEVER downscale before DBNet!
+    assert ob._pick_adaptive_det_scale(1336, 454, 2560, glyph_h=26.0, is_dense_grid=False) == 1.0
+
+
+def test_selective_rec_skips_prose_boxes_restores_use_rec_and_handles_zero_tables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Sequence
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+
+    from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
+    from pdf_table_extractor.cv_tables import DetectedGrid
+    from pdf_table_extractor.languages import resolve_rapidocr_config
+    from pdf_table_extractor.models import PageImage
+
+    font_candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    ]
+    font_path = next((p for p in font_candidates if Path(p).is_file()), None)
+    assert font_path is not None
+
+    # Build a 2125x2750 page with large text (prose + table cells) so Adaptive Det downscales.
+    page_img = Image.new("RGB", (2125, 2750), (255, 255, 255))
+    draw = ImageDraw.Draw(page_img)
+    font = ImageFont.truetype(font_path, 36)
+    for idx in range(6):
+        draw.text(
+            (150, 120 + idx * 70),
+            f"Header paragraph line {idx} with normal text.",
+            fill=(25, 25, 25),
+            font=font,
+        )
+    for ry, rtxt in (
+        (950, "Item Description   Price Total"),
+        (1150, "Widget Standard    $42.00 USD"),
+    ):
+        draw.text((200, ry), rtxt, fill=(25, 25, 25), font=font)
+    page = PageImage(1, 0, page_img, 2125, 2750, "image")
+
+    grid = DetectedGrid(
+        x1=150,
+        y1=900,
+        x2=1950,
+        y2=1300,
+        row_bounds=(900, 1100, 1300),
+        col_bounds=(150, 1050, 1950),
+    )
+
+    class _FakeSelectiveRapidOCR:
+        def __init__(
+            self,
+            det_boxes_full: Sequence[tuple[float, float, float, float]],
+            rec_map: dict[int, tuple[str, float]],
+        ) -> None:
+            self.use_rec = True
+            self.det_calls: list[tuple[tuple[int, int], bool | None, bool | None, bool | None]] = []
+            self.cropped_shapes: list[tuple[int, int]] = []
+            self.cropped_boxes: list[np.ndarray] = []
+            self.rec_calls: int = 0
+            self._det_boxes_full = det_boxes_full
+            self._rec_map = rec_map
+
+        def __call__(
+            self,
+            img: Image.Image,
+            *,
+            use_det: bool | None = None,
+            use_cls: bool | None = None,
+            use_rec: bool | None = None,
+        ) -> Any:
+            if use_rec is not None:
+                self.use_rec = use_rec
+            self.det_calls.append((img.size, use_det, use_cls, use_rec))
+            sx = img.width / 2125.0
+            sy = img.height / 2750.0
+            scaled = [
+                [
+                    [x1 * sx, y1 * sy],
+                    [x2 * sx, y1 * sy],
+                    [x2 * sx, y2 * sy],
+                    [x1 * sx, y2 * sy],
+                ]
+                for x1, y1, x2, y2 in self._det_boxes_full
+            ]
+            return SimpleNamespace(boxes=np.array(scaled, dtype=np.float32))
+
+        def crop_text_regions(self, bgr: np.ndarray, boxes: np.ndarray) -> list[np.ndarray]:
+            self.cropped_shapes.append((bgr.shape[1], bgr.shape[0]))
+            self.cropped_boxes.append(boxes.copy())
+            return [bgr[0:10, 0:10] for _ in range(len(boxes))]
+
+        def recognize_txt(self, crops: list[np.ndarray]) -> Any:
+            self.rec_calls += 1
+            txts = tuple(self._rec_map[i][0] for i in range(len(crops)))
+            scores = tuple(self._rec_map[i][1] for i in range(len(crops)))
+            return SimpleNamespace(txts=txts, scores=scores)
+
+    # Case A: 2 prose boxes outside grid + 3 table boxes inside grid (1 below min_confidence).
+    fake_a = _FakeSelectiveRapidOCR(
+        det_boxes_full=[
+            (180, 140, 900, 185),  # prose outside grid -> must be skipped by Rec!
+            (180, 220, 950, 265),  # prose outside grid -> must be skipped by Rec!
+            (200, 950, 420, 1000),  # inside grid (row 0, col 0)
+            (1100, 950, 1320, 1000),  # inside grid (row 0, col 1)
+            (200, 1150, 420, 1200),  # inside grid (low confidence -> filtered)
+        ],
+        rec_map={0: ("Item", 0.98), 1: ("Price", 0.96), 2: ("Noise", 0.12)},
+    )
+    backend_a = OpenCVBackend()
+    monkeypatch.setattr(backend_a, "_get_ocr", lambda _c, _a, _r: fake_a)
+    toks_a, used_native_a = backend_a._get_page_tokens(
+        page,
+        ExtractionConfig(
+            device="cpu", text_source="ocr", min_confidence=40, borderless_tables=True
+        ),
+        _cpu_acc(),
+        resolve_rapidocr_config("en"),
+        [grid],
+    )
+    assert used_native_a is False
+    # Det ran on downscaled image with use_rec=False, and use_rec was restored to True.
+    assert len(fake_a.det_calls) == 1
+    det_size, u_det, u_cls, u_rec = fake_a.det_calls[0]
+    assert (u_det, u_cls, u_rec) == (True, False, False)
+    assert det_size[1] < 2750
+    assert fake_a.use_rec is True
+    # Crops came from FULL-RES original image and ONLY included the 3 table boxes (0 prose boxes)!
+    assert fake_a.cropped_shapes == [(2125, 2750)]
+    assert len(fake_a.cropped_boxes[0]) == 3
+    assert fake_a.rec_calls == 1
+    # Low-confidence box was filtered out; kept coordinates match full-res positions.
+    assert [t.text for t in toks_a] == ["Item", "Price"]
+    assert toks_a[0].x1 == pytest.approx(200.0, abs=3.0)
+    assert toks_a[0].y1 == pytest.approx(950.0, abs=3.0)
+
+    # Case B: Prose-only page (no bordered or borderless tables) skips Rec completely (0 calls)!
+    fake_b = _FakeSelectiveRapidOCR(
+        det_boxes_full=[
+            (150, 200, 1800, 240),
+            (150, 290, 1750, 330),
+            (150, 380, 1820, 420),
+            (150, 470, 1700, 510),
+        ],
+        rec_map={},
+    )
+    backend_b = OpenCVBackend()
+    monkeypatch.setattr(backend_b, "_get_ocr", lambda _c, _a, _r: fake_b)
+    toks_b, _ = backend_b._get_page_tokens(
+        page,
+        ExtractionConfig(device="cpu", text_source="ocr", borderless_tables=True),
+        _cpu_acc(),
+        resolve_rapidocr_config("en"),
+        [],
+    )
+    assert toks_b == []
+    assert fake_b.rec_calls == 0
+    assert fake_b.use_rec is True
+
+    # Case C: Borderless table (3x3) + prose header -> Rec runs ONLY on the 9 table cells!
+    borderless_boxes = [
+        (150, 120, 1600, 160),  # prose header outside borderless table -> skipped!
+        # Row 1
+        (150, 600, 360, 640),
+        (700, 600, 960, 640),
+        (1350, 600, 1550, 640),
+        # Row 2
+        (150, 680, 360, 720),
+        (700, 680, 960, 720),
+        (1350, 680, 1550, 720),
+        # Row 3
+        (150, 760, 360, 800),
+        (700, 760, 960, 800),
+        (1350, 760, 1550, 800),
+    ]
+    fake_c = _FakeSelectiveRapidOCR(
+        det_boxes_full=borderless_boxes,
+        rec_map={i: (f"C{i}", 0.95) for i in range(9)},
+    )
+    backend_c = OpenCVBackend()
+    monkeypatch.setattr(backend_c, "_get_ocr", lambda _c, _a, _r: fake_c)
+    toks_c, _ = backend_c._get_page_tokens(
+        page,
+        ExtractionConfig(device="cpu", text_source="ocr", borderless_tables=True),
+        _cpu_acc(),
+        resolve_rapidocr_config("en"),
+        [],
+    )
+    assert fake_c.rec_calls == 1
+    assert len(fake_c.cropped_boxes[0]) == 9
+    assert len(toks_c) == 9
+
+
+def test_round2_opencv_backend_flanked_native_degenerate_box_mixed_font_nan_and_class_patch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 2 review regressions: High #1, Medium #3, #4, #5, and Low #2."""
+    from collections.abc import Sequence
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+    from pdf_table_extractor.cv_tables import DetectedGrid, OcrToken
+    from pdf_table_extractor.languages import resolve_rapidocr_config
+    from pdf_table_extractor.models import PageImage
+
+    # 1. High #1: Flanked native table between two raster tables must NOT be wiped out.
+    g_raster_top = DetectedGrid(50, 50, 450, 170, (50, 110, 170), (50, 250, 450))
+    g_native_mid = DetectedGrid(50, 230, 450, 350, (230, 290, 350), (50, 250, 450))
+    g_raster_bot = DetectedGrid(50, 410, 450, 530, (410, 470, 530), (50, 250, 450))
+
+    native_mid_toks = (
+        OcrToken("MidA", 80, 250, 160, 275, 1.0),
+        OcrToken("MidB", 280, 250, 360, 275, 1.0),
+        OcrToken("MV1", 80, 310, 160, 335, 1.0),
+        OcrToken("MV2", 280, 310, 360, 335, 1.0),
+    )
+    flanked_page = PageImage(
+        1,
+        0,
+        Image.new("RGB", (600, 600), (255, 255, 255)),
+        600,
+        600,
+        "render",
+        native_tokens=native_mid_toks,
+        has_native_text=True,
+    )
+
+    class _FakeSelectiveOCR:
+        def __init__(
+            self,
+            boxes: Sequence[tuple[float, float, float, float]],
+            recs: Sequence[tuple[str, float]],
+        ) -> None:
+            self.use_rec = True
+            self.cropped_counts: list[int] = []
+            self._boxes = boxes
+            self._recs = recs
+
+        def __call__(
+            self,
+            _img: Image.Image,
+            *,
+            use_det: bool | None = None,
+            use_cls: bool | None = None,
+            use_rec: bool | None = None,
+        ) -> Any:
+            _ = (use_det, use_cls)
+            if use_rec is not None:
+                self.use_rec = use_rec
+            arr = [[[x1, y1], [x2, y1], [x2, y2], [x1, y2]] for x1, y1, x2, y2 in self._boxes]
+            return SimpleNamespace(boxes=np.array(arr, dtype=np.float32))
+
+        def crop_text_regions(self, bgr: np.ndarray, boxes: np.ndarray) -> list[np.ndarray]:
+            self.cropped_counts.append(len(boxes))
+            return [bgr[0:10, 0:10] for _ in range(len(boxes))]
+
+        def recognize_txt(self, crops: list[np.ndarray]) -> Any:
+            return SimpleNamespace(
+                txts=tuple(self._recs[i][0] for i in range(len(crops))),
+                scores=tuple(self._recs[i][1] for i in range(len(crops))),
+            )
+
+    # crop_box for [g_raster_top, g_raster_bot] is (38, 38, 462, 542); offsets are (38, 38).
+    fake_flanked = _FakeSelectiveOCR(
+        boxes=[
+            (42, 32, 122, 57),  # top raster r0c0 -> full (80, 70)
+            (242, 32, 322, 57),  # top raster r0c1 -> full (280, 70)
+            (42, 92, 122, 117),  # top raster r1c0 -> full (80, 130)
+            (242, 92, 322, 117),  # top raster r1c1 -> full (280, 130)
+            (42, 212, 122, 237),  # middle native region -> discarded by Selective Rec!
+            (42, 392, 122, 417),  # bot raster r0c0 -> full (80, 430)
+            (242, 392, 322, 417),  # bot raster r0c1 -> full (280, 430)
+            (42, 452, 122, 477),  # bot raster r1c0 -> full (80, 490)
+            (242, 452, 322, 477),  # bot raster r1c1 -> full (280, 490)
+        ],
+        recs=[
+            ("TopA", 0.99),
+            ("TopB", 0.99),
+            ("TV1", 0.99),
+            ("TV2", 0.99),
+            ("BotA", 0.99),
+            ("BotB", 0.99),
+            ("BV1", 0.99),
+            ("BV2", 0.99),
+        ],
+    )
+    backend_flanked = ob.OpenCVBackend()
+    monkeypatch.setattr(backend_flanked, "_get_ocr", lambda _c, _a, _r: fake_flanked)
+    monkeypatch.setattr(
+        ob, "detect_bordered_tables", lambda _p: [g_raster_top, g_native_mid, g_raster_bot]
+    )
+    flanked_tables, flanked_native = backend_flanked.extract_with_metadata(
+        flanked_page,
+        ExtractionConfig(device="cpu", borderless_tables=False, text_source="auto"),
+        _cpu_acc(),
+    )
+    assert flanked_native is False
+    assert len(flanked_tables) == 3
+    assert flanked_tables[0].rows == [["TopA", "TopB"], ["TV1", "TV2"]]
+    assert flanked_tables[1].rows == [["MidA", "MidB"], ["MV1", "MV2"]]
+    assert flanked_tables[2].rows == [["BotA", "BotB"], ["BV1", "BV2"]]
+
+    # 2. Medium #3 & #5: Degenerate <2px boxes are skipped before crop_text_regions, and NaN
+    #    confidence scores are filtered out cleanly.
+    small_grid = DetectedGrid(50, 50, 550, 350, (50, 200, 350), (50, 300, 550))
+    fake_edge = _FakeSelectiveOCR(
+        boxes=[
+            (100, 100, 100.5, 140),  # degenerate width=0.5 < 2.0 -> MUST be skipped
+            (100, 100, 220, 101.0),  # degenerate height=1.0 < 2.0 -> MUST be skipped
+            (100, 100, 220, 140),  # valid box -> NaN score -> MUST be filtered
+            (320, 100, 440, 140),  # valid box -> good score -> kept
+        ],
+        recs=[("NanCell", float("nan")), ("GoodCell", 0.95)],
+    )
+    backend_edge = ob.OpenCVBackend()
+    monkeypatch.setattr(backend_edge, "_get_ocr", lambda _c, _a, _r: fake_edge)
+    edge_toks, _ = backend_edge._get_page_tokens(
+        PageImage(1, 0, Image.new("RGB", (600, 400), (255, 255, 255)), 600, 400, "image"),
+        ExtractionConfig(device="cpu", text_source="ocr", min_confidence=40),
+        _cpu_acc(),
+        resolve_rapidocr_config("en"),
+        [small_grid],
+    )
+    assert fake_edge.cropped_counts == [2]
+    assert [t.text for t in edge_toks] == ["GoodCell"]
+
+    # 3. Medium #4: _estimate_glyph_height_px measures each grid individually (ignoring huge
+    #    headings between tables) and also checks outside regions when include_outside=True.
+    font_candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    ]
+    font_path = next((p for p in font_candidates if Path(p).is_file()), None)
+    assert font_path is not None
+    big_f = ImageFont.truetype(font_path, 38)
+    huge_f = ImageFont.truetype(font_path, 52)
+    tiny_f = ImageFont.truetype(font_path, 15)
+
+    # 3a. Two separated grids: 38px top grid, 52px heading in between, 15px bottom grid.
+    mix_img = Image.new("L", (1200, 1000), 255)
+    mdraw = ImageDraw.Draw(mix_img)
+    for r in range(3):
+        mdraw.text((80, 60 + r * 60), "BIG SUMMARY TABLE TOTAL $9,999.00", fill=20, font=big_f)
+    for r in range(3):
+        mdraw.text((80, 320 + r * 70), "HUGE INTERMEDIATE HEADING SECTION", fill=20, font=huge_f)
+    for r in range(4):
+        mdraw.text((80, 660 + r * 40), "ALABAMA 1234 5678 9012 3456 7890", fill=20, font=tiny_f)
+    g_top = DetectedGrid(40, 40, 1150, 260, (40, 150, 260), (40, 600, 1150))
+    g_bot = DetectedGrid(40, 640, 1150, 880, (640, 760, 880), (40, 600, 1150))
+    assert ob._estimate_glyph_height_px(np.asarray(mix_img), [g_top, g_bot]) < 18.0
+
+    # 3b. Large bordered grid + tiny borderless text outside: include_outside=True protects it!
+    bl_img = Image.new("L", (1200, 1000), 255)
+    bdraw = ImageDraw.Draw(bl_img)
+    for r in range(3):
+        bdraw.text((80, 60 + r * 60), "BIG SUMMARY TABLE TOTAL $9,999.00", fill=20, font=big_f)
+    for r in range(5):
+        bdraw.text((80, 500 + r * 35), "2026-11-01 CLOUD HOSTING $129.50 USD", fill=20, font=tiny_f)
+    assert ob._estimate_glyph_height_px(np.asarray(bl_img), [g_top], include_outside=False) >= 22.0
+    assert ob._estimate_glyph_height_px(np.asarray(bl_img), [g_top], include_outside=True) < 18.0
+
+    # 4. Low #2: Class-level monkeypatch of OpenCVBackend._run_page_ocr is honored.
+    class_patch_hits: list[int] = []
+
+    def _class_fake_ocr(
+        self: ob.OpenCVBackend,
+        pg: PageImage,
+        _cfg: ExtractionConfig,
+        _acc: ResolvedAccelerator,
+        _lang: object,
+        *,
+        crop_box: tuple[int, int, int, int] | None = None,
+    ) -> list[OcrToken]:
+        _ = (self, crop_box)
+        class_patch_hits.append(pg.page_number)
+        return [OcrToken("Patched", 100, 100, 200, 140, 0.99)]
+
+    monkeypatch.setattr(ob.OpenCVBackend, "_run_page_ocr", _class_fake_ocr)
+    cls_toks, _ = ob.OpenCVBackend()._get_page_tokens(
+        PageImage(7, 0, Image.new("RGB", (400, 300), (255, 255, 255)), 400, 300, "image"),
+        ExtractionConfig(device="cpu", text_source="ocr"),
+        _cpu_acc(),
+        resolve_rapidocr_config("en"),
+        [],
+    )
+    assert class_patch_hits == [7]
+    assert [t.text for t in cls_toks] == ["Patched"]

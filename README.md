@@ -28,11 +28,11 @@
   - **In-memory inputs** in Python (`bytes` for PDFs or images, `PIL.Image.Image`, or sequences of images/paths).
 - **Native OpenCV multi-table & borderless detector + fast native PDF text layer:**
   - Connected-component morphological grid & joint detector finds **all** bordered tables on every page while ignoring prose, diagrams, and decorative page frames.
-  - **Automatic native PDF text-layer fast path (`--text-source auto`, default):** extracts exact word coordinates directly via `pypdfium2` on digital PDFs (**40×–80× faster**, **0.95 s** for 16-page `warn_report.pdf`, zero OCR typos) and automatically falls back to **RapidOCR** on image-only scans, raster images, or broken font maps. Override anytime with `--text-source ocr` or `--text-source native`.
+  - **Automatic native PDF text-layer fast path (`--text-source auto`, default):** extracts exact word coordinates directly via `pypdfium2` on digital PDFs (**30×–70× faster**, **0.80 s** for 16-page `warn_report.pdf`, zero OCR typos) and automatically falls back to **RapidOCR** on image-only scans, raster images, or broken font maps. Override anytime with `--text-source ocr` or `--text-source native`.
   - Auto-deskews tilted scans (`--deskew`) while skipping redundant deskew on straight digital PDFs.
   - Splits tall unruled data bands (e.g., 5-row visual grouping blocks) into individual rows while preserving wrapped multi-line prose cells.
   - Detects horizontally merged cells from missing vertical dividers and extracts whitespace-aligned borderless tables (`--borderless`).
-  - Paired with tuned single-pass **RapidOCR** (`onnxruntime`) with table-ROI cropping on prose-heavy scans (`--no-borderless`) and configurable multi-core CPU parallelism (`--workers` / `-j` / `PDF2CSV_WORKERS`).
+  - Paired with tuned **RapidOCR** (`onnxruntime` / PyTorch GPU) using **Adaptive Det + Selective Rec** (downscales normal-font pages into fixed GPU-friendly buckets for box detection, skips `Rec` completely on non-table prose, and recognizes only table cells cropped from the original full-resolution image) plus cgroup-aware multi-core CPU parallelism (`--workers` / `-j` / `PDF2CSV_WORKERS`).
 - **Smart column detection, repeated headers & headerless continuations:**
   - Handles multi-page tables **with repeated headers on every page**, **without repeated headers** (headerless continuations), or **mixed** (headers repeated on some pages and omitted on others).
   - Deduplicates repeated single-row, 2-row stacked/spanning, and mid-table headers automatically (or keep them via `--keep-repeated-headers`).
@@ -52,7 +52,7 @@
 | Capability | `pdf-to-csv-table-extractor` | Camelot | Tabula-py | pdfplumber | Docling |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Zero external OS binaries** *(no Java / Ghostscript / Tesseract / Poppler)* | **Yes** | No *(Ghostscript)* | No *(Java JVM)* | **Yes** | **Yes** |
-| **Digital PDFs (fast native text layer)** | **Yes** *(0.95 s / 16p)* | Yes | Yes | Yes | Yes |
+| **Digital PDFs (fast native text layer)** | **Yes** *(0.80 s / 16p)* | Yes | Yes | Yes | Yes |
 | **Scanned PDFs, tilted scans & image folders** | **Yes** *(auto-deskew + RapidOCR)* | No | No | No | Yes *(heavier DL models)* |
 | **Stamped / hybrid scans** *(vector text + tilted scan)* | **Yes** *(automatic fallback)* | No | No | No | Yes |
 | **Multi-page schema-matched CSV merging** *(repeated + headerless)* | **Yes** *(automatic)* | Manual | Manual | Manual | Manual |
@@ -533,35 +533,36 @@ docker compose --profile rocm run --rm rocm extract /data/report.pdf -o /data/ou
 
 ## Performance Benchmarks (Native Fast Path, Tuned CPU OCR & GPU)
 
-### 1. Default Mode (`--text-source auto`) vs. Forced CPU OCR (`--text-source ocr`)
+### 1. Default Mode (`--text-source auto`) vs. Tuned CPU OCR (`--text-source ocr`)
 
-Measured on `Intel Core Ultra 7 270K Plus`, Python 3.14, ONNX Runtime `1.32.0`, default 250 DPI:
+Measured on `Intel Core Ultra 7 270K Plus` (24 cores), Python `3.14.10`, ONNX Runtime `1.32.0`, default 250 DPI (with Adaptive Det + Selective Rec):
 
 | Sample | Pages | Rows | Default (`--text-source auto`) | Tuned CPU OCR (`--text-source ocr`) | Notes |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| `multiple_tables.pdf` (2 tables + prose) | 1 | 10 | **0.05 s** | 0.84 s | Digital PDF (native text) |
-| `foo.pdf` (prose + 7-col table) | 1 | 5 | **0.08 s** | 1.49 s | Digital PDF (native text) |
-| `twotables_1.pdf` (2 tables + paragraphs) | 1 | 5 | **0.09 s** | 1.62 s | Digital PDF (native text) |
-| `background_checks.pdf` (dense 56×25) | 1 | 56 | **0.12 s** | 5.72 s | Digital PDF (native text) |
-| `warn_report.pdf` (all 16 pages) | 16 | 643 | **0.95 s** *(16.8 p/s, auto workers)* | **17.91 s** *(auto workers)* | Digital PDF (native text) |
-| `foo_scanned.pdf` (tilted JPEG scan) | 1 | 5 | **0.55 s** *(`--no-borderless`)* / 1.47 s | 0.55 s / 1.47 s | Image-only scan (auto → RapidOCR + ROI crop) |
+| `multiple_tables.pdf` (2 tables + prose) | 1 | 10 | **0.06 s** | **0.48 s** | Digital PDF (native text) |
+| `foo.pdf` (prose + 7-col table) | 1 | 5 | **0.08 s** | **0.87 s** | Digital PDF (native text) |
+| `twotables_1.pdf` (2 tables + paragraphs) | 1 | 5 | **0.09 s** | **1.68 s** | Digital PDF (native text) |
+| `background_checks.pdf` (dense 56×25) | 1 | 56 | **0.14 s** | **5.58 s** | Digital PDF (native text; dense grid kept full-res in OCR) |
+| `warn_report.pdf` (all 16 pages) | 16 | 643 | **0.80 s** *(20.1 p/s, auto workers)* | **14.89 s** *(auto workers)* | Digital PDF (native text) |
+| `foo_scanned.pdf` (tilted JPEG scan) | 1 | 5 | **0.49 s** *(`--no-borderless`)* / **0.57 s** *(default)* | **0.49 s** / **0.62 s** | Image-only scan (auto → Adaptive Det + Selective Rec) |
 
 > **Multi-Core CPU Scaling (`samples/warn_report.pdf`, all 16 pages / 643 rows):**
-> - Default (`--text-source auto`): `workers=1` **1.14 s** → `workers=0` (auto) **0.95 s** (**58× faster** than single-stream OCR).
-> - Forced OCR (`--text-source ocr`): `workers=1` **29.26 s** → `workers=0` (auto, 4 workers) **17.91 s** (**3.1× faster** than untuned sequential OCR).
+> - Default (`--text-source auto`): `workers=1` **1.26 s** → `workers=0` (auto) **0.80 s** (**20.1 pages/sec**, **32× faster** than tuned single-stream CPU OCR).
+> - Forced OCR (`--text-source ocr`): `workers=1` **25.28 s** → `workers=0` (auto, 4 workers) **14.89 s**.
+> - Constrained 2-vCPU container (`taskset -c 0,1`, cgroup-aware ORT threads): `foo_scanned.pdf` runs in **2.11 s** default (**1.94 s** `--no-borderless`), down from **6.08 s** prior to Adaptive Det + Selective Rec (**2.9× faster**).
 
-### 2. OCR Stage Breakdown: Single-Thread Baseline CPU vs. GPU (Scanned / `--text-source ocr`)
+### 2. Pure OCR Stage Breakdown: Tuned CPU vs. GPU (Scanned / `--text-source ocr`)
 
-Measured head-to-head on **CPU** (`Intel Core Ultra 7 270K Plus`, ONNX Runtime `1.32.0` `CPUExecutionProvider`) vs. **GPU** (`AMD Radeon RX 9070 XT` `gfx1201`, ROCm `7.1`, PyTorch `2.13.0+rocm7.1` HIP via RapidOCR's Torch engine), default 250 DPI, warm steady-state (pure OCR workload):
+Measured head-to-head via `benchmarks/benchmark.py --text-source ocr` on **Tuned CPU** (`Intel Core Ultra 7 270K Plus`, ONNX Runtime `1.32.0` `CPUExecutionProvider`, 12 intra-op threads) vs. **GPU** (`AMD Radeon RX 9070 XT` `gfx1201`, ROCm `7.1`, PyTorch `2.10.0+rocm7.1` HIP via RapidOCR's Torch engine), default 250 DPI, warm steady-state (pure OCR workload, 6/6 golden accuracy verified on both CPU and GPU):
 
-| Sample | Pages | Rows (CPU / GPU) | CPU Total | GPU Total (RX 9070 XT) | Total Speedup | CPU OCR | GPU OCR | OCR Speedup |
+| Sample | Pages | Rows (CPU / GPU) | Tuned CPU Total | GPU Total (RX 9070 XT) | Total Speedup | Tuned CPU OCR | GPU OCR | OCR Speedup |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `multiple_tables.pdf` (2 tables + prose) | 1 | 10 / 10 | 1.90 s | **0.50 s** | **3.78×** | 1,758 ms | **380 ms** | **4.62×** |
-| `twotables_1.pdf` (2 tables + paragraphs) | 1 | 5 / 5 | 3.31 s | **1.01 s** | **3.28×** | 2,946 ms | **800 ms** | **3.68×** |
-| `foo.pdf` (prose + 7-col table) | 1 | 5 / 5 | 2.92 s | **0.95 s** | **3.08×** | 2,632 ms | **734 ms** | **3.59×** |
-| `foo_scanned.pdf` (tilted JPEG scan) | 1 | 5 / 5 | 2.60 s | **0.86 s** | **3.03×** | 2,395 ms | **644 ms** | **3.72×** |
-| `background_checks.pdf` (dense 56×25) | 1 | 56 / 56 | 9.47 s | **3.30 s** | **2.87×** | 9,192 ms | **3,029 ms** | **3.03×** |
-| `warn_report.pdf` (all 16 pages) | 16 | 643 / 643 | 55.47 s | **19.79 s** | **2.80×** | 50,383 ms | **15,191 ms** | **3.32×** |
+| `multiple_tables.pdf` (2 tables + prose) | 1 | 10 / 10 | 0.48 s | **0.24 s** | **2.03×** | 409 ms | **173 ms** | **2.37×** |
+| `foo_scanned.pdf` (tilted JPEG scan) | 1 | 5 / 5 | 0.62 s | **0.30 s** | **2.10×** | 496 ms | **201 ms** | **2.47×** |
+| `foo.pdf` (prose + 7-col table) | 1 | 5 / 5 | 0.87 s | **0.36 s** | **2.40×** | 751 ms | **266 ms** | **2.82×** |
+| `twotables_1.pdf` (2 tables + paragraphs) | 1 | 5 / 5 | 1.68 s | **0.83 s** | **2.01×** | 1,535 ms | **718 ms** | **2.14×** |
+| `background_checks.pdf` (dense 56×25) | 1 | 56 / 56 | 5.58 s | **2.44 s** | **2.29×** | 5,427 ms | **2,289 ms** | **2.37×** |
+| `warn_report.pdf` (all 16 pages) | 16 | 643 / 643 | 25.79 s | **13.20 s** | **1.95×** | 23,728 ms | **11,068 ms** | **2.14×** |
 
 ### 3. Reproducing Benchmarks on Your Hardware
 
