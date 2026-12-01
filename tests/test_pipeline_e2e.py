@@ -670,7 +670,7 @@ def test_hybrid_stamped_pdf_gpu_clamps_to_single_worker_and_exports(
     from pdf_table_extractor.hardware import CUDA_EP, HardwareReport
     from tests.test_backends import _build_stamped_scanned_pdf
 
-    assert pdf_table_extractor.__version__ == "1.0.3"
+    assert pdf_table_extractor.__version__ and "." in pdf_table_extractor.__version__
     assert hasattr(pdf_table_extractor, "open_input_pages")
     assert hasattr(pdf_table_extractor, "OpenedInputPages")
     assert "open_input_pages" in pdf_table_extractor.__all__

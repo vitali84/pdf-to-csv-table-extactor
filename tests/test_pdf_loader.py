@@ -24,6 +24,9 @@ def test_parse_page_ranges() -> None:
     assert parse_page_ranges("2,4-5,1", 5) == [1, 2, 4, 5]
     assert parse_page_ranges("-2,4-", 5) == [1, 2, 4, 5]
     assert parse_page_ranges("1-99", 3) == [1, 2, 3]
+    # Open-ended range past total_pages returns [] consistently with "5" and "5-10"
+    assert parse_page_ranges("5-", 3) == []
+    assert parse_page_ranges("1,5-", 3) == [1]
 
 
 def test_parse_page_ranges_invalid() -> None:
@@ -31,6 +34,8 @@ def test_parse_page_ranges_invalid() -> None:
         parse_page_ranges("3-1", 5)
     with pytest.raises(ValueError, match="must be >= 1"):
         parse_page_ranges("0", 5)
+    with pytest.raises(ValueError, match="Invalid page range"):
+        parse_page_ranges("-", 5)
     with pytest.raises(ValueError, match="Invalid page number"):
         parse_page_ranges("abc", 5)
     with pytest.raises(ValueError, match="Invalid page range"):
@@ -219,6 +224,17 @@ def test_rgba_transparent_png_composites_onto_white_and_extensionless_pdf(
     assert empty_pages == []
     assert tot == 1
     assert any("matched 0 pages" in w for w in warns)
+
+    # 3b. Pillow DecompressionBombError raises an explicit limit error (not generic unreadable).
+    from PIL import Image as _PilImage
+
+    def _raise_bomb(*_args: object, **_kwargs: object) -> object:
+        raise _PilImage.DecompressionBombError("too many pixels")
+
+    monkeypatch.setattr(_PilImage, "open", _raise_bomb)
+    with pytest.raises(ValueError, match="decompression safety limit"):
+        load_input_pages(rgba_path)
+    monkeypatch.undo()
 
     # 4. Lazy folder `--pages` slicing only decodes selected files, not the whole folder.
     folder = tmp_path / "lazy_folder"

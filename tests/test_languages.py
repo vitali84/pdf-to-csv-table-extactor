@@ -618,3 +618,74 @@ def test_language_pack_security_path_traversal_symlinks_and_atomic_install(
     monkeypatch.setattr(_langs_mod, "get_language_registry", _counting_reg)
     assert is_rtl_language("ar", lang_dir=lang_dir) is True
     assert reg_calls == 1
+
+
+def test_review_fixes_copy_files_torch_engine_custom_lang_rec_and_empty_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rapidocr import LangRec
+
+    from pdf_table_extractor.languages import load_installed_languages
+
+    lang_dir = tmp_path / "langs"
+    rec_onnx = tmp_path / "custom_ar.onnx"
+    rec_onnx.write_bytes(b"fake-ar-onnx")
+
+    # 1. copy_files=False is rejected cleanly instead of writing unloadable absolute manifests.
+    with pytest.raises(ValueError, match="copy_files=False"):
+        add_custom_language("ar_nocopy", model_path=rec_onnx, copy_files=False, lang_dir=lang_dir)
+
+    # 2. Custom model_path pack honors explicit rapidocr_lang (e.g. ARABIC) and survives reload.
+    added = add_custom_language(
+        "ar_custom",
+        model_path=rec_onnx,
+        rapidocr_lang="ARABIC",
+        rtl=True,
+        lang_dir=lang_dir,
+    )
+    assert added.pack_dir is not None
+    reloaded = load_installed_languages(lang_dir)
+    assert [p.code for p in reloaded] == ["ar_custom"]
+    resolved = resolve_rapidocr_config("ar_custom", lang_dir=lang_dir)
+    assert resolved.lang_rec == LangRec.ARABIC
+    assert resolved.model_path == added.model_path
+
+    # 3. Corrupted installed manifest emits a warning instead of being silently swallowed.
+    bad_dir = lang_dir / "packs" / "corrupt"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "language.json").write_text('{"code": "corrupt", "model_path": "/abs/x.onnx"}')
+    with pytest.warns(UserWarning, match="Skipping invalid installed language pack"):
+        still_valid = load_installed_languages(lang_dir)
+    assert [p.code for p in still_valid] == ["ar_custom"]
+    import shutil as _shutil
+
+    _shutil.rmtree(bad_dir)
+
+    # 4. Empty manifest (no model_path and no rapidocr_lang) is rejected on folder/zip install.
+    empty_pack_dir = tmp_path / "empty_pack"
+    empty_pack_dir.mkdir()
+    (empty_pack_dir / "language.json").write_text(json.dumps({"code": "empty_one", "name": "E"}))
+    with pytest.raises(ValueError, match="model_path.*rapidocr_lang"):
+        install_language_pack_from_path(empty_pack_dir, lang_dir=lang_dir)
+
+    # 5. install_language supports engine='torch' and 'both' (including ONNX fallback for 'el').
+    def _fake_dl(inp: Any) -> None:
+        Path(inp.save_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(inp.save_path).write_bytes(b"mock-weight")
+
+    monkeypatch.setattr("rapidocr.utils.download_file.DownloadFile.run", _fake_dl)
+    torch_paths = install_language("en", lang_dir=lang_dir, engine="torch")
+    assert any(p.name.endswith(".pth") and "rec" in p.name for p in torch_paths)
+    assert any(p.name.endswith(".pth") and "det" in p.name for p in torch_paths)
+
+    both_paths = install_language("de", lang_dir=lang_dir, engine="both")
+    assert any(p.suffix == ".onnx" for p in both_paths)
+    assert any(p.suffix == ".pth" for p in both_paths)
+
+    # Greek lacks Torch rec weights -> engine='torch' falls back to ONNX rec + Torch det.
+    el_paths = install_language("el", lang_dir=lang_dir, engine="torch")
+    assert any(p.suffix == ".onnx" and "el" in p.name for p in el_paths)
+    assert any(p.suffix == ".pth" and "det" in p.name for p in el_paths)
+
+    with pytest.raises(ValueError, match="Unsupported engine"):
+        install_language("en", lang_dir=lang_dir, engine="invalid")  # type: ignore[arg-type]

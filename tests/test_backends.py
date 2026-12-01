@@ -181,7 +181,8 @@ def test_rtl_token_joining_in_map_tokens_to_table() -> None:
     )
     assert tbl_rtl is not None
     assert tbl_rtl.rows[0][0] == "שלום עולם"
-    assert tbl_rtl.rows[1][0] == "Beta Alpha"
+    # Pure-LTR Latin cells stay left-to-right even under rtl=True (e.g. English names in Arabic).
+    assert tbl_rtl.rows[1][0] == "Alpha Beta"
 
     tbl_ltr = map_tokens_to_table(
         grid, tokens, page, table_index=1, backend_name="opencv", rtl=False
@@ -938,6 +939,8 @@ def test_cgroup_aware_cpu_detection_and_ort_threads(
 
     cg_root = tmp_path / "cgroup"
     cg_root.mkdir()
+    cg_v1_root = tmp_path / "cgroup_v1_cpu"
+    cg_v1_root.mkdir()
     proc_cg = tmp_path / "proc_cgroup"
     proc_cg.write_text("0::/\n", encoding="utf-8")
 
@@ -947,9 +950,8 @@ def test_cgroup_aware_cpu_detection_and_ort_threads(
     assert (
         ob._read_cgroup_cpu_limit(
             cgroup_v2_root=cg_root,
+            cgroup_v1_cpu_root=cg_v1_root,
             proc_cgroup_path=proc_cg,
-            cgroup_v1_quota_path=tmp_path / "missing_q",
-            cgroup_v1_period_path=tmp_path / "missing_p",
         )
         == 2
     )
@@ -957,9 +959,8 @@ def test_cgroup_aware_cpu_detection_and_ort_threads(
     assert (
         ob._read_cgroup_cpu_limit(
             cgroup_v2_root=cg_root,
+            cgroup_v1_cpu_root=cg_v1_root,
             proc_cgroup_path=proc_cg,
-            cgroup_v1_quota_path=tmp_path / "missing_q",
-            cgroup_v1_period_path=tmp_path / "missing_p",
         )
         == 1
     )
@@ -975,9 +976,8 @@ def test_cgroup_aware_cpu_detection_and_ort_threads(
     assert (
         ob._read_cgroup_cpu_limit(
             cgroup_v2_root=cg_root,
+            cgroup_v1_cpu_root=cg_v1_root,
             proc_cgroup_path=proc_cg,
-            cgroup_v1_quota_path=tmp_path / "missing_q",
-            cgroup_v1_period_path=tmp_path / "missing_p",
         )
         == 2
     )
@@ -986,35 +986,37 @@ def test_cgroup_aware_cpu_detection_and_ort_threads(
     assert (
         ob._read_cgroup_cpu_limit(
             cgroup_v2_root=cg_root,
+            cgroup_v1_cpu_root=cg_v1_root,
             proc_cgroup_path=proc_cg,
-            cgroup_v1_quota_path=tmp_path / "missing_q",
-            cgroup_v1_period_path=tmp_path / "missing_p",
         )
         == 4
     )
 
-    # 2. cgroup v2 "max" falls through to cgroup v1 quota/period if present
+    # 2. cgroup v2 "max" falls through to cgroup v1 (including nested cpu,cpuacct subgroup path)
     (slice_dir / "cpu.max").write_text("max 100000\n", encoding="utf-8")
-    v1_q = tmp_path / "cpu.cfs_quota_us"
-    v1_p = tmp_path / "cpu.cfs_period_us"
-    v1_q.write_text("300000\n", encoding="utf-8")
-    v1_p.write_text("100000\n", encoding="utf-8")
+    (cg_v1_root / "cpu.cfs_quota_us").write_text("-1\n", encoding="utf-8")
+    (cg_v1_root / "cpu.cfs_period_us").write_text("100000\n", encoding="utf-8")
+    v1_leaf = cg_v1_root / "docker" / "ctr123"
+    v1_leaf.mkdir(parents=True)
+    (v1_leaf / "cpu.cfs_quota_us").write_text("300000\n", encoding="utf-8")
+    (v1_leaf / "cpu.cfs_period_us").write_text("100000\n", encoding="utf-8")
+    proc_cg.write_text(
+        "0::/system.slice/app.service\n4:cpu,cpuacct:/docker/ctr123\n", encoding="utf-8"
+    )
     assert (
         ob._read_cgroup_cpu_limit(
             cgroup_v2_root=cg_root,
+            cgroup_v1_cpu_root=cg_v1_root,
             proc_cgroup_path=proc_cg,
-            cgroup_v1_quota_path=v1_q,
-            cgroup_v1_period_path=v1_p,
         )
         == 3
     )
-    v1_q.write_text("-1\n", encoding="utf-8")
+    (v1_leaf / "cpu.cfs_quota_us").write_text("-1\n", encoding="utf-8")
     assert (
         ob._read_cgroup_cpu_limit(
             cgroup_v2_root=cg_root,
+            cgroup_v1_cpu_root=cg_v1_root,
             proc_cgroup_path=proc_cg,
-            cgroup_v1_quota_path=v1_q,
-            cgroup_v1_period_path=v1_p,
         )
         is None
     )
@@ -1050,3 +1052,62 @@ def test_cgroup_aware_cpu_detection_and_ort_threads(
             assert cur >= prev, f"non-monotonic for workers={workers}, cpus={cpus}: {cur} < {prev}"
             assert cur >= 1
             prev = cur
+
+
+def test_ocr_cache_key_and_worker_pool_thread_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rapidocr import LangRec
+    from rapidocr.utils.typings import ModelType, OCRVersion
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+    from pdf_table_extractor.languages import ResolvedRapidOCRLanguage
+
+    created: list[dict[str, Any]] = []
+
+    def _fake_rapidocr(*, params: dict[str, Any]) -> Any:
+        created.append(params)
+        return object()
+
+    monkeypatch.setattr("rapidocr.RapidOCR", _fake_rapidocr)
+    monkeypatch.setattr(ob, "_eager_load_rapidocr_sessions", lambda _ocr: None)
+
+    backend = ob.OpenCVBackend(ort_intra_threads=2)
+    cfg = ExtractionConfig(device="cpu", ocr_lang="en")
+    res_a = ResolvedRapidOCRLanguage(
+        lang_rec=LangRec.EN,
+        ocr_version=OCRVersion.PPOCRV5,
+        model_type=ModelType.MOBILE,
+        model_root_dir=tmp_path / "dir_a",
+    )
+    res_b = ResolvedRapidOCRLanguage(
+        lang_rec=LangRec.EN,
+        ocr_version=OCRVersion.PPOCRV5,
+        model_type=ModelType.MOBILE,
+        model_root_dir=tmp_path / "dir_b",
+    )
+    res_c = ResolvedRapidOCRLanguage(
+        lang_rec=LangRec.EN,
+        ocr_version=OCRVersion.PPOCRV6,
+        model_type=ModelType.SMALL,
+        model_root_dir=tmp_path / "dir_b",
+    )
+    o1 = backend._get_ocr(cfg, _cpu_acc(), res_a)
+    o2 = backend._get_ocr(cfg, _cpu_acc(), res_b)
+    o3 = backend._get_ocr(cfg, _cpu_acc(), res_c)
+    assert o1 is not o2 and o2 is not o3 and len(created) == 3
+
+    # Explicit ort_intra_threads is preserved across checked-out pool workers.
+    explicit_workers = backend._checkout_worker_backends(3)
+    assert [w._ort_intra_threads for w in explicit_workers] == [2, 2, 2]
+    backend._return_worker_backends(explicit_workers)
+
+    # Auto pool lowers worker threads when a later batch grows (prevents CPU oversubscription).
+    monkeypatch.setattr(ob, "_detect_available_cpus", lambda: 12)
+    auto_backend = ob.OpenCVBackend()
+    small_batch = auto_backend._checkout_worker_backends(2)
+    assert [w._ort_intra_threads for w in small_batch] == [4, 4]
+    auto_backend._return_worker_backends(small_batch)
+    large_batch = auto_backend._checkout_worker_backends(8)
+    assert all(w._ort_intra_threads == 1 for w in large_batch)
+    auto_backend._return_worker_backends(large_batch)

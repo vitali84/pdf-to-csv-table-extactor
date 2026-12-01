@@ -559,3 +559,66 @@ def test_schema_symmetric_types_invalid_merge_eu_numbers_and_continuation_sectio
     assert len(groups) == 1
     assert groups[0].rows[1] == ["WEST REGION", "", ""]
     assert len(groups[0].rows) == 4
+
+
+def test_stacked_header_no_stale_merge_reuse_1col_banner_guard_and_group_all_spans() -> None:
+    # 1. After flatten_stacked_headers shrinks rows, pre-flatten merges must NOT re-trigger step 2
+    #    and merge flattened header row 0 with data row 1.
+    t1 = ExtractedTable(
+        page_number=1,
+        table_index_on_page=1,
+        rows=[
+            ["Region North", "Q2 - Sales Q2 - Cost - 100", "Q2 - Sales Q2 - Cost - 50"],
+            ["Baseline", "1", "2"],
+        ],
+    )
+    t2 = ExtractedTable(
+        page_number=2,
+        table_index_on_page=1,
+        rows=[
+            ["Region", "Q2", ""],
+            ["", "Sales", "Cost"],
+            ["North", "100", "50"],
+        ],
+        horizontal_merges=[(0, 1, 3)],
+    )
+    groups, _ = group_tables([t1, t2], ExtractionConfig(merge="schema"))
+    assert len(groups) == 2
+    assert groups[1].schema.headers == ("Region", "Q2 - Sales", "Q2 - Cost")
+    assert groups[1].rows == [["North", "100", "50"]]
+
+    # 2. 1-column table must not trigger step 3 orphan banner match and silently swallow row 0.
+    one_col_1 = ExtractedTable(
+        page_number=1,
+        table_index_on_page=1,
+        rows=[["Notes"], ["Alpha"]],
+    )
+    one_col_2 = ExtractedTable(
+        page_number=2,
+        table_index_on_page=1,
+        rows=[["Intro"], ["Notes"], ["Beta"]],
+    )
+    one_col_groups, _ = group_tables([one_col_1, one_col_2], ExtractionConfig(merge="schema"))
+    assert all(
+        "Intro" in [r[0] for r in g.rows] or g.schema.headers == ("Intro",)
+        for g in one_col_groups
+        if any("Beta" in r for r in g.rows)
+    )
+
+    # 3. merge='all' clears column_x_spans when later tables pad max_cols beyond first_schema.
+    narrow = ExtractedTable(
+        page_number=1,
+        table_index_on_page=1,
+        column_x_spans=[(0.1, 0.5), (0.5, 0.9)],
+        rows=[["A", "B"], ["1", "2"]],
+    )
+    wide = ExtractedTable(
+        page_number=2,
+        table_index_on_page=1,
+        column_x_spans=[(0.1, 0.4), (0.4, 0.7), (0.7, 0.9)],
+        rows=[["A", "B", "C"], ["3", "4", "5"]],
+    )
+    all_groups, _ = group_tables([narrow, wide], ExtractionConfig(merge="all"))
+    assert len(all_groups) == 1
+    assert all_groups[0].schema.num_columns == 3
+    assert all_groups[0].schema.column_x_spans is None

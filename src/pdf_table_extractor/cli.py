@@ -340,7 +340,7 @@ def extract_command(
 
     used_stems: set[str] = set()
     for job_label, job_source in jobs:
-        base_stem = _safe_export_stem(_job_base_stem(job_source), output_dir)
+        base_stem = _safe_export_stem(_job_base_stem(job_source), Path("tables"))
         export_stem = base_stem
         suffix = 2
         while export_stem in used_stems:
@@ -374,6 +374,8 @@ def extract_command(
             debug_dir=debug_dir,
         )
 
+        extract_error: Exception | None = None
+        result = None
         with Progress(
             SpinnerColumn(),
             TextColumn("[bold blue]{task.description}"),
@@ -408,11 +410,14 @@ def extract_command(
                     debug_stem_override=export_stem,
                 )
             except Exception as exc:
-                err_console.print(
-                    f"[bold red]Error processing {rich_escape(job_label)}:[/] "
-                    f"{rich_escape(str(exc))}"
-                )
-                raise typer.Exit(code=1) from exc
+                extract_error = exc
+
+        if extract_error is not None or result is None:
+            err_console.print(
+                f"[bold red]Error processing {rich_escape(job_label)}:[/] "
+                f"{rich_escape(str(extract_error))}"
+            )
+            raise typer.Exit(code=1) from extract_error
 
         try:
             exported = result.export_csvs(
@@ -631,12 +636,32 @@ def languages_install_command(
             help="Destination directory for installed models and language packs.",
         ),
     ] = None,
+    engine: Annotated[
+        str,
+        typer.Option(
+            "--engine",
+            help=(
+                "Weight backend to pre-download: 'onnx' (default), 'torch' (ROCm/Torch), or 'both'."
+            ),
+        ),
+    ] = "onnx",
 ) -> None:
     """Download RapidOCR language models for offline use, or install a local pack."""
+    clean_engine = engine.strip().lower()
+    if clean_engine not in ("onnx", "torch", "both"):
+        err_console.print(
+            f"[bold red]Invalid --engine value {rich_escape(repr(engine))}.[/] "
+            "Expected 'onnx', 'torch', or 'both'."
+        )
+        raise typer.Exit(code=2)
     dest_dir = get_languages_dir(lang_dir)
     for target in targets:
         try:
-            paths = install_language(target, lang_dir=lang_dir)
+            paths = install_language(
+                target,
+                lang_dir=lang_dir,
+                engine=clean_engine,  # type: ignore[arg-type]
+            )
         except Exception as exc:
             err_console.print(
                 f"[bold red]Failed to install language {rich_escape(repr(target))}:[/] "
@@ -679,12 +704,6 @@ def languages_add_command(
         bool, typer.Option("--rtl", help="Mark language script as right-to-left.")
     ] = False,
     description: Annotated[str, typer.Option("--description", help="Short description.")] = "",
-    no_copy: Annotated[
-        bool,
-        typer.Option(
-            "--no-copy", help="Reference files in-place instead of copying into the pack dir."
-        ),
-    ] = False,
     lang_dir: Annotated[
         Path | None,
         typer.Option(
@@ -707,7 +726,6 @@ def languages_add_command(
             rapidocr_lang=rapidocr_lang,
             rtl=rtl,
             description=description,
-            copy_files=not no_copy,
             lang_dir=lang_dir,
         )
     except Exception as exc:

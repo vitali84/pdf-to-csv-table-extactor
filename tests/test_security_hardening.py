@@ -135,7 +135,8 @@ def test_language_pack_zip_entry_cap_and_strict_reload(tmp_path: Path) -> None:
         json.dumps({"code": "evil", "name": "Evil", "model_path": "../../etc/passwd"}),
         encoding="utf-8",
     )
-    loaded = load_installed_languages(tmp_path / "langs")
+    with pytest.warns(UserWarning, match="Skipping invalid installed language pack"):
+        loaded = load_installed_languages(tmp_path / "langs")
     assert all(p.code != "evil" for p in loaded)
 
 
@@ -156,7 +157,11 @@ def test_formula_guard_validation_and_tab_cr_newline_hardening(tmp_path: Path) -
     assert sanitize_csv_cell("\t-42", formula_guard="non_numeric") == "'\t-42"
     assert sanitize_csv_cell("\r-42", formula_guard="non_numeric") == "'\r-42"
     assert sanitize_csv_cell("-42\n", formula_guard="non_numeric") == "'-42\n"
+    assert sanitize_csv_cell("+\t100", formula_guard="non_numeric") == "'+\t100"
+    assert sanitize_csv_cell("+1\n000", formula_guard="non_numeric") == "'+1\n000"
+    assert sanitize_csv_cell("-\t50", formula_guard="non_numeric") == "'-\t50"
     assert sanitize_csv_cell("  -42.5%", formula_guard="non_numeric") == "  -42.5%"
+    assert sanitize_csv_cell("-1 200.50", formula_guard="non_numeric") == "-1 200.50"
 
     with pytest.raises(ValueError, match="Unsupported formula_guard"):
         sanitize_csv_cell("=1+1", formula_guard="bad")  # type: ignore[arg-type]

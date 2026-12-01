@@ -19,7 +19,7 @@ from pdf_table_extractor.preprocess import clean_cell_text
 
 MIN_EMBEDDED_IMAGE_PX = 64
 MIN_EMBEDDED_PAGE_COVERAGE = 0.08  # Ignore tiny logos/icons (< 8% of page area) on vector pages.
-DEFAULT_MAX_PAGE_PIXELS = 100_000_000
+DEFAULT_MAX_PAGE_PIXELS = 85_000_000
 
 SUPPORTED_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"}
@@ -143,7 +143,13 @@ def _count_image_frames(source: Path | bytes | bytearray | Image.Image) -> int:
             if isinstance(source, (bytes, bytearray))
             else Image.open(source)
         )
-    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, SyntaxError) as exc:
+    except Image.DecompressionBombError as exc:
+        label = "<bytes>" if isinstance(source, (bytes, bytearray)) else str(source)
+        raise ValueError(
+            f"Image exceeds Pillow's decompression safety limit "
+            f"(Image.MAX_IMAGE_PIXELS={Image.MAX_IMAGE_PIXELS}): {label}"
+        ) from exc
+    except (UnidentifiedImageError, OSError, SyntaxError) as exc:
         label = "<bytes>" if isinstance(source, (bytes, bytearray)) else str(source)
         raise ValueError(f"Unsupported or unreadable image input: {label}") from exc
 
@@ -183,7 +189,13 @@ def _open_image_frames(
             if isinstance(source, (bytes, bytearray))
             else Image.open(source)
         )
-    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, SyntaxError) as exc:
+    except Image.DecompressionBombError as exc:
+        label = "<bytes>" if isinstance(source, (bytes, bytearray)) else str(source)
+        raise ValueError(
+            f"Image exceeds Pillow's decompression safety limit "
+            f"(Image.MAX_IMAGE_PIXELS={Image.MAX_IMAGE_PIXELS}): {label}"
+        ) from exc
+    except (UnidentifiedImageError, OSError, SyntaxError) as exc:
         label = "<bytes>" if isinstance(source, (bytes, bytearray)) else str(source)
         raise ValueError(f"Unsupported or unreadable image input: {label}") from exc
 
@@ -248,12 +260,20 @@ def parse_page_ranges(pages_spec: str | None, total_pages: int) -> list[int]:
             continue
         if "-" in part:
             bounds = part.split("-", maxsplit=1)
+            raw_start = bounds[0].strip()
+            raw_end = bounds[1].strip()
+            if not raw_start and not raw_end:
+                raise ValueError(f"Invalid page range {part!r} in {pages_spec!r}")
             try:
-                start = int(bounds[0].strip()) if bounds[0].strip() else 1
-                end = int(bounds[1].strip()) if bounds[1].strip() else total_pages
+                start = int(raw_start) if raw_start else 1
+                end = int(raw_end) if raw_end else total_pages
             except ValueError as exc:
                 raise ValueError(f"Invalid page range {part!r} in {pages_spec!r}") from exc
-            if start < 1 or end < start:
+            if start < 1:
+                raise ValueError(f"Invalid page range {part!r}: start must be >= 1 and <= end")
+            if not raw_end and start > total_pages:
+                continue
+            if end < start:
                 raise ValueError(f"Invalid page range {part!r}: start must be >= 1 and <= end")
             for page_num in range(start, min(end, total_pages) + 1):
                 selected.add(page_num)
@@ -348,7 +368,7 @@ def _extract_native_pdf_tokens(
         def _flush() -> None:
             nonlocal cur_chars, cur_box, cur_dir
             if cur_chars and cur_box is not None:
-                txt = clean_cell_text("".join(cur_chars))
+                txt = clean_cell_text("".join(cur_chars), strip_pipes=False)
                 if (
                     txt
                     and cur_box[2] > 0
@@ -691,6 +711,22 @@ def _textpage_has_usable_native_text(textpage: Any) -> bool:
     return (garbled / len(non_ws)) <= 0.15
 
 
+def _pdf_page_needs_ocr(doc: pdfium.PdfDocument, page_num: int) -> bool:
+    """Return True if 1-indexed `page_num` in `doc` lacks usable native text or has a large scan."""
+    page = doc[page_num - 1]
+    try:
+        textpage = page.get_textpage()
+        try:
+            has_usable_text = _textpage_has_usable_native_text(textpage)
+        finally:
+            textpage.close()
+        return (not has_usable_text) or _page_has_large_raster_image(page)
+    except Exception:
+        return True
+    finally:
+        page.close()
+
+
 def _estimate_pdf_ocr_pages(
     doc: pdfium.PdfDocument,
     target_pages: Sequence[int],
@@ -703,22 +739,7 @@ def _estimate_pdf_ocr_pages(
     if not extract_native_text:
         return len(target_pages)
 
-    ocr_needed = 0
-    for page_num in target_pages:
-        page = doc[page_num - 1]
-        try:
-            textpage = page.get_textpage()
-            try:
-                has_usable_text = _textpage_has_usable_native_text(textpage)
-            finally:
-                textpage.close()
-            if not has_usable_text or _page_has_large_raster_image(page):
-                ocr_needed += 1
-        except Exception:
-            ocr_needed += 1
-        finally:
-            page.close()
-    return ocr_needed
+    return sum(1 for page_num in target_pages if _pdf_page_needs_ocr(doc, page_num))
 
 
 def _open_pdf_pages(
@@ -733,6 +754,7 @@ def _open_pdf_pages(
     max_page_pixels: int | None = DEFAULT_MAX_PAGE_PIXELS,
     accumulated_pixels: int = 0,
     max_total_pixels: int | None = None,
+    skip_ocr_estimate: bool = False,
 ) -> tuple[Iterator[PageImage], int, int, int, list[str], Callable[[], None]]:
     """Open a PDF and stream one rendered/embedded `PageImage` at a time.
 
@@ -754,10 +776,14 @@ def _open_pdf_pages(
             )
         if not target_pages:
             warnings.extend(_empty_selection_warning(pages, total_pages))
-        estimated_ocr_pages = _estimate_pdf_ocr_pages(
-            doc,
-            target_pages,
-            extract_native_text=(extract_native_text and mode == "render"),
+        estimated_ocr_pages = (
+            0
+            if skip_ocr_estimate
+            else _estimate_pdf_ocr_pages(
+                doc,
+                target_pages,
+                extract_native_text=(extract_native_text and mode == "render"),
+            )
         )
     except Exception:
         doc.close()
@@ -908,7 +934,13 @@ def _open_image_source_pages(
             if isinstance(source, (bytes, bytearray))
             else Image.open(source)
         )
-    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, SyntaxError) as exc:
+    except Image.DecompressionBombError as exc:
+        label = "<bytes>" if isinstance(source, (bytes, bytearray)) else str(source)
+        raise ValueError(
+            f"Image exceeds Pillow's decompression safety limit "
+            f"(Image.MAX_IMAGE_PIXELS={Image.MAX_IMAGE_PIXELS}): {label}"
+        ) from exc
+    except (UnidentifiedImageError, OSError, SyntaxError) as exc:
         label = "<bytes>" if isinstance(source, (bytes, bytearray)) else str(source)
         raise ValueError(f"Unsupported or unreadable image input: {label}") from exc
 
@@ -978,44 +1010,28 @@ def _open_image_source_pages(
     return _iter_frames(), total, len(selected), warnings, _close_handle
 
 
-def _load_image_source_pages(
-    source: Path | bytes | bytearray | Image.Image,
+def _inspect_sequence_item(
+    item: SingleInput,
     *,
-    pages: str | None = None,
-    max_pages: int | None = None,
-    max_page_pixels: int | None = DEFAULT_MAX_PAGE_PIXELS,
-    max_total_pixels: int | None = None,
-) -> tuple[list[PageImage], int, list[str]]:
-    """Load only the requested `--pages` frames from an image path, bytes, or PIL Image."""
-    page_iter, total, _selected_count, warnings, on_close = _open_image_source_pages(
-        source,
-        pages=pages,
-        max_pages=max_pages,
-        max_page_pixels=max_page_pixels,
-        max_total_pixels=max_total_pixels,
-    )
-    try:
-        return list(page_iter), total, warnings
-    finally:
-        close_fn = getattr(page_iter, "close", None)
-        if callable(close_fn):
-            close_fn()
-        if on_close is not None:
-            on_close()
-
-
-def _inspect_sequence_item(item: SingleInput) -> tuple[int, bool]:
-    """Count logical pages in a single sequence item and report whether it is a PDF."""
+    inspect_pdf_ocr: bool = False,
+) -> tuple[int, bool, list[bool] | None]:
+    """Count logical pages in a sequence item and optionally record per-page PDF OCR flags."""
     if isinstance(item, Image.Image):
-        return 1, False
+        return 1, False, None
     if isinstance(item, (bytes, bytearray)):
         if _is_pdf_bytes(item):
             doc = _open_pdf_document(item)
             try:
-                return len(doc), True
+                n = len(doc)
+                ocr_flags = (
+                    [_pdf_page_needs_ocr(doc, p) for p in range(1, n + 1)]
+                    if inspect_pdf_ocr
+                    else None
+                )
+                return n, True, ocr_flags
             finally:
                 doc.close()
-        return _count_image_frames(item), False
+        return _count_image_frames(item), False, None
     if isinstance(item, (str, Path)):
         path = Path(item)
         if not path.exists():
@@ -1025,24 +1041,24 @@ def _inspect_sequence_item(item: SingleInput) -> tuple[int, bool]:
             if not img_files:
                 exts = ", ".join(sorted(SUPPORTED_IMAGE_EXTENSIONS))
                 raise ValueError(f"No supported image files ({exts}) found in directory: {path}")
-            return sum(_count_image_frames(p) for p in img_files), False
+            return sum(_count_image_frames(p) for p in img_files), False, None
         if _file_is_pdf(path):
             doc = _open_pdf_document(path)
             try:
-                return len(doc), True
+                n = len(doc)
+                ocr_flags = (
+                    [_pdf_page_needs_ocr(doc, p) for p in range(1, n + 1)]
+                    if inspect_pdf_ocr
+                    else None
+                )
+                return n, True, ocr_flags
             finally:
                 doc.close()
-        return _count_image_frames(path), False
+        return _count_image_frames(path), False, None
     raise TypeError(
         f"Unsupported input type {type(item).__name__!r}. Expected a PDF/image path, "
         "folder of images, PIL.Image, bytes, or sequence of inputs."
     )
-
-
-def _count_input_pages(item: SingleInput) -> int:
-    """Count logical pages in a single input item cheaply without full raster decoding."""
-    count, _is_pdf = _inspect_sequence_item(item)
-    return count
 
 
 def _open_input_pages(
@@ -1057,6 +1073,7 @@ def _open_input_pages(
     max_page_pixels: int | None = DEFAULT_MAX_PAGE_PIXELS,
     accumulated_pixels: int = 0,
     max_total_pixels: int | None = None,
+    skip_pdf_ocr_estimate: bool = False,
 ) -> OpenedInputPages:
     # 1. Single PIL Image object
     if isinstance(source, Image.Image):
@@ -1092,6 +1109,7 @@ def _open_input_pages(
                 max_page_pixels=max_page_pixels,
                 accumulated_pixels=accumulated_pixels,
                 max_total_pixels=max_total_pixels,
+                skip_ocr_estimate=skip_pdf_ocr_estimate,
             )
             return OpenedInputPages(
                 total_pages=total,
@@ -1152,23 +1170,51 @@ def _open_input_pages(
                         for local_idx in range(cnt)
                         if (cursor + local_idx) in selected_set
                     )
-                    for local_idx in wanted_frames:
-                        for decoded_idx, rgb in _open_image_frames(
-                            img_path,
-                            frame_indices={local_idx},
-                            max_page_pixels=max_page_pixels,
-                            accumulated_pixels=acc_pixels,
-                            max_total_pixels=max_total_pixels,
-                        ):
-                            acc_pixels += rgb.width * rgb.height
-                            yield PageImage(
-                                page_number=cursor + decoded_idx,
-                                image_index=0,
-                                image=rgb,
-                                width=rgb.width,
-                                height=rgb.height,
-                                source_mode="image",
+                    if wanted_frames:
+                        if cnt > 1:
+                            frame_spec = ",".join(str(idx + 1) for idx in wanted_frames)
+                            sub_iter, _, _, _, sub_close = _open_image_source_pages(
+                                img_path,
+                                pages=frame_spec,
+                                max_pages=None,
+                                max_page_pixels=max_page_pixels,
+                                accumulated_pixels=acc_pixels,
+                                max_total_pixels=max_total_pixels,
                             )
+                            try:
+                                for frame_page in sub_iter:
+                                    acc_pixels += frame_page.width * frame_page.height
+                                    yield PageImage(
+                                        page_number=cursor + frame_page.page_number - 1,
+                                        image_index=0,
+                                        image=frame_page.image,
+                                        width=frame_page.width,
+                                        height=frame_page.height,
+                                        source_mode="image",
+                                    )
+                            finally:
+                                close_fn = getattr(sub_iter, "close", None)
+                                if callable(close_fn):
+                                    close_fn()
+                                if sub_close is not None:
+                                    sub_close()
+                        else:
+                            for decoded_idx, rgb in _open_image_frames(
+                                img_path,
+                                frame_indices=set(wanted_frames),
+                                max_page_pixels=max_page_pixels,
+                                accumulated_pixels=acc_pixels,
+                                max_total_pixels=max_total_pixels,
+                            ):
+                                acc_pixels += rgb.width * rgb.height
+                                yield PageImage(
+                                    page_number=cursor + decoded_idx,
+                                    image_index=0,
+                                    image=rgb,
+                                    width=rgb.width,
+                                    height=rgb.height,
+                                    source_mode="image",
+                                )
                     cursor += cnt
 
             return OpenedInputPages(
@@ -1192,6 +1238,7 @@ def _open_input_pages(
                 max_page_pixels=max_page_pixels,
                 accumulated_pixels=accumulated_pixels,
                 max_total_pixels=max_total_pixels,
+                skip_ocr_estimate=skip_pdf_ocr_estimate,
             )
             return OpenedInputPages(
                 total_pages=total,
@@ -1226,8 +1273,11 @@ def _open_input_pages(
         if len(source) == 0:
             raise ValueError("Input sequence cannot be empty.")
 
-        item_infos = [(item, *_inspect_sequence_item(item)) for item in source]
-        total_pages = sum(cnt for _, cnt, _ in item_infos)
+        inspect_ocr = extract_native_text and mode == "render"
+        item_infos = [
+            (item, *_inspect_sequence_item(item, inspect_pdf_ocr=inspect_ocr)) for item in source
+        ]
+        total_pages = sum(cnt for _, cnt, _, _ in item_infos)
         selected = parse_page_ranges(pages, total_pages)
         if max_pages is not None and len(selected) > max_pages:
             raise ValueError(
@@ -1238,25 +1288,16 @@ def _open_input_pages(
 
         est_ocr_total = 0
         if selected:
-            if extract_native_text and mode == "render":
+            if inspect_ocr:
                 cursor_est = 1
-                for item, item_total, is_pdf in item_infos:
-                    wanted_local = [
-                        local_p
-                        for local_p in range(1, item_total + 1)
-                        if (cursor_est + local_p - 1) in selected_set
-                    ]
-                    if wanted_local:
-                        if is_pdf and isinstance(item, (str, Path, bytes, bytearray)):
-                            doc = _open_pdf_document(item)
-                            try:
-                                est_ocr_total += _estimate_pdf_ocr_pages(
-                                    doc, wanted_local, extract_native_text=True
-                                )
-                            finally:
-                                doc.close()
-                        else:
-                            est_ocr_total += len(wanted_local)
+                for _item, item_total, is_pdf, ocr_flags in item_infos:
+                    for local_p in range(1, item_total + 1):
+                        if (cursor_est + local_p - 1) in selected_set:
+                            if is_pdf and ocr_flags is not None:
+                                if ocr_flags[local_p - 1]:
+                                    est_ocr_total += 1
+                            else:
+                                est_ocr_total += 1
                     cursor_est += item_total
             else:
                 est_ocr_total = len(selected)
@@ -1269,7 +1310,7 @@ def _open_input_pages(
                 break
 
         source_label = first_path_label if first_path_label is not None else Path("images_batch")
-        items_snapshot = [(item, cnt) for item, cnt, _ in item_infos]
+        items_snapshot = [(item, cnt) for item, cnt, _, _ in item_infos]
 
         def _iter_sequence_pages() -> Iterator[PageImage]:
             acc_pixels = accumulated_pixels
@@ -1297,6 +1338,7 @@ def _open_input_pages(
                         max_page_pixels=max_page_pixels,
                         accumulated_pixels=acc_pixels,
                         max_total_pixels=max_total_pixels,
+                        skip_pdf_ocr_estimate=True,
                     )
                     try:
                         for sp in sub_opened.pages:

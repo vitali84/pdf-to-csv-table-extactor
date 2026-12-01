@@ -221,7 +221,8 @@ def _extract_grid_in_roi(
 
 def detect_bordered_tables(page: PageImage) -> list[DetectedGrid]:
     """Detect all bordered tables and their cell grids on a page using pure OpenCV."""
-    rgb = np.array(page.image.convert("RGB"))
+    img = page.image if page.image.mode == "RGB" else page.image.convert("RGB")
+    rgb = np.asarray(img)
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     h, w = gray.shape[:2]
     if h < 60 or w < 60:
@@ -449,8 +450,8 @@ def _find_cell_index(
     return None
 
 
-def _line_is_rtl(line: Sequence[OcrToken]) -> bool:
-    """Return True when a cell line is dominated by RTL (Hebrew/Arabic) characters."""
+def _line_bidi_counts(line: Sequence[OcrToken]) -> tuple[int, int]:
+    """Count strong RTL (Hebrew/Arabic) vs LTR characters across tokens in one line."""
     rtl_chars = 0
     ltr_chars = 0
     for tok in line:
@@ -460,6 +461,12 @@ def _line_is_rtl(line: Sequence[OcrToken]) -> bool:
                 rtl_chars += 1
             elif bidi == "L":
                 ltr_chars += 1
+    return rtl_chars, ltr_chars
+
+
+def _line_is_rtl(line: Sequence[OcrToken]) -> bool:
+    """Return True when a cell line is dominated by RTL (Hebrew/Arabic) characters."""
+    rtl_chars, ltr_chars = _line_bidi_counts(line)
     return rtl_chars > 0 and rtl_chars >= ltr_chars
 
 
@@ -470,9 +477,15 @@ def _join_cell_tokens(tokens: list[OcrToken], *, rtl: bool = False) -> str:
     lines = _group_tokens_into_lines(tokens)
     parts: list[str] = []
     for ln in lines:
-        ordered = reversed(ln) if (rtl or _line_is_rtl(ln)) else ln
+        rtl_chars, ltr_chars = _line_bidi_counts(ln)
+        # Keep pure-LTR lines (e.g. English names/codes in an Arabic invoice) left-to-right even
+        # when `rtl=True`, while reversing lines that contain RTL characters.
+        use_rtl = (rtl_chars > 0 and rtl_chars >= ltr_chars) or (rtl and rtl_chars > 0)
+        ordered = reversed(ln) if use_rtl else ln
         parts.append(" ".join(t.text for t in ordered))
-    return clean_cell_text(" ".join(parts))
+    # OCR tokens already stripped leading/trailing ASCII `|` in `_run_page_ocr`; keep `|` intact
+    # here so legitimate pipes from native PDF text tokens survive into the extracted cell.
+    return clean_cell_text(" ".join(parts), strip_pipes=False)
 
 
 def _try_split_implicit_subrows(

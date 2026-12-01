@@ -14,7 +14,7 @@ from pdf_table_extractor.models import ExtractionResult, FormulaGuardMode, Table
 
 _UNSAFE_STEM_CHARS_RE = re.compile(r"[^\w.\-]+")
 _FORMULA_TRIGGERS: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
-_SIGNED_NUMBER_RE = re.compile(r"^[+-]\s*(?:\d{1,3}(?:[,\s]\d{3})+|\d+)(?:[.,]\d+)?%?\Z")
+_SIGNED_NUMBER_RE = re.compile(r"^[+-](?:\d{1,3}(?:[, ]\d{3})+|\d+)(?:[.,]\d+)?%?\Z")
 _VALID_FORMULA_GUARDS: tuple[FormulaGuardMode, ...] = ("none", "non_numeric", "strict")
 
 

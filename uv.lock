@@ -771,7 +771,7 @@ requires-dist = [
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0.0" },
     { name = "python-bidi", marker = "extra == 'rtl'", specifier = ">=0.6.0,<1.0" },
     { name = "rapidfuzz", specifier = ">=3.6.0" },
-    { name = "rapidocr", specifier = ">=3.10.0" },
+    { name = "rapidocr", specifier = ">=3.10.0,<4.0" },
     { name = "rich", specifier = ">=13.7.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6.0" },
     { name = "typer", specifier = ">=0.19.0" },

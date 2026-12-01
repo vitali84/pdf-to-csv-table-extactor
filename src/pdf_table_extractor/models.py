@@ -421,7 +421,7 @@ class ExtractionConfig:
     utf8_bom: bool = False
     formula_guard: FormulaGuardMode = "none"
     max_pages: int | None = None
-    max_page_pixels: int | None = 100_000_000
+    max_page_pixels: int | None = 85_000_000
     max_total_pixels: int | None = None
     debug_dir: Path | None = None
 

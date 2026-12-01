@@ -53,44 +53,54 @@ def _compute_max_side_len(dpi: int) -> int:
 def _read_cgroup_cpu_limit(
     *,
     cgroup_v2_root: Path = Path("/sys/fs/cgroup"),
+    cgroup_v1_cpu_root: Path = Path("/sys/fs/cgroup/cpu"),
     proc_cgroup_path: Path = Path("/proc/self/cgroup"),
-    cgroup_v1_quota_path: Path = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
-    cgroup_v1_period_path: Path = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
 ) -> int | None:
     """Return integer CPU quota from Linux cgroup v2 or v1, or `None` when unlimited/unavailable.
 
-    Walks cgroup v2 from the process's leaf cgroup (from `/proc/self/cgroup`) up to `cgroup_v2_root`
-    and takes the tightest finite quota. Fractional quotas (e.g. `150000 100000` = 1.5 CPUs) are
-    conservatively floored (`>= 1`) to avoid ONNX Runtime thread oversubscription.
+    Walks cgroup v2 and v1 from the process's leaf cgroup (from `/proc/self/cgroup`) up to the
+    cgroup mount root and takes the tightest finite quota. Fractional quotas (e.g. `150000 100000`
+    = 1.5 CPUs) are conservatively floored (`>= 1`) to avoid ONNX Runtime thread oversubscription.
     """
-    v2_dirs: list[Path] = []
-    try:
-        resolved_root = cgroup_v2_root.resolve()
-    except OSError:
-        resolved_root = cgroup_v2_root
+    proc_lines: list[str] = []
+    with contextlib.suppress(OSError):
+        proc_lines = proc_cgroup_path.read_text(encoding="utf-8").splitlines()
 
-    try:
-        for line in proc_cgroup_path.read_text(encoding="utf-8").splitlines():
-            if line.startswith("0::"):
-                rel = line[3:].strip().lstrip("/")
-                if rel:
-                    leaf = (resolved_root / rel).resolve()
-                    if leaf.is_relative_to(resolved_root):
-                        cur = leaf
-                        while True:
-                            v2_dirs.append(cur)
-                            if cur == resolved_root or cur.parent == cur:
-                                break
-                            cur = cur.parent
-                break
-    except OSError:
-        pass
+    def _walk_dirs(root: Path, rel_path: str | None) -> list[Path]:
+        try:
+            resolved_root = root.resolve()
+        except OSError:
+            resolved_root = root
+        dirs: list[Path] = []
+        if rel_path:
+            rel = rel_path.strip().lstrip("/")
+            if rel:
+                leaf = (resolved_root / rel).resolve()
+                if leaf.is_relative_to(resolved_root):
+                    cur = leaf
+                    while True:
+                        dirs.append(cur)
+                        if cur == resolved_root or cur.parent == cur:
+                            break
+                        cur = cur.parent
+        if resolved_root not in dirs:
+            dirs.append(resolved_root)
+        return dirs
 
-    if resolved_root not in v2_dirs:
-        v2_dirs.append(resolved_root)
+    v2_rel: str | None = None
+    v1_rel: str | None = None
+    for line in proc_lines:
+        parts = line.split(":", maxsplit=2)
+        if len(parts) != 3:
+            continue
+        hier_id, controllers, rel = parts
+        if hier_id == "0" and controllers == "":
+            v2_rel = rel
+        elif "cpu" in controllers.split(","):
+            v1_rel = rel
 
     v2_limits: list[int] = []
-    for cdir in v2_dirs:
+    for cdir in _walk_dirs(cgroup_v2_root, v2_rel):
         try:
             raw = (cdir / "cpu.max").read_text(encoding="utf-8").strip().split()
             if len(raw) >= 2 and raw[0] != "max":
@@ -104,13 +114,18 @@ def _read_cgroup_cpu_limit(
     if v2_limits:
         return min(v2_limits)
 
-    try:
-        quota = int(cgroup_v1_quota_path.read_text(encoding="utf-8").strip())
-        period = int(cgroup_v1_period_path.read_text(encoding="utf-8").strip())
-        if quota > 0 and period > 0:
-            return max(1, quota // period)
-    except (OSError, ValueError):
-        pass
+    v1_limits: list[int] = []
+    for cdir in _walk_dirs(cgroup_v1_cpu_root, v1_rel):
+        try:
+            quota = int((cdir / "cpu.cfs_quota_us").read_text(encoding="utf-8").strip())
+            period = int((cdir / "cpu.cfs_period_us").read_text(encoding="utf-8").strip())
+            if quota > 0 and period > 0:
+                v1_limits.append(max(1, quota // period))
+        except (OSError, ValueError):
+            continue
+
+    if v1_limits:
+        return min(v1_limits)
 
     return None
 
@@ -470,10 +485,17 @@ class OpenCVBackend:
             else (_compute_ort_intra_threads(1) if accelerator.resolved_device == "cpu" else None)
         )
         max_side_len = _compute_max_side_len(config.dpi)
+        is_custom_rec_pack = bool(
+            resolved.pack is not None and resolved.pack.model_path is not None
+        )
         cache_key = (
             config.ocr_lang,
             str(config.lang_dir or ""),
+            str(resolved.model_root_dir or ""),
             str(resolved.lang_rec),
+            str(resolved.ocr_version or ""),
+            str(resolved.model_type or ""),
+            is_custom_rec_pack,
             str(resolved.model_path or ""),
             str(resolved.keys_path or ""),
             str(resolved.det_model_path or ""),
@@ -712,17 +734,35 @@ class OpenCVBackend:
             return type(self)()
 
     def _checkout_worker_backends(self, num_workers: int) -> list[OpenCVBackend]:
-        """Thread-safely check out warm worker backends without thrashing sessions across jobs."""
+        """Thread-safely check out warm worker backends without thrashing or oversubscribing."""
         with self._pool_lock:
+            target_threads = (
+                self._ort_intra_threads
+                if self._ort_intra_threads is not None
+                else _compute_ort_intra_threads(num_workers)
+            )
             checked_out: list[OpenCVBackend] = []
             while self._pool_idle and len(checked_out) < num_workers:
-                checked_out.append(self._pool_idle.pop())
+                worker = self._pool_idle.pop()
+                if self._ort_intra_threads is not None:
+                    worker._ort_intra_threads = self._ort_intra_threads
+                elif (
+                    worker._ort_intra_threads is None or worker._ort_intra_threads > target_threads
+                ):
+                    worker._ort_intra_threads = target_threads
+                checked_out.append(worker)
 
             missing = num_workers - len(checked_out)
             if missing > 0:
-                if self._worker_pool_threads is None:
-                    self._worker_pool_threads = _compute_ort_intra_threads(num_workers)
-                threads = self._worker_pool_threads
+                if self._ort_intra_threads is not None:
+                    threads = self._ort_intra_threads
+                elif (
+                    self._worker_pool_threads is None or target_threads < self._worker_pool_threads
+                ):
+                    self._worker_pool_threads = target_threads
+                    threads = target_threads
+                else:
+                    threads = self._worker_pool_threads
                 for _ in range(missing):
                     checked_out.append(self._create_worker_backend(threads))
             return checked_out

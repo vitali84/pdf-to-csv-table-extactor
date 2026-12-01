@@ -398,9 +398,11 @@ def test_cli_normalized_stem_collision_dotted_dir_and_doctor_markup(tmp_path: Pa
     """F3, F8 & F16: Normalized stem collision prevention, dotted folder name preservation,
     Rich-bracket escaping in doctor, and 1.0.3 CLI version.
     """
+    from pdf_table_extractor import __version__
+
     ver_res = runner.invoke(app, ["--version"])
     assert ver_res.exit_code == 0
-    assert "1.0.3" in ver_res.stdout
+    assert __version__ in ver_res.stdout
 
     # 1. Batch inputs whose raw stems differ (`report[1]` vs `report(1)`) but sanitize identically.
     straight_pdf = SAMPLES_DIR / "foo.pdf"

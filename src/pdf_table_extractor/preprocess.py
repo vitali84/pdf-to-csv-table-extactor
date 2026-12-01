@@ -12,6 +12,7 @@ from PIL import Image
 from pdf_table_extractor.models import PageImage
 
 _BOX_DRAWING_EDGE_RE = re.compile(r"^[\s│┃┆┇┊┋|─━┌┐└┘├┤┬┴┼]+|[\s│┃┆┇┊┋|─━┌┐└┘├┤┬┴┼]+$")
+_BOX_DRAWING_EDGE_NO_PIPE_RE = re.compile(r"^[\s│┃┆┇┊┋─━┌┐└┘├┤┬┴┼]+|[\s│┃┆┇┊┋─━┌┐└┘├┤┬┴┼]+$")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _MULTI_SPACE_RE = re.compile(r"\s+")
 
@@ -90,7 +91,8 @@ def estimate_skew_angle(gray: np.ndarray, *, max_angle: float = 15.0) -> float:
 
 def deskew_image(image: Image.Image, *, max_angle: float = 15.0) -> tuple[Image.Image, float]:
     """Rotate a slightly skewed scan back to horizontal with white border fill."""
-    rgb = np.array(image.convert("RGB"))
+    rgb_img = image if image.mode == "RGB" else image.convert("RGB")
+    rgb = np.asarray(rgb_img)
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     angle = estimate_skew_angle(gray, max_angle=max_angle)
     if angle == 0.0:
@@ -121,7 +123,8 @@ def deskew_image(image: Image.Image, *, max_angle: float = 15.0) -> tuple[Image.
 
 def denoise_image(image: Image.Image) -> Image.Image:
     """Apply edge-preserving denoising suitable for noisy scans."""
-    rgb = np.array(image.convert("RGB"))
+    rgb_img = image if image.mode == "RGB" else image.convert("RGB")
+    rgb = np.asarray(rgb_img)
     cleaned = cv2.bilateralFilter(rgb, d=5, sigmaColor=35, sigmaSpace=35)
     return Image.fromarray(cleaned)
 
@@ -160,8 +163,12 @@ def preprocess_page(
     )
 
 
-def clean_cell_text(text: str | None) -> str:
-    """Normalize OCR cell text while preserving genuine punctuation and numbers."""
+def clean_cell_text(text: str | None, *, strip_pipes: bool = True) -> str:
+    """Normalize cell text while preserving genuine punctuation and numbers.
+
+    Pass `strip_pipes=False` for native PDF text tokens so legitimate ASCII `|` characters
+    are preserved instead of being treated as OCR border artifacts.
+    """
     if not text:
         return ""
     cleaned = _CONTROL_CHARS_RE.sub("", text)
@@ -169,4 +176,5 @@ def clean_cell_text(text: str | None) -> str:
     lines = [_MULTI_SPACE_RE.sub(" ", line).strip() for line in cleaned.split("\n")]
     lines = [line for line in lines if line]
     joined = " ".join(lines)
-    return _BOX_DRAWING_EDGE_RE.sub("", joined).strip()
+    edge_re = _BOX_DRAWING_EDGE_RE if strip_pipes else _BOX_DRAWING_EDGE_NO_PIPE_RE
+    return edge_re.sub("", joined).strip()

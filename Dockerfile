@@ -122,7 +122,7 @@ ENV PATH="/opt/venv/bin:$PATH"
 RUN uv pip install --no-cache . \
     && uv pip install --no-cache --index-url https://download.pytorch.org/whl/rocm7.1 torch \
     && mkdir -p /opt/languages \
-    && if [ -n "$PREWARM_LANGS" ]; then pdf2csv-tables languages install $PREWARM_LANGS; fi \
+    && if [ -n "$PREWARM_LANGS" ]; then pdf2csv-tables languages install --engine both $PREWARM_LANGS; fi \
     && chmod -R a+rX /opt/python /opt/venv /opt/languages
 
 ENTRYPOINT ["pdf2csv-tables"]

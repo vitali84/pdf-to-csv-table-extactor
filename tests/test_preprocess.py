@@ -19,6 +19,9 @@ from tests.conftest import render_table_page_image
 def test_clean_cell_text() -> None:
     assert clean_cell_text("  44433  \n\x0c") == "44433"
     assert clean_cell_text("│ Hello   World │") == "Hello World"
+    assert clean_cell_text("|x|") == "x"
+    assert clean_cell_text("|x|", strip_pipes=False) == "|x|"
+    assert clean_cell_text("|", strip_pipes=False) == "|"
     assert clean_cell_text("Line 1\r\nLine 2") == "Line 1 Line 2"
     assert clean_cell_text("Smith, John Inc.") == "Smith, John Inc."
     assert clean_cell_text(None) == ""

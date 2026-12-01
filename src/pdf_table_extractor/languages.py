@@ -748,7 +748,11 @@ def load_installed_languages(lang_dir: Path | str | None = None) -> list[Languag
                         strict_base_dir=True,
                     )
                 )
-        except Exception:
+        except Exception as exc:
+            _warnings.warn(
+                f"Skipping invalid installed language pack {manifest_path}: {exc}",
+                stacklevel=2,
+            )
             continue
     return installed
 
@@ -955,8 +959,13 @@ def resolve_rapidocr_config(
                     f"Language pack {pack.code!r} references missing ONNX model {pack.model_path}."
                 )
                 continue
+            custom_lang_rec = (
+                getattr(LangRec, pack.rapidocr_lang, LangRec.EN)
+                if pack.rapidocr_lang
+                else LangRec.EN
+            )
             return ResolvedRapidOCRLanguage(
-                lang_rec=LangRec.EN,
+                lang_rec=custom_lang_rec,
                 model_path=pack.model_path,
                 keys_path=pack.keys_path,
                 det_model_path=pack.det_model_path,
@@ -1076,6 +1085,12 @@ def add_custom_language(
             f"Invalid language code {code!r}. Use lowercase letters, digits, '_' or '-'."
         )
 
+    if not copy_files:
+        raise ValueError(
+            "`copy_files=False` is unsupported because installed language packs must keep all "
+            "referenced model/dictionary files contained inside their pack directory."
+        )
+
     if not model_path and not rapidocr_lang:
         raise ValueError(
             "Provide either `model_path` (path to a custom RapidOCR/PaddleOCR `.onnx` "
@@ -1113,8 +1128,6 @@ def add_custom_language(
         def _stage_file(src_path: Path | None, prefix: str) -> Path | None:
             if src_path is None:
                 return None
-            if not copy_files:
-                return src_path
             target_name = src_path.name
             if target_name in used_names:
                 target_name = f"{prefix}_{target_name}"
@@ -1244,6 +1257,10 @@ def install_language_pack_from_path(
             source="installed",
             strict_base_dir=True,
         )
+        if not parsed.model_path and not parsed.rapidocr_lang:
+            raise ValueError(
+                "`language.json` must define at least one of `model_path` or `rapidocr_lang`."
+            )
 
         for path_val, label in (
             (parsed.model_path, "model_path"),
@@ -1288,15 +1305,22 @@ def install_language(
     *,
     lang_dir: Path | str | None = None,
     include_base_models: bool = True,
+    engine: Literal["onnx", "torch", "both"] = "onnx",
 ) -> list[Path]:
     """Download & cache a RapidOCR language model (or install a local `.zip`/folder pack).
 
     Args:
         lang: Language code like `'de'`, `'ru'`, `'ja'`, OR path to a local pack folder/`.zip`.
         lang_dir: Optional directory to store downloaded models and packs.
-        include_base_models: Also ensure shared RapidOCR det/cls models exist in `lang_dir`
+        include_base_models: Also ensure shared RapidOCR det model exists in `lang_dir`
             for 100% offline use.
+        engine: Weight backend(s) to pre-download: `'onnx'` (CPU/CUDA/MIGraphX), `'torch'`
+            (ROCm/CUDA PyTorch fallback, falling back to ONNX for scripts without Torch weights),
+            or `'both'`.
     """
+    if engine not in ("onnx", "torch", "both"):
+        raise ValueError(f"Unsupported engine {engine!r}. Expected 'onnx', 'torch', or 'both'.")
+
     # Check known language codes/aliases BEFORE CWD paths so a stray `./en` or `./de` file
     # in the working directory never shadows built-in language installation.
     _, alias_map = get_language_registry(lang_dir)
@@ -1324,15 +1348,33 @@ def install_language(
     if resolved.warnings:
         raise ValueError(" ".join(resolved.warnings))
 
-    info_tuple = _rapidocr_model_info_for_lang(resolved.lang_rec)
-    if info_tuple is None:
-        raise ValueError(f"No downloadable RapidOCR ONNX model found for language {lang!r}.")
+    rec_infos: list[dict[str, str]] = []
+    if engine in ("onnx", "both"):
+        onnx_info = _rapidocr_model_info_for_lang(
+            resolved.lang_rec, engine_type=EngineType.ONNXRUNTIME
+        )
+        if onnx_info is not None:
+            rec_infos.append(onnx_info[2])
+    if engine in ("torch", "both"):
+        torch_info = _rapidocr_model_info_for_lang(resolved.lang_rec, engine_type=EngineType.TORCH)
+        if torch_info is not None:
+            rec_infos.append(torch_info[2])
+        elif engine == "torch":
+            # Scripts lacking Torch weights (e.g. el, th, eslav) fall back to ONNX at runtime.
+            fallback_info = _rapidocr_model_info_for_lang(
+                resolved.lang_rec, engine_type=EngineType.ONNXRUNTIME
+            )
+            if fallback_info is not None:
+                rec_infos.append(fallback_info[2])
 
-    _, _, rec_info = info_tuple
+    if not rec_infos:
+        raise ValueError(f"No downloadable RapidOCR {engine} model found for language {lang!r}.")
+
     target_dir = get_languages_dir(lang_dir) / "rapidocr"
     target_dir.mkdir(parents=True, exist_ok=True)
 
     downloaded: list[Path] = []
+    seen_paths: set[Path] = set()
 
     def _download_entry(model_info: dict[str, str]) -> Path:
         save_path = target_dir / Path(model_info["model_dir"]).name
@@ -1345,7 +1387,9 @@ def install_language(
                     logger=rapid_logger,
                 )
             )
-        downloaded.append(save_path)
+        if save_path not in seen_paths:
+            seen_paths.add(save_path)
+            downloaded.append(save_path)
         dict_url = model_info.get("dict_url")
         if dict_url:
             dict_path = target_dir / Path(dict_url).name
@@ -1358,24 +1402,33 @@ def install_language(
                         logger=rapid_logger,
                     )
                 )
-            downloaded.append(dict_path)
+            if dict_path not in seen_paths:
+                seen_paths.add(dict_path)
+                downloaded.append(dict_path)
         return save_path
 
-    _download_entry(rec_info)
+    for rec_info in rec_infos:
+        _download_entry(rec_info)
 
     if include_base_models:
         # Global.use_cls is permanently disabled (table pages are oriented/deskewed at page level),
         # so only the shared text-detection base model is downloaded alongside recognition models.
-        det_info = InferSession.get_model_url(
-            FileInfo(
-                engine_type=EngineType.ONNXRUNTIME,
-                ocr_version=OCRVersion.PPOCRV6,
-                task_type=TaskType.DET,
-                lang_type=LangDet.CH,
-                model_type=ModelType.SMALL,
+        det_engines: list[Any] = []
+        if engine in ("onnx", "both"):
+            det_engines.append(EngineType.ONNXRUNTIME)
+        if engine in ("torch", "both"):
+            det_engines.append(EngineType.TORCH)
+        for det_eng in det_engines:
+            det_info = InferSession.get_model_url(
+                FileInfo(
+                    engine_type=det_eng,
+                    ocr_version=OCRVersion.PPOCRV6,
+                    task_type=TaskType.DET,
+                    lang_type=LangDet.CH,
+                    model_type=ModelType.SMALL,
+                )
             )
-        )
-        _download_entry(det_info)
+            _download_entry(det_info)
 
     return downloaded
 

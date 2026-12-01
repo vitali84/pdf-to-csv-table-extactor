@@ -226,7 +226,9 @@ def resolve_accelerator(
     has_ort_rocm_legacy = ROCM_EP in providers
     has_ort_rocm = has_ort_migraphx or has_ort_rocm_legacy
     has_torch_rocm = hw.torch_cuda_available and bool(hw.torch_hip_version)
-    has_torch_cuda = hw.torch_cuda_available and not bool(hw.torch_hip_version)
+    has_torch_cuda = (
+        hw.torch_cuda_available and bool(hw.torch_cuda_version) and not bool(hw.torch_hip_version)
+    )
 
     if device == "auto":
         if has_ort_cuda or has_torch_cuda:

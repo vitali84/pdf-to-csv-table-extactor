@@ -719,6 +719,8 @@ def _match_repeated_header_group(
     rows: list[list[str]],
     merges: list[tuple[int, int, int]],
     config: ExtractionConfig,
+    *,
+    skip_stacked: bool = False,
 ) -> tuple[TableGroup, int] | None:
     """Match a table starting with a repeated single-row, 2-row stacked, or banner+header."""
     # 1. Direct single-row header match on Row 0.
@@ -729,21 +731,25 @@ def _match_repeated_header_group(
 
     # 2. Repeated 2-row stacked/spanning header on a subsequent page (even with 0/1 data rows).
     if len(rows) >= 2:
-        has_row0_merges, has_gaps_or_units = _has_stacked_header_structure(rows[0], rows[1], merges)
-        if has_row0_merges or has_gaps_or_units:
-            combined = _combine_two_header_rows(rows[0], rows[1], merges)
-            combined_norm = tuple(normalize_header_text(c) for c in combined)
-            matched_stacked = _find_matching_header_group(groups, combined_norm, config)
-            if matched_stacked is not None:
-                return matched_stacked, 2
+        if not skip_stacked:
+            has_row0_merges, has_gaps_or_units = _has_stacked_header_structure(
+                rows[0], rows[1], merges
+            )
+            if has_row0_merges or has_gaps_or_units:
+                combined = _combine_two_header_rows(rows[0], rows[1], merges)
+                combined_norm = tuple(normalize_header_text(c) for c in combined)
+                matched_stacked = _find_matching_header_group(groups, combined_norm, config)
+                if matched_stacked is not None:
+                    return matched_stacked, 2
 
         # 3. Orphan repeated title banner + repeated header row (len == 2, skipped by banner strip).
-        row0_non_empty = [c for c in rows[0] if c.strip()]
-        if len(row0_non_empty) == 1:
-            row1_norm = tuple(normalize_header_text(c) for c in rows[1])
-            matched_after_banner = _find_matching_header_group(groups, row1_norm, config)
-            if matched_after_banner is not None:
-                return matched_after_banner, 2
+        if len(rows[0]) >= 2:
+            row0_non_empty = [c for c in rows[0] if c.strip()]
+            if len(row0_non_empty) == 1:
+                row1_norm = tuple(normalize_header_text(c) for c in rows[1])
+                matched_after_banner = _find_matching_header_group(groups, row1_norm, config)
+                if matched_after_banner is not None:
+                    return matched_after_banner, 2
 
     return None
 
@@ -804,7 +810,13 @@ def group_tables(
         if config.merge == "schema":
             # 1. Check if this table repeats an existing group's header (single-row,
             #    2-row stacked, or banner + header), even on 1-row or short pages.
-            repeated_match = _match_repeated_header_group(groups, rows, stripped_merges, config)
+            repeated_match = _match_repeated_header_group(
+                groups,
+                rows,
+                [] if stacked_header else stripped_merges,
+                config,
+                skip_stacked=stacked_header,
+            )
             if repeated_match is not None:
                 matched_header_group, header_row_count = repeated_match
                 if config.deduplicate_headers:
@@ -953,7 +965,9 @@ def _group_all(
         num_columns=max_cols,
         column_types=first_schema.column_types
         + tuple("empty" for _ in range(max_cols - len(first_schema.column_types))),
-        column_x_spans=first_schema.column_x_spans,
+        column_x_spans=(
+            first_schema.column_x_spans if max_cols == first_schema.num_columns else None
+        ),
         title=first_schema.title,
     )
     slug = make_table_slug(1, merged_schema, used_slugs)

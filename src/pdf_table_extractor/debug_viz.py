@@ -51,7 +51,8 @@ def render_debug_overlay(
     groups_by_id: dict[int, TableGroup],
 ) -> Image.Image:
     """Render an annotated RGB PIL image highlighting detected tables and schema groups."""
-    canvas_rgb = np.array(page.image.convert("RGB"))
+    img_rgb = page.image if page.image.mode == "RGB" else page.image.convert("RGB")
+    canvas_rgb = np.asarray(img_rgb)
     canvas = cv2.cvtColor(canvas_rgb, cv2.COLOR_RGB2BGR)
     overlay = canvas.copy()
     h, w = canvas.shape[:2]
@@ -139,17 +140,23 @@ def render_debug_overlay(
     if abs(page.skew_angle) >= 0.3:
         banner += f", deskew {page.skew_angle:+.2f} deg"
     banner += f", tables: {len(tables)})"
-    cv2.rectangle(blended, (8, 8), (min(w - 8, 18 + len(banner) * 10), 40), (30, 30, 30), -1)
-    cv2.putText(
-        blended,
-        banner,
-        (16, 30),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.58,
-        (255, 255, 255),
-        1,
-        cv2.LINE_AA,
-    )
+    (banner_w, banner_h), banner_base = cv2.getTextSize(banner, cv2.FONT_HERSHEY_SIMPLEX, 0.58, 1)
+    if w > 16 and h > 16:
+        bx1 = 8
+        by1 = 8
+        bx2 = max(bx1, min(w - 8, bx1 + banner_w + 16))
+        by2 = max(by1, min(h - 8, by1 + banner_h + banner_base + 14))
+        cv2.rectangle(blended, (bx1, by1), (bx2, by2), (30, 30, 30), -1)
+        cv2.putText(
+            blended,
+            banner,
+            (bx1 + 8, min(by2 - 4, by1 + banner_h + 7)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.58,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
 
     return Image.fromarray(cv2.cvtColor(blended, cv2.COLOR_BGR2RGB))
 
