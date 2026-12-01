@@ -936,36 +936,73 @@ def test_cgroup_aware_cpu_detection_and_ort_threads(
 ) -> None:
     from pdf_table_extractor.backends import opencv_backend as ob
 
-    # 1. cgroup v2 finite quota ("200000 100000" -> 2 CPUs, "50000 100000" -> 1 CPU)
-    v2 = tmp_path / "cpu.max"
+    cg_root = tmp_path / "cgroup"
+    cg_root.mkdir()
+    proc_cg = tmp_path / "proc_cgroup"
+    proc_cg.write_text("0::/\n", encoding="utf-8")
+
+    # 1. Root cgroup v2 finite quota ("200000 100000" -> 2 CPUs, "150000 100000" -> 1 CPU floor)
+    v2 = cg_root / "cpu.max"
     v2.write_text("200000 100000\n", encoding="utf-8")
     assert (
         ob._read_cgroup_cpu_limit(
-            cgroup_v2_path=v2,
+            cgroup_v2_root=cg_root,
+            proc_cgroup_path=proc_cg,
             cgroup_v1_quota_path=tmp_path / "missing_q",
             cgroup_v1_period_path=tmp_path / "missing_p",
         )
         == 2
     )
-    v2.write_text("50000 100000\n", encoding="utf-8")
+    v2.write_text("150000 100000\n", encoding="utf-8")
     assert (
         ob._read_cgroup_cpu_limit(
-            cgroup_v2_path=v2,
+            cgroup_v2_root=cg_root,
+            proc_cgroup_path=proc_cg,
             cgroup_v1_quota_path=tmp_path / "missing_q",
             cgroup_v1_period_path=tmp_path / "missing_p",
         )
         == 1
     )
 
-    # 2. cgroup v2 "max" falls through to cgroup v1 quota/period if present
+    # 1b. Nested cgroup v2 (host cgroupns / systemd slice) picks tightest quota across ancestors
     v2.write_text("max 100000\n", encoding="utf-8")
+    slice_dir = cg_root / "system.slice"
+    unit_dir = slice_dir / "app.service"
+    unit_dir.mkdir(parents=True)
+    (slice_dir / "cpu.max").write_text("400000 100000\n", encoding="utf-8")
+    (unit_dir / "cpu.max").write_text("200000 100000\n", encoding="utf-8")
+    proc_cg.write_text("0::/system.slice/app.service\n", encoding="utf-8")
+    assert (
+        ob._read_cgroup_cpu_limit(
+            cgroup_v2_root=cg_root,
+            proc_cgroup_path=proc_cg,
+            cgroup_v1_quota_path=tmp_path / "missing_q",
+            cgroup_v1_period_path=tmp_path / "missing_p",
+        )
+        == 2
+    )
+    # Tighter ancestor quota wins over unlimited leaf
+    (unit_dir / "cpu.max").write_text("max 100000\n", encoding="utf-8")
+    assert (
+        ob._read_cgroup_cpu_limit(
+            cgroup_v2_root=cg_root,
+            proc_cgroup_path=proc_cg,
+            cgroup_v1_quota_path=tmp_path / "missing_q",
+            cgroup_v1_period_path=tmp_path / "missing_p",
+        )
+        == 4
+    )
+
+    # 2. cgroup v2 "max" falls through to cgroup v1 quota/period if present
+    (slice_dir / "cpu.max").write_text("max 100000\n", encoding="utf-8")
     v1_q = tmp_path / "cpu.cfs_quota_us"
     v1_p = tmp_path / "cpu.cfs_period_us"
     v1_q.write_text("300000\n", encoding="utf-8")
     v1_p.write_text("100000\n", encoding="utf-8")
     assert (
         ob._read_cgroup_cpu_limit(
-            cgroup_v2_path=v2,
+            cgroup_v2_root=cg_root,
+            proc_cgroup_path=proc_cg,
             cgroup_v1_quota_path=v1_q,
             cgroup_v1_period_path=v1_p,
         )
@@ -974,7 +1011,8 @@ def test_cgroup_aware_cpu_detection_and_ort_threads(
     v1_q.write_text("-1\n", encoding="utf-8")
     assert (
         ob._read_cgroup_cpu_limit(
-            cgroup_v2_path=v2,
+            cgroup_v2_root=cg_root,
+            proc_cgroup_path=proc_cg,
             cgroup_v1_quota_path=v1_q,
             cgroup_v1_period_path=v1_p,
         )
@@ -1002,3 +1040,13 @@ def test_cgroup_aware_cpu_detection_and_ort_threads(
         monkeypatch.setattr(ob.os, "sched_getaffinity", lambda _pid: set(range(24)))
     assert ob._detect_available_cpus() == 24
     assert ob._compute_ort_intra_threads(1) == 12
+
+    # 6. _compute_ort_intra_threads is strictly monotonically non-decreasing across CPU counts
+    for workers in (1, 2, 3, 4):
+        prev = 0
+        for cpus in range(1, 33):
+            monkeypatch.setattr(ob, "_detect_available_cpus", lambda c=cpus: c)
+            cur = ob._compute_ort_intra_threads(workers)
+            assert cur >= prev, f"non-monotonic for workers={workers}, cpus={cpus}: {cur} < {prev}"
+            assert cur >= 1
+            prev = cur

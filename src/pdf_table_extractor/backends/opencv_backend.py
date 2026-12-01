@@ -52,20 +52,57 @@ def _compute_max_side_len(dpi: int) -> int:
 
 def _read_cgroup_cpu_limit(
     *,
-    cgroup_v2_path: Path = Path("/sys/fs/cgroup/cpu.max"),
+    cgroup_v2_root: Path = Path("/sys/fs/cgroup"),
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
     cgroup_v1_quota_path: Path = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
     cgroup_v1_period_path: Path = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
 ) -> int | None:
-    """Return integer CPU quota from Linux cgroup v2 or v1, or `None` when unlimited/unavailable."""
+    """Return integer CPU quota from Linux cgroup v2 or v1, or `None` when unlimited/unavailable.
+
+    Walks cgroup v2 from the process's leaf cgroup (from `/proc/self/cgroup`) up to `cgroup_v2_root`
+    and takes the tightest finite quota. Fractional quotas (e.g. `150000 100000` = 1.5 CPUs) are
+    conservatively floored (`>= 1`) to avoid ONNX Runtime thread oversubscription.
+    """
+    v2_dirs: list[Path] = []
     try:
-        raw = cgroup_v2_path.read_text(encoding="utf-8").strip().split()
-        if len(raw) >= 2 and raw[0] != "max":
-            quota = int(raw[0])
-            period = int(raw[1])
-            if quota > 0 and period > 0:
-                return max(1, quota // period)
-    except (OSError, ValueError):
+        resolved_root = cgroup_v2_root.resolve()
+    except OSError:
+        resolved_root = cgroup_v2_root
+
+    try:
+        for line in proc_cgroup_path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("0::"):
+                rel = line[3:].strip().lstrip("/")
+                if rel:
+                    leaf = (resolved_root / rel).resolve()
+                    if leaf.is_relative_to(resolved_root):
+                        cur = leaf
+                        while True:
+                            v2_dirs.append(cur)
+                            if cur == resolved_root or cur.parent == cur:
+                                break
+                            cur = cur.parent
+                break
+    except OSError:
         pass
+
+    if resolved_root not in v2_dirs:
+        v2_dirs.append(resolved_root)
+
+    v2_limits: list[int] = []
+    for cdir in v2_dirs:
+        try:
+            raw = (cdir / "cpu.max").read_text(encoding="utf-8").strip().split()
+            if len(raw) >= 2 and raw[0] != "max":
+                quota = int(raw[0])
+                period = int(raw[1])
+                if quota > 0 and period > 0:
+                    v2_limits.append(max(1, quota // period))
+        except (OSError, ValueError):
+            continue
+
+    if v2_limits:
+        return min(v2_limits)
 
     try:
         quota = int(cgroup_v1_quota_path.read_text(encoding="utf-8").strip())
@@ -108,9 +145,8 @@ def _compute_ort_intra_threads(num_workers: int = 1) -> int:
         if available <= 4:
             return max(1, available)
         return max(4, min(12, available // 2))
-    if available <= 4 * num_workers:
-        return max(1, min(8, available // num_workers))
-    return max(1, min(8, round((available * 2) / (3 * num_workers))))
+    budget = available if available <= 4 else max(4, round((available * 2) / 3))
+    return max(1, min(8, budget // num_workers))
 
 
 def _resolve_page_workers(
