@@ -9,6 +9,7 @@ import queue
 import threading
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from pathlib import Path
 from typing import Any
 
 from pdf_table_extractor.cv_tables import (
@@ -49,12 +50,67 @@ def _compute_max_side_len(dpi: int) -> int:
     return min(_MAX_HIGH_DPI_SIDE_LEN, max(_DEFAULT_MAX_SIDE_LEN, round(dpi * 11.5)))
 
 
+def _read_cgroup_cpu_limit(
+    *,
+    cgroup_v2_path: Path = Path("/sys/fs/cgroup/cpu.max"),
+    cgroup_v1_quota_path: Path = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
+    cgroup_v1_period_path: Path = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
+) -> int | None:
+    """Return integer CPU quota from Linux cgroup v2 or v1, or `None` when unlimited/unavailable."""
+    try:
+        raw = cgroup_v2_path.read_text(encoding="utf-8").strip().split()
+        if len(raw) >= 2 and raw[0] != "max":
+            quota = int(raw[0])
+            period = int(raw[1])
+            if quota > 0 and period > 0:
+                return max(1, quota // period)
+    except (OSError, ValueError):
+        pass
+
+    try:
+        quota = int(cgroup_v1_quota_path.read_text(encoding="utf-8").strip())
+        period = int(cgroup_v1_period_path.read_text(encoding="utf-8").strip())
+        if quota > 0 and period > 0:
+            return max(1, quota // period)
+    except (OSError, ValueError):
+        pass
+
+    return None
+
+
+def _detect_available_cpus() -> int:
+    """Detect effective CPU budget from OS count, CPU affinity, and container cgroup quotas."""
+    limits: list[int] = []
+    os_count = os.cpu_count()
+    if os_count is not None and os_count > 0:
+        limits.append(os_count)
+
+    getaffinity = getattr(os, "sched_getaffinity", None)
+    if callable(getaffinity):
+        try:
+            aff_count = len(getaffinity(0))
+            if aff_count > 0:
+                limits.append(aff_count)
+        except OSError:
+            pass
+
+    cgroup_limit = _read_cgroup_cpu_limit()
+    if cgroup_limit is not None and cgroup_limit > 0:
+        limits.append(cgroup_limit)
+
+    return min(limits) if limits else 1
+
+
 def _compute_ort_intra_threads(num_workers: int = 1) -> int:
-    """Pick an ONNX Runtime CPU intra-op thread count that avoids hybrid/SMT oversubscription."""
-    logical = os.cpu_count() or 4
+    """Pick an ONNX Runtime CPU intra-op thread count without oversubscribing containers or SMT."""
+    available = _detect_available_cpus()
     if num_workers <= 1:
-        return max(1, min(12, logical // 2))
-    return max(1, min(8, round((logical * 2) / (3 * num_workers))))
+        if available <= 4:
+            return max(1, available)
+        return max(4, min(12, available // 2))
+    if available <= 4 * num_workers:
+        return max(1, min(8, available // num_workers))
+    return max(1, min(8, round((available * 2) / (3 * num_workers))))
 
 
 def _resolve_page_workers(
@@ -87,7 +143,7 @@ def _resolve_page_workers(
     if config.workers > 1:
         return min(config.workers, total_pages) if total_pages is not None else config.workers
 
-    logical = os.cpu_count() or 1
+    logical = _detect_available_cpus()
     if num_ocr_pages == 0:
         if logical < 4:
             return 1

@@ -929,3 +929,76 @@ def test_streaming_iterator_total_pages_none_and_crop_before_rgb(
     )
     # Full-page convert was NOT called on the 400x400 image before cropping!
     assert convert_sizes == []
+
+
+def test_cgroup_aware_cpu_detection_and_ort_threads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pdf_table_extractor.backends import opencv_backend as ob
+
+    # 1. cgroup v2 finite quota ("200000 100000" -> 2 CPUs, "50000 100000" -> 1 CPU)
+    v2 = tmp_path / "cpu.max"
+    v2.write_text("200000 100000\n", encoding="utf-8")
+    assert (
+        ob._read_cgroup_cpu_limit(
+            cgroup_v2_path=v2,
+            cgroup_v1_quota_path=tmp_path / "missing_q",
+            cgroup_v1_period_path=tmp_path / "missing_p",
+        )
+        == 2
+    )
+    v2.write_text("50000 100000\n", encoding="utf-8")
+    assert (
+        ob._read_cgroup_cpu_limit(
+            cgroup_v2_path=v2,
+            cgroup_v1_quota_path=tmp_path / "missing_q",
+            cgroup_v1_period_path=tmp_path / "missing_p",
+        )
+        == 1
+    )
+
+    # 2. cgroup v2 "max" falls through to cgroup v1 quota/period if present
+    v2.write_text("max 100000\n", encoding="utf-8")
+    v1_q = tmp_path / "cpu.cfs_quota_us"
+    v1_p = tmp_path / "cpu.cfs_period_us"
+    v1_q.write_text("300000\n", encoding="utf-8")
+    v1_p.write_text("100000\n", encoding="utf-8")
+    assert (
+        ob._read_cgroup_cpu_limit(
+            cgroup_v2_path=v2,
+            cgroup_v1_quota_path=v1_q,
+            cgroup_v1_period_path=v1_p,
+        )
+        == 3
+    )
+    v1_q.write_text("-1\n", encoding="utf-8")
+    assert (
+        ob._read_cgroup_cpu_limit(
+            cgroup_v2_path=v2,
+            cgroup_v1_quota_path=v1_q,
+            cgroup_v1_period_path=v1_p,
+        )
+        is None
+    )
+
+    # 3. _detect_available_cpus takes the tightest limit across host, affinity, and cgroup
+    monkeypatch.setattr(ob.os, "cpu_count", lambda: 24)
+    if hasattr(ob.os, "sched_getaffinity"):
+        monkeypatch.setattr(ob.os, "sched_getaffinity", lambda _pid: set(range(8)))
+    monkeypatch.setattr(ob, "_read_cgroup_cpu_limit", lambda: 2)
+    assert ob._detect_available_cpus() == 2
+    assert ob._compute_ort_intra_threads(1) == 2
+    assert ob._compute_ort_intra_threads(2) == 1
+    assert ob._resolve_page_workers(ExtractionConfig(workers=0), _cpu_acc(), 8, 8) == 1
+
+    # 4. 1-vCPU container pins ORT to 1 thread instead of oversubscribing host cores
+    monkeypatch.setattr(ob, "_read_cgroup_cpu_limit", lambda: 1)
+    assert ob._detect_available_cpus() == 1
+    assert ob._compute_ort_intra_threads(1) == 1
+
+    # 5. Unconstrained multi-core desktop preserves half-core SMT cap (max 12)
+    monkeypatch.setattr(ob, "_read_cgroup_cpu_limit", lambda: None)
+    if hasattr(ob.os, "sched_getaffinity"):
+        monkeypatch.setattr(ob.os, "sched_getaffinity", lambda _pid: set(range(24)))
+    assert ob._detect_available_cpus() == 24
+    assert ob._compute_ort_intra_threads(1) == 12
