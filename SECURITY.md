@@ -32,6 +32,6 @@ Please include:
 
 `pdf-to-csv-table-extractor` is designed for **100% local, offline document processing**:
 
-- **No telemetry or external API calls:** Documents never leave your machine. Network access occurs only when downloading RapidOCR ONNX models on first run or explicitly via `pdf2csv-tables languages install`.
+- **No telemetry or external API calls:** Documents never leave your machine. Network access happens only when downloading an uncached RapidOCR model on first use or explicitly via `pdf2csv-tables languages install`. `--lang auto` probes only locally installed models and never downloads behind your back, and the built-in Hebrew model verifies SHA-256 checksums on install.
 - **Untrusted language pack protections:** Installing `.zip` or folder language packs enforces Zip-Slip path containment, rejects POSIX symlinks, validates `language.json` relative paths (`strict_base_dir=True`), validates pack codes and `LangRec` names, and performs atomic directory swaps.
 - **Supply chain integrity:** PyPI distributions are built and published directly from GitHub Actions using PyPI Trusted Publishing (OIDC) with PEP 740 attestations.

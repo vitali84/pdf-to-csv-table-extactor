@@ -1,0 +1,1911 @@
+{
+  "generator": "scripts/generate_language_scan_fixtures.py",
+  "language_count": 51,
+  "languages": [
+    {
+      "code": "en",
+      "pdf": "scan_en.pdf",
+      "script_group": "EN",
+      "expected_auto_codes": [
+        "en"
+      ],
+      "rtl": false,
+      "skew_degrees": 1.5,
+      "rows": [
+        [
+          "Product Name",
+          "Category",
+          "Qty",
+          "Total"
+        ],
+        [
+          "Office Laptop",
+          "Hardware",
+          "4",
+          "3200"
+        ],
+        [
+          "Wireless Keyboard",
+          "Accessories",
+          "10",
+          "1800"
+        ],
+        [
+          "Annual Support",
+          "Services",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "latin",
+      "pdf": "scan_latin.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin"
+      ],
+      "rtl": false,
+      "skew_degrees": 1.46,
+      "rows": [
+        [
+          "Nomen Producti",
+          "Categoria",
+          "Copia",
+          "Summa"
+        ],
+        [
+          "Computatrum Portatile",
+          "Apparatus",
+          "4",
+          "3200"
+        ],
+        [
+          "Claviatura Sine Filo",
+          "Accessoria",
+          "10",
+          "1800"
+        ],
+        [
+          "Auxilium Annuum",
+          "Officia",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "de",
+      "pdf": "scan_de.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "de"
+      ],
+      "rtl": false,
+      "skew_degrees": 1.25,
+      "rows": [
+        [
+          "Produktname",
+          "Kategorie",
+          "Menge",
+          "Gesamt"
+        ],
+        [
+          "Bürostuhl Ergonomisch",
+          "Möbel",
+          "4",
+          "3200"
+        ],
+        [
+          "Kabellose Tastatur",
+          "Zubehör",
+          "10",
+          "1800"
+        ],
+        [
+          "Jährliche Wartung",
+          "Größe",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "fr",
+      "pdf": "scan_fr.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "fr"
+      ],
+      "rtl": false,
+      "skew_degrees": 1.36,
+      "rows": [
+        [
+          "Nom du Produit",
+          "Catégorie",
+          "Qté",
+          "Total"
+        ],
+        [
+          "Ordinateur Portable",
+          "Matériel",
+          "4",
+          "3200"
+        ],
+        [
+          "Clavier Sans Fil",
+          "Accessoires",
+          "10",
+          "1800"
+        ],
+        [
+          "Assistance Annuelle",
+          "Réseau",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "es",
+      "pdf": "scan_es.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "es"
+      ],
+      "rtl": false,
+      "skew_degrees": 1.21,
+      "rows": [
+        [
+          "Nombre del Producto",
+          "Categoría",
+          "Cant.",
+          "Total"
+        ],
+        [
+          "Portátil de Oficina",
+          "Tecnología",
+          "4",
+          "3200"
+        ],
+        [
+          "Teclado Inalámbrico",
+          "Accesorios",
+          "10",
+          "1800"
+        ],
+        [
+          "Soporte Técnico Anual",
+          "Diseño",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "it",
+      "pdf": "scan_it.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "it"
+      ],
+      "rtl": false,
+      "skew_degrees": 1.16,
+      "rows": [
+        [
+          "Nome Prodotto",
+          "Categoria",
+          "Quantità",
+          "Totale"
+        ],
+        [
+          "Computer Portatile",
+          "Informatica",
+          "4",
+          "3200"
+        ],
+        [
+          "Tastiera Senza Fili",
+          "Accessori",
+          "10",
+          "1800"
+        ],
+        [
+          "Assistenza Annuale",
+          "Qualità",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "pt",
+      "pdf": "scan_pt.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "pt"
+      ],
+      "rtl": false,
+      "skew_degrees": -0.75,
+      "rows": [
+        [
+          "Descrição do Item",
+          "Categoria",
+          "Qtd.",
+          "Total"
+        ],
+        [
+          "Computador Portátil",
+          "Informática",
+          "4",
+          "3200"
+        ],
+        [
+          "Teclado Sem Fio",
+          "Acessórios",
+          "10",
+          "1800"
+        ],
+        [
+          "Manutenção Anual",
+          "Serviços",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "nl",
+      "pdf": "scan_nl.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "nl"
+      ],
+      "rtl": false,
+      "skew_degrees": 1.29,
+      "rows": [
+        [
+          "Productnaam",
+          "Categorie",
+          "Aantal",
+          "Totaal"
+        ],
+        [
+          "Zakelijke Laptop",
+          "Apparatuur",
+          "4",
+          "3200"
+        ],
+        [
+          "Draadloos Toetsenbord",
+          "Accessoires",
+          "10",
+          "1800"
+        ],
+        [
+          "Jaarlijks Onderhoud",
+          "Diensten",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "pl",
+      "pdf": "scan_pl.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "pl"
+      ],
+      "rtl": false,
+      "skew_degrees": 0.88,
+      "rows": [
+        [
+          "Nazwa Produktu",
+          "Kategoria",
+          "Ilość",
+          "Razem"
+        ],
+        [
+          "Komputer Przenośny",
+          "Sprzęt",
+          "4",
+          "3200"
+        ],
+        [
+          "Klawiatura Bezprzewodowa",
+          "Akcesoria",
+          "10",
+          "1800"
+        ],
+        [
+          "Wsparcie Techniczne",
+          "Usługi",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "sv",
+      "pdf": "scan_sv.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "sv"
+      ],
+      "rtl": false,
+      "skew_degrees": 0.82,
+      "rows": [
+        [
+          "Produktnamn",
+          "Kategori",
+          "Antal",
+          "Totalt"
+        ],
+        [
+          "Bärbar Dator",
+          "Hårdvara",
+          "4",
+          "3200"
+        ],
+        [
+          "Trådlöst Tangentbord",
+          "Tillbehör",
+          "10",
+          "1800"
+        ],
+        [
+          "Årlig Supporttjänst",
+          "Tjänster",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "da",
+      "pdf": "scan_da.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "da"
+      ],
+      "rtl": false,
+      "skew_degrees": 0.95,
+      "rows": [
+        [
+          "Produktnavn",
+          "Kategori",
+          "Antal",
+          "Beløb"
+        ],
+        [
+          "Bærbar Computer",
+          "Udstyr",
+          "4",
+          "3200"
+        ],
+        [
+          "Trådløst Tastatur",
+          "Tilbehør",
+          "10",
+          "1800"
+        ],
+        [
+          "Årlig Vedligeholdelse",
+          "Størrelse",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "fi",
+      "pdf": "scan_fi.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "fi"
+      ],
+      "rtl": false,
+      "skew_degrees": 1.22,
+      "rows": [
+        [
+          "Tuotteen Nimi",
+          "Kategoria",
+          "Määrä",
+          "Yhteensä"
+        ],
+        [
+          "Kannettava Tietokone",
+          "Laitteisto",
+          "4",
+          "3200"
+        ],
+        [
+          "Langaton Näppäimistö",
+          "Tarvikkeet",
+          "10",
+          "1800"
+        ],
+        [
+          "Vuotuinen Tukipalvelu",
+          "Palvelut",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "no",
+      "pdf": "scan_no.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "no"
+      ],
+      "rtl": false,
+      "skew_degrees": -0.75,
+      "rows": [
+        [
+          "Produktnavn",
+          "Kategori",
+          "Antall",
+          "Beløp"
+        ],
+        [
+          "Bærbar Datamaskin",
+          "Utstyr",
+          "4",
+          "3200"
+        ],
+        [
+          "Trådløst Tastatur",
+          "Tilbehør",
+          "10",
+          "1800"
+        ],
+        [
+          "Årlig Brukerstøtte",
+          "Tjenester",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "cs",
+      "pdf": "scan_cs.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "cs"
+      ],
+      "rtl": false,
+      "skew_degrees": 1.01,
+      "rows": [
+        [
+          "Název Produktu",
+          "Kategorie",
+          "Množství",
+          "Celkem"
+        ],
+        [
+          "Přenosný Počítač",
+          "Zařízení",
+          "4",
+          "3200"
+        ],
+        [
+          "Bezdrátová Klávesnice",
+          "Příslušenství",
+          "10",
+          "1800"
+        ],
+        [
+          "Roční Technická Podpora",
+          "Služby",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "hu",
+      "pdf": "scan_hu.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "hu"
+      ],
+      "rtl": false,
+      "skew_degrees": -1.04,
+      "rows": [
+        [
+          "Termék Neve",
+          "Kategória",
+          "Mennyiség",
+          "Összeg"
+        ],
+        [
+          "Hordozható Számítógép",
+          "Eszközök",
+          "4",
+          "3200"
+        ],
+        [
+          "Vezeték Nélküli Billentyű",
+          "Kiegészítő",
+          "10",
+          "1800"
+        ],
+        [
+          "Éves Támogatási Díj",
+          "Szolgáltatás",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "ro",
+      "pdf": "scan_ro.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "ro"
+      ],
+      "rtl": false,
+      "skew_degrees": 1.07,
+      "rows": [
+        [
+          "Denumire Produs",
+          "Categorie",
+          "Cantitate",
+          "Total"
+        ],
+        [
+          "Laptop de Birou",
+          "Echipamente",
+          "4",
+          "3200"
+        ],
+        [
+          "Tastatură Fără Fir",
+          "Accesorii",
+          "10",
+          "1800"
+        ],
+        [
+          "Întreținere Anuală",
+          "Servicii",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "tr",
+      "pdf": "scan_tr.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "tr"
+      ],
+      "rtl": false,
+      "skew_degrees": -1.13,
+      "rows": [
+        [
+          "Ürün Adı",
+          "Kategori",
+          "Miktar",
+          "Toplam"
+        ],
+        [
+          "Taşınabilir Bilgisayar",
+          "Donanım",
+          "4",
+          "3200"
+        ],
+        [
+          "Kablosuz Klavye",
+          "Aksesuarlar",
+          "10",
+          "1800"
+        ],
+        [
+          "Yıllık Teknik Destek",
+          "Hizmetler",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "vi",
+      "pdf": "scan_vi.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "vi"
+      ],
+      "rtl": false,
+      "skew_degrees": -1.53,
+      "rows": [
+        [
+          "Tên Sản Phẩm",
+          "Danh Mục",
+          "Số Lượng",
+          "Tổng Cộng"
+        ],
+        [
+          "Máy Tính Xách Tay",
+          "Thiết Bị",
+          "4",
+          "3200"
+        ],
+        [
+          "Bàn Phím Không Dây",
+          "Phụ Kiện",
+          "10",
+          "1800"
+        ],
+        [
+          "Hỗ Trợ Kỹ Thuật",
+          "Dịch Vụ",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "id",
+      "pdf": "scan_id.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "id"
+      ],
+      "rtl": false,
+      "skew_degrees": -1.64,
+      "rows": [
+        [
+          "Nama Produk",
+          "Kategori",
+          "Jumlah",
+          "Total"
+        ],
+        [
+          "Komputer Jinjing",
+          "Perangkat",
+          "4",
+          "3200"
+        ],
+        [
+          "Papan Ketik Nirkabel",
+          "Aksesori",
+          "10",
+          "1800"
+        ],
+        [
+          "Dukungan Tahunan",
+          "Layanan",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "sw",
+      "pdf": "scan_sw.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "sw"
+      ],
+      "rtl": false,
+      "skew_degrees": 1.38,
+      "rows": [
+        [
+          "Jina la Bidhaa",
+          "Kundi",
+          "Idadi",
+          "Jumla"
+        ],
+        [
+          "Kompyuta Mpakato",
+          "Vifaa",
+          "4",
+          "3200"
+        ],
+        [
+          "Kibodi Bila Waya",
+          "Nyongeza",
+          "10",
+          "1800"
+        ],
+        [
+          "Huduma ya Mwaka",
+          "Huduma",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "tl",
+      "pdf": "scan_tl.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "tl"
+      ],
+      "rtl": false,
+      "skew_degrees": -1.19,
+      "rows": [
+        [
+          "Pangalan ng Produkto",
+          "Kategorya",
+          "Dami",
+          "Kabuuan"
+        ],
+        [
+          "Kompyuter sa Opisina",
+          "Kagamitan",
+          "4",
+          "3200"
+        ],
+        [
+          "Walang Kawad na Tipaan",
+          "Aksesorya",
+          "10",
+          "1800"
+        ],
+        [
+          "Taunang Suporta",
+          "Serbisyo",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "ms",
+      "pdf": "scan_ms.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "ms"
+      ],
+      "rtl": false,
+      "skew_degrees": -1.23,
+      "rows": [
+        [
+          "Nama Produk",
+          "Kategori",
+          "Kuantiti",
+          "Jumlah"
+        ],
+        [
+          "Komputer Riba Pejabat",
+          "Perkakasan",
+          "4",
+          "3200"
+        ],
+        [
+          "Papan Kekunci Tanpa Wayar",
+          "Aksesori",
+          "10",
+          "1800"
+        ],
+        [
+          "Sokongan Tahunan",
+          "Perkhidmatan",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "uz",
+      "pdf": "scan_uz.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "uz"
+      ],
+      "rtl": false,
+      "skew_degrees": -1.17,
+      "rows": [
+        [
+          "Mahsulot Nomi",
+          "Toifa",
+          "Soni",
+          "Jami"
+        ],
+        [
+          "Ofis Noutbuki",
+          "Texnika",
+          "4",
+          "3200"
+        ],
+        [
+          "Simsiz Klaviatura",
+          "Jihozlar",
+          "10",
+          "1800"
+        ],
+        [
+          "Yillik Texnik Xizmat",
+          "Xizmatlar",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "az",
+      "pdf": "scan_az.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "az"
+      ],
+      "rtl": false,
+      "skew_degrees": -1.27,
+      "rows": [
+        [
+          "Məhsulun Adı",
+          "Kateqoriya",
+          "Say",
+          "Cəmi"
+        ],
+        [
+          "Ofis Kompüteri",
+          "Texnika",
+          "4",
+          "3200"
+        ],
+        [
+          "Simsiz Klaviatura",
+          "Aksesuar",
+          "10",
+          "1800"
+        ],
+        [
+          "İllik Texniki Dəstək",
+          "Xidmətlər",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "af",
+      "pdf": "scan_af.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "af"
+      ],
+      "rtl": false,
+      "skew_degrees": 1.45,
+      "rows": [
+        [
+          "Produknaam",
+          "Kategorie",
+          "Hoeveelheid",
+          "Totaal"
+        ],
+        [
+          "Kantoor Skootrekenaar",
+          "Hardeware",
+          "4",
+          "3200"
+        ],
+        [
+          "Koordlose Sleutelbord",
+          "Bykomstighede",
+          "10",
+          "1800"
+        ],
+        [
+          "Jaarlikse Ondersteuning",
+          "Dienste",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "ca",
+      "pdf": "scan_ca.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "ca"
+      ],
+      "rtl": false,
+      "skew_degrees": 1.16,
+      "rows": [
+        [
+          "Nom del Producte",
+          "Categoria",
+          "Quantitat",
+          "Total"
+        ],
+        [
+          "Ordinador Portàtil",
+          "Maquinari",
+          "4",
+          "3200"
+        ],
+        [
+          "Teclat Sense Fil",
+          "Accessoris",
+          "10",
+          "1800"
+        ],
+        [
+          "Manteniment Anual",
+          "Serveis",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "hr",
+      "pdf": "scan_hr.pdf",
+      "script_group": "LATIN",
+      "expected_auto_codes": [
+        "en",
+        "latin",
+        "hr"
+      ],
+      "rtl": false,
+      "skew_degrees": -1.13,
+      "rows": [
+        [
+          "Naziv Proizvoda",
+          "Kategorija",
+          "Količina",
+          "Ukupno"
+        ],
+        [
+          "Prijenosno Računalo",
+          "Oprema",
+          "4",
+          "3200"
+        ],
+        [
+          "Bežična Tipkovnica",
+          "Dodaci",
+          "10",
+          "1800"
+        ],
+        [
+          "Godišnje Održavanje",
+          "Usluge",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "cyrillic",
+      "pdf": "scan_cyrillic.pdf",
+      "script_group": "CYRILLIC",
+      "expected_auto_codes": [
+        "ru",
+        "cyrillic"
+      ],
+      "rtl": false,
+      "skew_degrees": 1.55,
+      "rows": [
+        [
+          "Наименование",
+          "Категория",
+          "Кол-во",
+          "Итого"
+        ],
+        [
+          "Ноутбук офисный",
+          "Техника",
+          "4",
+          "3200"
+        ],
+        [
+          "Беспроводная мышь",
+          "Периферия",
+          "10",
+          "1800"
+        ],
+        [
+          "Годовая поддержка",
+          "Услуги",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "ru",
+      "pdf": "scan_ru.pdf",
+      "script_group": "CYRILLIC",
+      "expected_auto_codes": [
+        "ru",
+        "cyrillic"
+      ],
+      "rtl": false,
+      "skew_degrees": 1.06,
+      "rows": [
+        [
+          "Наименование товара",
+          "Категория",
+          "Количество",
+          "Сумма"
+        ],
+        [
+          "Ноутбук офисный",
+          "Техника",
+          "4",
+          "3200"
+        ],
+        [
+          "Клавиатура беспроводная",
+          "Периферия",
+          "10",
+          "1800"
+        ],
+        [
+          "Годовое обслуживание",
+          "Услуги",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "uk",
+      "pdf": "scan_uk.pdf",
+      "script_group": "CYRILLIC",
+      "expected_auto_codes": [
+        "ru",
+        "uk",
+        "cyrillic"
+      ],
+      "rtl": false,
+      "skew_degrees": 1.43,
+      "rows": [
+        [
+          "Назва товару",
+          "Категорія",
+          "Кількість",
+          "Разом"
+        ],
+        [
+          "Ноутбук офісний",
+          "Техніка",
+          "4",
+          "3200"
+        ],
+        [
+          "Бездротова клавіатура",
+          "Периферія",
+          "10",
+          "1800"
+        ],
+        [
+          "Річна підтримка",
+          "Послуги",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "bg",
+      "pdf": "scan_bg.pdf",
+      "script_group": "CYRILLIC",
+      "expected_auto_codes": [
+        "ru",
+        "bg",
+        "cyrillic"
+      ],
+      "rtl": false,
+      "skew_degrees": -1.1,
+      "rows": [
+        [
+          "Име на продукта",
+          "Категория",
+          "Количество",
+          "Общо"
+        ],
+        [
+          "Преносим компютър",
+          "Техника",
+          "4",
+          "3200"
+        ],
+        [
+          "Безжична клавиатура",
+          "Аксесоари",
+          "10",
+          "1800"
+        ],
+        [
+          "Годишна поддръжка",
+          "Услуги",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "sr",
+      "pdf": "scan_sr.pdf",
+      "script_group": "CYRILLIC",
+      "expected_auto_codes": [
+        "ru",
+        "sr",
+        "cyrillic"
+      ],
+      "rtl": false,
+      "skew_degrees": -1.47,
+      "rows": [
+        [
+          "Назив производа",
+          "Категорија",
+          "Количина",
+          "Укупно"
+        ],
+        [
+          "Преносни рачунар",
+          "Опрема",
+          "4",
+          "3200"
+        ],
+        [
+          "Бежична тастатура",
+          "Додаци",
+          "10",
+          "1800"
+        ],
+        [
+          "Годишње одржавање",
+          "Услуге",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "be",
+      "pdf": "scan_be.pdf",
+      "script_group": "CYRILLIC",
+      "expected_auto_codes": [
+        "ru",
+        "be",
+        "cyrillic"
+      ],
+      "rtl": false,
+      "skew_degrees": 1.0,
+      "rows": [
+        [
+          "Назва тавару",
+          "Катэгорыя",
+          "Колькасць",
+          "Разам"
+        ],
+        [
+          "Ноўтбук офісны",
+          "Тэхніка",
+          "4",
+          "3200"
+        ],
+        [
+          "Бесправадная клавіятура",
+          "Перыферыя",
+          "10",
+          "1800"
+        ],
+        [
+          "Гадавая падтрымка",
+          "Паслугі",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "eslav",
+      "pdf": "scan_eslav.pdf",
+      "script_group": "ESLAV",
+      "expected_auto_codes": [
+        "ru",
+        "eslav",
+        "cyrillic"
+      ],
+      "rtl": false,
+      "skew_degrees": -1.36,
+      "rows": [
+        [
+          "Наименование",
+          "Раздел",
+          "Количество",
+          "Итого"
+        ],
+        [
+          "Компьютер рабочий",
+          "Техника",
+          "4",
+          "3200"
+        ],
+        [
+          "Монитор настольный",
+          "Оборудование",
+          "10",
+          "1800"
+        ],
+        [
+          "Сервисный договор",
+          "Услуги",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "ar",
+      "pdf": "scan_ar.pdf",
+      "script_group": "ARABIC",
+      "expected_auto_codes": [
+        "ar"
+      ],
+      "rtl": true,
+      "skew_degrees": -1.26,
+      "rows": [
+        [
+          "اسم المنتج",
+          "الفئة",
+          "الكمية",
+          "الإجمالي"
+        ],
+        [
+          "حاسوب محمول",
+          "أجهزة",
+          "4",
+          "3200"
+        ],
+        [
+          "لوحة مفاتيح لاسلكية",
+          "ملحقات",
+          "10",
+          "1800"
+        ],
+        [
+          "خدمة الدعم السنوي",
+          "خدمات",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "fa",
+      "pdf": "scan_fa.pdf",
+      "script_group": "ARABIC",
+      "expected_auto_codes": [
+        "ar",
+        "fa"
+      ],
+      "rtl": true,
+      "skew_degrees": -1.43,
+      "rows": [
+        [
+          "نام محصول",
+          "دسته‌بندی",
+          "تعداد",
+          "مجموع"
+        ],
+        [
+          "رایانه همراه اداری",
+          "سخت‌افزار",
+          "4",
+          "3200"
+        ],
+        [
+          "صفحه‌کلید بی‌سیم",
+          "لوازم جانبی",
+          "10",
+          "1800"
+        ],
+        [
+          "پشتیبانی سالانه",
+          "خدمات",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "ur",
+      "pdf": "scan_ur.pdf",
+      "script_group": "ARABIC",
+      "expected_auto_codes": [
+        "ar",
+        "ur"
+      ],
+      "rtl": true,
+      "skew_degrees": -1.48,
+      "rows": [
+        [
+          "مصنوع کا نام",
+          "زمرہ",
+          "تعداد",
+          "کل رقم"
+        ],
+        [
+          "دفتری کمپیوٹر",
+          "آلات",
+          "4",
+          "3200"
+        ],
+        [
+          "تار کے بغیر کی بورڈ",
+          "لوازمات",
+          "10",
+          "1800"
+        ],
+        [
+          "سالانہ معاونت",
+          "خدمات",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "he",
+      "pdf": "scan_he.pdf",
+      "script_group": "HEBREW",
+      "expected_auto_codes": [
+        "he"
+      ],
+      "rtl": true,
+      "skew_degrees": 0.98,
+      "rows": [
+        [
+          "שם המוצר",
+          "קטגוריה",
+          "כמות",
+          "סה״כ"
+        ],
+        [
+          "מחשב נייד משרדי",
+          "מחשבים",
+          "4",
+          "3200"
+        ],
+        [
+          "מקלדת אלחוטית",
+          "ציוד היקפי",
+          "10",
+          "1800"
+        ],
+        [
+          "שירות תמיכה שנתי",
+          "שירותים",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "zh",
+      "pdf": "scan_zh.pdf",
+      "script_group": "CH",
+      "expected_auto_codes": [
+        "zh"
+      ],
+      "rtl": false,
+      "skew_degrees": 1.52,
+      "rows": [
+        [
+          "商品名称",
+          "类别",
+          "数量",
+          "总金额"
+        ],
+        [
+          "办公笔记本电脑",
+          "硬件设备",
+          "4",
+          "3200"
+        ],
+        [
+          "无线静音键盘",
+          "外设配件",
+          "10",
+          "1800"
+        ],
+        [
+          "年度技术支持",
+          "服务项目",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "zh_tw",
+      "pdf": "scan_zh_tw.pdf",
+      "script_group": "CHINESE_CHT",
+      "expected_auto_codes": [
+        "zh",
+        "zh_tw"
+      ],
+      "rtl": false,
+      "skew_degrees": -1.16,
+      "rows": [
+        [
+          "商品名稱",
+          "類別",
+          "數量",
+          "總金額"
+        ],
+        [
+          "商務筆記型電腦",
+          "硬體設備",
+          "4",
+          "3200"
+        ],
+        [
+          "無線靜音鍵盤",
+          "週邊配件",
+          "10",
+          "1800"
+        ],
+        [
+          "年度技術支援",
+          "服務項目",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "ja",
+      "pdf": "scan_ja.pdf",
+      "script_group": "JAPAN",
+      "expected_auto_codes": [
+        "ja"
+      ],
+      "rtl": false,
+      "skew_degrees": -1.11,
+      "rows": [
+        [
+          "商品名",
+          "カテゴリ",
+          "数量",
+          "合計"
+        ],
+        [
+          "ノートパソコン",
+          "ハードウェア",
+          "4",
+          "3200"
+        ],
+        [
+          "ワイヤレスキーボード",
+          "周辺機器",
+          "10",
+          "1800"
+        ],
+        [
+          "年間サポート保守",
+          "サービス",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "ko",
+      "pdf": "scan_ko.pdf",
+      "script_group": "KOREAN",
+      "expected_auto_codes": [
+        "ko"
+      ],
+      "rtl": false,
+      "skew_degrees": -1.63,
+      "rows": [
+        [
+          "상품명",
+          "분류",
+          "수량",
+          "합계"
+        ],
+        [
+          "사무용 노트북",
+          "전자제품",
+          "4",
+          "3200"
+        ],
+        [
+          "무선 키보드",
+          "주변기기",
+          "10",
+          "1800"
+        ],
+        [
+          "연간 유지보수",
+          "서비스",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "hi",
+      "pdf": "scan_hi.pdf",
+      "script_group": "DEVANAGARI",
+      "expected_auto_codes": [
+        "hi"
+      ],
+      "rtl": false,
+      "skew_degrees": 1.2,
+      "rows": [
+        [
+          "उत्पाद का नाम",
+          "श्रेणी",
+          "मात्रा",
+          "कुल राशि"
+        ],
+        [
+          "लैपटॉप कंप्यूटर",
+          "इलेक्ट्रॉनिक्स",
+          "4",
+          "3200"
+        ],
+        [
+          "वायरलेस कीबोर्ड",
+          "उपकरण",
+          "10",
+          "1800"
+        ],
+        [
+          "वार्षिक रखरखाव",
+          "सेवाएं",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "mr",
+      "pdf": "scan_mr.pdf",
+      "script_group": "DEVANAGARI",
+      "expected_auto_codes": [
+        "hi",
+        "mr"
+      ],
+      "rtl": false,
+      "skew_degrees": -0.83,
+      "rows": [
+        [
+          "वस्तूचे नाव",
+          "प्रकार",
+          "नग",
+          "एकूण रक्कम"
+        ],
+        [
+          "कार्यालयीन संगणक",
+          "उपकरणे",
+          "4",
+          "3200"
+        ],
+        [
+          "बिनतारी कळफलक",
+          "साहित्य",
+          "10",
+          "1800"
+        ],
+        [
+          "वार्षिक देखभाल सेवा",
+          "सेवा",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "ne",
+      "pdf": "scan_ne.pdf",
+      "script_group": "DEVANAGARI",
+      "expected_auto_codes": [
+        "hi",
+        "ne"
+      ],
+      "rtl": false,
+      "skew_degrees": -1.24,
+      "rows": [
+        [
+          "सामानको नाम",
+          "वर्ग",
+          "परिमाण",
+          "जम्मा रकम"
+        ],
+        [
+          "कार्यालय कम्प्युटर",
+          "उपकरण",
+          "4",
+          "3200"
+        ],
+        [
+          "ताररहित किबोर्ड",
+          "सामग्री",
+          "10",
+          "1800"
+        ],
+        [
+          "वार्षिक मर्मत सेवा",
+          "सेवा",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "devanagari",
+      "pdf": "scan_devanagari.pdf",
+      "script_group": "DEVANAGARI",
+      "expected_auto_codes": [
+        "hi",
+        "devanagari"
+      ],
+      "rtl": false,
+      "skew_degrees": -1.46,
+      "rows": [
+        [
+          "वस्तु नाम",
+          "वर्ग",
+          "संख्या",
+          "कुल योग"
+        ],
+        [
+          "संगणक यंत्र",
+          "उपकरण",
+          "4",
+          "3200"
+        ],
+        [
+          "मुद्रण मशीन",
+          "कार्यालय",
+          "10",
+          "1800"
+        ],
+        [
+          "वार्षिक सेवा",
+          "सहायता",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "th",
+      "pdf": "scan_th.pdf",
+      "script_group": "TH",
+      "expected_auto_codes": [
+        "th"
+      ],
+      "rtl": false,
+      "skew_degrees": -1.07,
+      "rows": [
+        [
+          "ชื่อสินค้า",
+          "หมวดหมู่",
+          "จำนวน",
+          "ยอดรวม"
+        ],
+        [
+          "คอมพิวเตอร์พกพา",
+          "อุปกรณ์",
+          "4",
+          "3200"
+        ],
+        [
+          "แป้นพิมพ์ไร้สาย",
+          "อุปกรณ์เสริม",
+          "10",
+          "1800"
+        ],
+        [
+          "บริการดูแลรายปี",
+          "บริการ",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "el",
+      "pdf": "scan_el.pdf",
+      "script_group": "EL",
+      "expected_auto_codes": [
+        "el"
+      ],
+      "rtl": false,
+      "skew_degrees": -1.03,
+      "rows": [
+        [
+          "Όνομα Προϊόντος",
+          "Κατηγορία",
+          "Ποσότητα",
+          "Σύνολο"
+        ],
+        [
+          "Φορητός Υπολογιστής",
+          "Εξοπλισμός",
+          "4",
+          "3200"
+        ],
+        [
+          "Ασύρματο Πληκτρολόγιο",
+          "Περιφερειακά",
+          "10",
+          "1800"
+        ],
+        [
+          "Ετήσια Υποστήριξη",
+          "Υπηρεσίες",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "ta",
+      "pdf": "scan_ta.pdf",
+      "script_group": "TA",
+      "expected_auto_codes": [
+        "ta"
+      ],
+      "rtl": false,
+      "skew_degrees": 1.32,
+      "rows": [
+        [
+          "பொருளின் பெயர்",
+          "வகை",
+          "அளவு",
+          "மொத்தம்"
+        ],
+        [
+          "மடிக்கணினி கருவி",
+          "கணினி",
+          "4",
+          "3200"
+        ],
+        [
+          "வயர்லெஸ் விசைப்பலகை",
+          "துணைக்கருவி",
+          "10",
+          "1800"
+        ],
+        [
+          "ஆண்டு பராமரிப்பு",
+          "சேவைகள்",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "te",
+      "pdf": "scan_te.pdf",
+      "script_group": "TE",
+      "expected_auto_codes": [
+        "te"
+      ],
+      "rtl": false,
+      "skew_degrees": -0.85,
+      "rows": [
+        [
+          "వస్తువు పేరు",
+          "వర్గం",
+          "పరిమాణం",
+          "మొత్తం"
+        ],
+        [
+          "ల్యాప్‌టాప్ కంప్యూటర్",
+          "పరికరాలు",
+          "4",
+          "3200"
+        ],
+        [
+          "వైర్‌లెస్ కీబోర్డు",
+          "ఉపకరణాలు",
+          "10",
+          "1800"
+        ],
+        [
+          "వార్షిక నిర్వహణ",
+          "సేవలు",
+          "1",
+          "2500"
+        ]
+      ]
+    },
+    {
+      "code": "ka",
+      "pdf": "scan_ka.pdf",
+      "script_group": "KA",
+      "expected_auto_codes": [
+        "ka"
+      ],
+      "rtl": false,
+      "skew_degrees": -1.49,
+      "rows": [
+        [
+          "ವಸ್ತುವಿನ ಹೆಸರು",
+          "ವರ್ಗ",
+          "ಪ್ರಮಾಣ",
+          "ಒಟ್ಟು"
+        ],
+        [
+          "ಲ್ಯಾಪ್‌ಟಾಪ್ ಕಂಪ್ಯೂಟರ್",
+          "ಉಪಕರಣ",
+          "4",
+          "3200"
+        ],
+        [
+          "ವೈರ್‌ಲೆಸ್ ಕೀಬೋರ್ಡ್",
+          "ಸಾಧನಗಳು",
+          "10",
+          "1800"
+        ],
+        [
+          "ವಾರ್ಷಿಕ ನಿರ್ವಹಣೆ",
+          "ಸೇವೆಗಳು",
+          "1",
+          "2500"
+        ]
+      ]
+    }
+  ]
+}

@@ -866,8 +866,9 @@ def test_streaming_iterator_total_pages_none_and_crop_before_rgb(
             *,
             resolved_lang: object = None,
             is_rtl: bool | None = None,
+            auto_state: object = None,
         ) -> tuple[list[ExtractedTable], bool]:
-            _ = (config, accelerator, resolved_lang, is_rtl)
+            _ = (config, accelerator, resolved_lang, is_rtl, auto_state)
             return [
                 ExtractedTable(
                     page_number=page.page_number,

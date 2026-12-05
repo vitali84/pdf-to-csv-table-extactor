@@ -284,7 +284,8 @@ def extract_command(
             "-l",
             envvar="PDF2CSV_LANG",
             help=(
-                "RapidOCR language code (e.g. 'en', 'de', 'ru', 'ja', or a custom installed pack). "
+                "OCR language code ('auto' to auto-detect installed scripts, 'en', 'de', 'ru', "
+                "'ja', 'ar', 'he', 'ko', 'hi', 'th', 'el', or a custom installed pack). "
                 "Set PDF2CSV_LANG or run `pdf2csv-tables languages` to manage languages."
             ),
         ),
@@ -446,7 +447,10 @@ def extract_command(
         for warning in result.warnings:
             console.print(f"[yellow]Warning:[/] {rich_escape(warning)}")
 
-        badge = f"[{result.backend} | {result.resolved_device} | {result.execution_provider}]"
+        lang_tag = f" | lang={result.detected_ocr_lang}" if result.detected_ocr_lang else ""
+        badge = (
+            f"[{result.backend} | {result.resolved_device} | {result.execution_provider}{lang_tag}]"
+        )
         summary = Table(
             title=(
                 f"{rich_escape(job_label)} — {len(result.groups)} logical table(s) "

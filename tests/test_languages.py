@@ -92,16 +92,23 @@ def test_rapidocr_language_resolution_and_valid_model_routes() -> None:
         model_key = route_to_model_key(TaskType.REC, ver, lang_rec, mtype)
         assert model_key, f"No RapidOCR model key found for {user_lang} -> {ver}/{mtype}"
 
-    # Every single built-in language pack (50 popular languages across 15 RapidOCR script models)
-    # must resolve with zero warnings to a valid downloadable RapidOCR model key.
-    from pdf_table_extractor.languages import _BUILTIN_PACKS, is_rtl_language
+    # Every single built-in language pack (51 popular languages across 15 RapidOCR script models
+    # plus built-in external ONNX models such as Hebrew SVTRv2) must resolve with zero warnings.
+    from pdf_table_extractor.languages import (
+        _BUILTIN_EXTERNAL_MODELS,
+        _BUILTIN_PACKS,
+        is_rtl_language,
+    )
 
-    assert len(_BUILTIN_PACKS) == 50
+    assert len(_BUILTIN_PACKS) == 51
     for pack in _BUILTIN_PACKS:
         resolved = resolve_rapidocr_config(pack.code)
         assert resolved.warnings == (), (
             f"Unexpected warning for built-in {pack.code}: {resolved.warnings}"
         )
+        if resolved.external_model_code is not None:
+            assert resolved.external_model_code in _BUILTIN_EXTERNAL_MODELS
+            continue
         assert resolved.ocr_version is not None and resolved.model_type is not None
         mkey = route_to_model_key(
             TaskType.REC, resolved.ocr_version, resolved.lang_rec, resolved.model_type
@@ -121,10 +128,20 @@ def test_rapidocr_language_resolution_and_valid_model_routes() -> None:
     assert resolve_rapidocr_lang("ug")[0] == LangRec.ARABIC
     assert is_rtl_language("ug") is True
 
+    # Built-in Hebrew resolves natively as RTL with white-padded SVTRv2 CTC model.
+    he_cfg = resolve_rapidocr_config("he")
+    assert he_cfg.warnings == ()
+    assert he_cfg.pack is not None and he_cfg.pack.code == "he"
+    assert he_cfg.pack.rtl is True
+    assert he_cfg.rec_pad_mode == "white"
+    assert he_cfg.external_model_code == "he"
+    assert is_rtl_language("he") is True
+    assert is_rtl_language("hebrew") is True
+
     # Unknown language falls back safely to English with actionable `languages add` hint.
-    unk_rec, unk_warns = resolve_rapidocr_lang("he")
+    unk_rec, unk_warns = resolve_rapidocr_lang("am")
     assert unk_rec == LangRec.EN
-    assert any("languages add he" in w for w in unk_warns)
+    assert any("languages add am" in w for w in unk_warns)
 
 
 def test_add_custom_language_pack_and_remove(tmp_path: Path) -> None:
@@ -398,10 +415,10 @@ def test_cli_languages_management_subcommands(sample_test_pdf: Path, tmp_path: P
     res_env = runner.invoke(
         app,
         ["extract", str(sample_test_pdf), "-o", str(out_dir), "--device", "cpu"],
-        env={"PDF2CSV_LANG": "he", "PDF2CSV_LANG_DIR": str(lang_dir)},
+        env={"PDF2CSV_LANG": "am", "PDF2CSV_LANG_DIR": str(lang_dir)},
     )
     assert res_env.exit_code == 0, res_env.stdout
-    assert "languages add he" in " ".join(res_env.stdout.split())
+    assert "languages add am" in " ".join(res_env.stdout.split())
 
 
 def test_live_german_and_custom_onnx_pack_extraction(tmp_path: Path) -> None:

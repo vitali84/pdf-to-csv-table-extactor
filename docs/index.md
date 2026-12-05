@@ -1,16 +1,18 @@
 # PDF & Image to CSV Table Extractor
 
-**100% local, private, zero-config** table extraction powered by a **native OpenCV multi-table engine + PDFium native text fast path + RapidOCR** — extracts all tables from PDFs, single/multiple images, or folders of images and groups tables with matching schemas into separate CSVs or Pythonic data structures.
+Extract tables from PDFs, scanned pages, and images into schema-matched CSVs or Python data structures — completely locally, with no Java, Ghostscript, Tesseract, or cloud APIs required.
 
-- **Zero external OS binaries:** no Java, Ghostscript, Tesseract, or Poppler required (`pypdfium2` + `opencv-python-headless` + `rapidocr` via ONNX Runtime).
-- **Fast native PDF text path (`--text-source auto`):** reads exact text coordinates from digital PDFs (~30×–70× faster, e.g. 16-page `warn_report.pdf` in 0.80 s) with automatic Adaptive Det + Selective Rec RapidOCR fallback on scans, images, stamped/hybrid scans, and garbled fonts.
-- **Constant-RAM page-by-page streaming (`v1.0.3+`):** streams PDFs, multi-frame TIFFs, and image folders lazily (`<= 1` rendered page in RAM when `workers=1`, `<= N` pages in flight when `workers=N`).
-- **50 built-in OCR languages (+ script aliases):** includes right-to-left Arabic, Persian, and Urdu (`[rtl]` extra) plus pluggable custom ONNX packs.
-- **Multi-core CPU & GPU acceleration:** configurable `--workers` / `-j`, plus NVIDIA CUDA (`onnxruntime-gpu`) and AMD ROCm (PyTorch ROCm HIP / MIGraphX).
+## Highlights
+
+- **Pure Python + local wheels:** Built on `pypdfium2`, `opencv-python-headless`, and `rapidocr` (ONNX Runtime). No external OS binaries to install.
+- **Fast on digital PDFs, automatic OCR on scans (`--text-source auto`):** Digital PDFs are read straight from the PDF text layer (e.g., 16-page `warn_report.pdf` finishes in ~0.8 s with zero OCR typos). Scans, images, Bates-stamped hybrid PDFs, and broken font encodings fall back to RapidOCR automatically.
+- **Deterministic multi-page merging:** Stitches tables with matching headers or headerless continuations across pages into one CSV per schema, even when pages are extracted in parallel across multiple CPU workers.
+- **Bounded memory (`v1.0.3+`):** Streams PDFs, multi-frame TIFFs, and image folders lazily (`<= 1` rendered page in RAM with `workers=1`, `<= N` pages in flight with `workers=N`).
+- **51 built-in OCR languages + `--lang auto`:** Includes right-to-left Hebrew (`he`, works out of the box), Arabic, Persian, and Urdu (`[rtl]` extra), local-only script auto-detection, and custom ONNX language packs.
+- **CPU & GPU acceleration:** Scales across CPU cores with `--workers` / `-j`, or runs OCR on NVIDIA CUDA (`onnxruntime-gpu`) and AMD ROCm (PyTorch HIP / MIGraphX).
 - **Python 3.11–3.14** across Linux, macOS, and Windows (MIT License).
-- **Hosted Web App:** Try it directly in your browser at **[TableCSV.com](https://tablecsv.com)** (strictly in-memory RAM processing, up to 25 digital or scanned pages free with live progress, 12 UI languages).
-- **Benchmarks & Guides:** See reproducible CPU/GPU benchmarks vs. Camelot, Tabula, pdfplumber, and Docling at **[TableCSV Benchmarks](https://tablecsv.com/compare)**, the **[50 OCR Languages Reference](https://tablecsv.com/languages)**, and **[Bank Statement](https://tablecsv.com/bank-statement-pdf-to-csv)** / **[Arabic RTL](https://tablecsv.com/arabic-pdf-to-csv)** guides.
-- **Commercial API & Enterprise Support:** Need a managed REST API, custom layouts, or high-volume support? Reach out via the **[TableCSV Contact Form](https://tablecsv.com/?topic=api#contact)**.
+
+> **Try it in your browser:** **[TableCSV.com](https://tablecsv.com)** runs this library in memory — up to 50 pages per batch free, with auto-detected OCR across all 51 languages. You can also browse the [benchmarks](https://tablecsv.com/compare), the [51-language reference](https://tablecsv.com/languages), and the [bank statement](https://tablecsv.com/bank-statement-pdf-to-csv) / [Arabic RTL](https://tablecsv.com/arabic-pdf-to-csv) guides, or reach out for API / enterprise support via the [contact form](https://tablecsv.com/?topic=api#contact).
 
 ## Installation
 
@@ -21,10 +23,10 @@ pip install pdf-to-csv-table-extractor
 Or run one-off without installing via [`uv`](https://docs.astral.sh/uv/):
 
 ```bash
-uvx --python 3.14 pdf-to-csv-table-extractor extract report.pdf -o output/
+uvx --from pdf-to-csv-table-extractor pdf2csv-tables extract report.pdf -o output/
 ```
 
-Optional right-to-left (Arabic, Persian, Urdu) text shaping extra:
+For right-to-left Arabic, Persian, or Urdu OCR (`ar`, `fa`, `ur`), install the optional `[rtl]` extra (not needed for Hebrew `he`):
 
 ```bash
 pip install "pdf-to-csv-table-extractor[rtl]"
@@ -38,7 +40,7 @@ pip install "pdf-to-csv-table-extractor[rtl]"
 pdf2csv-tables extract report.pdf -o output/
 ```
 
-### Python Library
+### Python
 
 ```python
 from pdf_table_extractor import extract_tables
@@ -50,4 +52,4 @@ for table in result:
     table.to_csv(f"output/{table.slug}.csv")
 ```
 
-See the [CLI Usage](cli.md), [Python API](api.md), and [Languages & GPU](languages-gpu.md) guides for full details.
+Next: [CLI Usage](cli.md), [Python API](api.md), and [Languages & GPU](languages-gpu.md).

@@ -1,0 +1,1310 @@
+{
+  "generator": "scripts/generate_scenario_scan_fixtures.py",
+  "scenario_count": 16,
+  "scenarios": [
+    {
+      "id": "cover_prose_then_hebrew_multipage",
+      "pdf": "cover_prose_then_hebrew_multipage.pdf",
+      "description": "Hebrew prose cover Page 1 (no table) -> Hebrew RTL tables P2-P3 (repeated header merged)",
+      "page_count": 3,
+      "size_bytes": 404023,
+      "expected_native_pages": 0,
+      "expected_ocr_pages": 3,
+      "expected_detected_lang": "he",
+      "expected_rtl": true,
+      "expected_table_count": 1,
+      "expected_shapes": [
+        [
+          4,
+          6
+        ]
+      ],
+      "expected_page_numbers": [
+        [
+          2,
+          3
+        ]
+      ],
+      "expected_substrings": [
+        "מחשב נייד",
+        "מקלדת",
+        "תחנת עגינה",
+        "שירות תמיכה"
+      ],
+      "expected_tables": [
+        {
+          "rows": [
+            [
+              "סה״כ",
+              "כמות",
+              "קטגוריה",
+              "שם המוצר"
+            ],
+            [
+              "12800",
+              "4",
+              "מחשבים",
+              "מחשב נייד משרדי"
+            ],
+            [
+              "1800",
+              "10",
+              "ציוד היקפי",
+              "מקלדת אלחוטית"
+            ],
+            [
+              "4200",
+              "3",
+              "מסכים",
+              "מסך רחב למשרד"
+            ],
+            [
+              "2700",
+              "6",
+              "אביזרים",
+              "תחנת עגינה"
+            ],
+            [
+              "960",
+              "8",
+              "ציוד היקפי",
+              "עכבר ארגונומי"
+            ],
+            [
+              "5000",
+              "2",
+              "שירותים",
+              "שירות תמיכה שנתי"
+            ]
+          ],
+          "has_header": true,
+          "exact": false,
+          "min_cell_sim": 90.0,
+          "min_num_acc": 95.0
+        }
+      ],
+      "max_auto_detect_calls": 1
+    },
+    {
+      "id": "blank_separator_then_russian_headerless",
+      "pdf": "blank_separator_then_russian_headerless.pdf",
+      "description": "Blank separator Page 1 -> Russian table Page 2 + headerless continuation Page 3",
+      "page_count": 3,
+      "size_bytes": 382290,
+      "expected_native_pages": 0,
+      "expected_ocr_pages": 3,
+      "expected_detected_lang": "ru",
+      "expected_rtl": false,
+      "expected_table_count": 1,
+      "expected_shapes": [
+        [
+          4,
+          6
+        ]
+      ],
+      "expected_page_numbers": [
+        [
+          2,
+          3
+        ]
+      ],
+      "expected_substrings": [
+        "Наименование",
+        "Ноутбук",
+        "Сетевой коммутатор",
+        "обслуживание"
+      ],
+      "expected_tables": [
+        {
+          "rows": [
+            [
+              "Наименование товара",
+              "Категория",
+              "Кол-во",
+              "Сумма"
+            ],
+            [
+              "Ноутбук офисный",
+              "Техника",
+              "4",
+              "260000"
+            ],
+            [
+              "Клавиатура беспроводная",
+              "Периферия",
+              "10",
+              "34000"
+            ],
+            [
+              "Монитор настольный",
+              "Техника",
+              "6",
+              "171000"
+            ],
+            [
+              "Сетевой коммутатор",
+              "Сеть",
+              "2",
+              "48000"
+            ],
+            [
+              "Источник питания",
+              "Техника",
+              "5",
+              "62000"
+            ],
+            [
+              "Годовое обслуживание",
+              "Услуги",
+              "1",
+              "45000"
+            ]
+          ],
+          "has_header": true,
+          "exact": false,
+          "min_cell_sim": 90.0,
+          "min_num_acc": 95.0
+        }
+      ],
+      "max_auto_detect_calls": 1
+    },
+    {
+      "id": "numeric_p1_then_cyrillic_p2_locked_p3",
+      "pdf": "numeric_p1_then_cyrillic_p2_locked_p3.pdf",
+      "description": "Pure numeric table P1 defers lock -> Cyrillic P2 locks 'ru' -> P3 reuses locked 'ru'",
+      "page_count": 3,
+      "size_bytes": 395284,
+      "expected_native_pages": 0,
+      "expected_ocr_pages": 3,
+      "expected_detected_lang": "ru",
+      "expected_rtl": false,
+      "expected_table_count": 2,
+      "expected_shapes": [
+        [
+          4,
+          4
+        ],
+        [
+          4,
+          6
+        ]
+      ],
+      "expected_page_numbers": [
+        [
+          1
+        ],
+        [
+          2,
+          3
+        ]
+      ],
+      "expected_substrings": [
+        "1001",
+        "Сервер",
+        "Принтер",
+        "Техническая поддержка"
+      ],
+      "expected_tables": [
+        {
+          "rows": [
+            [
+              "1001",
+              "2026-11-01",
+              "12",
+              "4500"
+            ],
+            [
+              "1002",
+              "2026-11-02",
+              "8",
+              "3200"
+            ],
+            [
+              "1003",
+              "2026-11-03",
+              "15",
+              "6750"
+            ],
+            [
+              "1004",
+              "2026-11-04",
+              "4",
+              "1800"
+            ]
+          ],
+          "has_header": false,
+          "exact": false,
+          "min_cell_sim": 90.0,
+          "min_num_acc": 95.0
+        },
+        {
+          "rows": [
+            [
+              "Наименование",
+              "Отдел",
+              "Кол-во",
+              "Итого"
+            ],
+            [
+              "Сервер стойки",
+              "ИТ",
+              "2",
+              "420000"
+            ],
+            [
+              "Принтер лазерный",
+              "Офис",
+              "3",
+              "96000"
+            ],
+            [
+              "Сканер потоковый",
+              "Архив",
+              "4",
+              "128000"
+            ],
+            [
+              "Кабель оптический",
+              "Сеть",
+              "20",
+              "18000"
+            ],
+            [
+              "Резервный диск",
+              "ИТ",
+              "6",
+              "72000"
+            ],
+            [
+              "Техническая поддержка",
+              "Услуги",
+              "1",
+              "55000"
+            ]
+          ],
+          "has_header": true,
+          "exact": false,
+          "min_cell_sim": 90.0,
+          "min_num_acc": 95.0
+        }
+      ],
+      "max_auto_detect_calls": 2
+    },
+    {
+      "id": "numeric_heavy_russian_bank_statement",
+      "pdf": "numeric_heavy_russian_bank_statement.pdf",
+      "description": "10-row 80%-numeric Russian bank statement validating header-first script probing",
+      "page_count": 1,
+      "size_bytes": 227306,
+      "expected_native_pages": 0,
+      "expected_ocr_pages": 1,
+      "expected_detected_lang": "ru",
+      "expected_rtl": false,
+      "expected_table_count": 1,
+      "expected_shapes": [
+        [
+          5,
+          10
+        ]
+      ],
+      "expected_page_numbers": [
+        [
+          1
+        ]
+      ],
+      "expected_substrings": [
+        "Дата операции",
+        "Дебет",
+        "Остаток",
+        "20400",
+        "20409"
+      ],
+      "expected_tables": [
+        {
+          "rows": [
+            [
+              "Код",
+              "Дата операции",
+              "Дебет",
+              "Кредит",
+              "Остаток"
+            ],
+            [
+              "20400",
+              "2026-11-01",
+              "1200.00",
+              "0.00",
+              "95000.00"
+            ],
+            [
+              "20401",
+              "2026-11-02",
+              "1550.00",
+              "0.00",
+              "93450.00"
+            ],
+            [
+              "20402",
+              "2026-11-03",
+              "1900.00",
+              "0.00",
+              "91900.00"
+            ],
+            [
+              "20403",
+              "2026-11-04",
+              "2250.00",
+              "0.00",
+              "90350.00"
+            ],
+            [
+              "20404",
+              "2026-11-05",
+              "2600.00",
+              "0.00",
+              "88800.00"
+            ],
+            [
+              "20405",
+              "2026-11-06",
+              "2950.00",
+              "0.00",
+              "87250.00"
+            ],
+            [
+              "20406",
+              "2026-11-07",
+              "3300.00",
+              "0.00",
+              "85700.00"
+            ],
+            [
+              "20407",
+              "2026-11-08",
+              "3650.00",
+              "0.00",
+              "84150.00"
+            ],
+            [
+              "20408",
+              "2026-11-09",
+              "4000.00",
+              "0.00",
+              "82600.00"
+            ],
+            [
+              "20409",
+              "2026-11-10",
+              "4350.00",
+              "0.00",
+              "81050.00"
+            ]
+          ],
+          "has_header": true,
+          "exact": false,
+          "min_cell_sim": 90.0,
+          "min_num_acc": 95.0
+        }
+      ],
+      "max_auto_detect_calls": 1
+    },
+    {
+      "id": "bilingual_hebrew_english_tech_invoice",
+      "pdf": "bilingual_hebrew_english_tech_invoice.pdf",
+      "description": "Bilingual Hebrew RTL + English SKUs/brands invoice (must detect 'he' and keep ASCII SKUs)",
+      "page_count": 1,
+      "size_bytes": 141898,
+      "expected_native_pages": 0,
+      "expected_ocr_pages": 1,
+      "expected_detected_lang": "he",
+      "expected_rtl": true,
+      "expected_table_count": 1,
+      "expected_shapes": [
+        [
+          4,
+          4
+        ]
+      ],
+      "expected_page_numbers": [
+        [
+          1
+        ]
+      ],
+      "expected_substrings": [
+        "מחשב נייד",
+        "תחנת עגינה",
+        "שירות תמיכה",
+        "LNV-X1",
+        "NVME-2T"
+      ],
+      "expected_tables": [
+        {
+          "rows": [
+            [
+              "מחיר",
+              "כמות",
+              "תיאור מוצר",
+              "מק״ט"
+            ],
+            [
+              "18600",
+              "3",
+              "מחשב נייד Lenovo ThinkPad",
+              "LNV-X1"
+            ],
+            [
+              "3600",
+              "8",
+              "תחנת עגינה USB-C Hub",
+              "USBC-09"
+            ],
+            [
+              "4250",
+              "5",
+              "כונן אחסון SSD NVMe 2TB",
+              "NVME-2T"
+            ],
+            [
+              "2900",
+              "1",
+              "שירות תמיכה SLA 24/7",
+              "SUP-24"
+            ]
+          ],
+          "has_header": true,
+          "exact": false,
+          "min_cell_sim": 85.0,
+          "min_num_acc": 95.0
+        }
+      ],
+      "max_auto_detect_calls": 1
+    },
+    {
+      "id": "two_tables_same_page_german",
+      "pdf": "two_tables_same_page_german.pdf",
+      "description": "Two distinct German tables on 1 scanned page with prose in between (2 separate schemas)",
+      "page_count": 1,
+      "size_bytes": 235394,
+      "expected_native_pages": 0,
+      "expected_ocr_pages": 1,
+      "expected_detected_lang": "en",
+      "expected_rtl": false,
+      "expected_table_count": 2,
+      "expected_shapes": [
+        [
+          4,
+          3
+        ],
+        [
+          3,
+          3
+        ]
+      ],
+      "expected_page_numbers": [
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ],
+      "expected_substrings": [
+        "Bürostuhl",
+        "Höhenverstellbar",
+        "München",
+        "Düsseldorf",
+        "Köln"
+      ],
+      "expected_tables": [
+        {
+          "rows": [
+            [
+              "Artikelbezeichnung",
+              "Menge",
+              "Einzelpreis",
+              "Gesamt"
+            ],
+            [
+              "Bürostuhl Ergonomisch",
+              "4",
+              "380",
+              "1520"
+            ],
+            [
+              "Schreibtisch Höhenverstellbar",
+              "2",
+              "690",
+              "1380"
+            ],
+            [
+              "Kabelloses Zubehörset",
+              "6",
+              "115",
+              "690"
+            ]
+          ],
+          "has_header": true,
+          "exact": false,
+          "min_cell_sim": 90.0,
+          "min_num_acc": 95.0
+        },
+        {
+          "rows": [
+            [
+              "Abteilung",
+              "Standort",
+              "Mitarbeiter"
+            ],
+            [
+              "Einkauf & Logistik",
+              "München",
+              "18"
+            ],
+            [
+              "Qualitätssicherung",
+              "Düsseldorf",
+              "12"
+            ],
+            [
+              "Geschäftsführung",
+              "Köln",
+              "6"
+            ]
+          ],
+          "has_header": true,
+          "exact": false,
+          "min_cell_sim": 90.0,
+          "min_num_acc": 95.0
+        }
+      ],
+      "max_auto_detect_calls": 1
+    },
+    {
+      "id": "arabic_rtl_steep_skew_noisy_invoice",
+      "pdf": "arabic_rtl_steep_skew_noisy_invoice.pdf",
+      "description": "Steep -3.1 deg noisy low-quality JPEG Arabic RTL invoice (tests auto-deskew + RTL)",
+      "page_count": 1,
+      "size_bytes": 135738,
+      "expected_native_pages": 0,
+      "expected_ocr_pages": 1,
+      "expected_detected_lang": "ar",
+      "expected_rtl": true,
+      "expected_table_count": 1,
+      "expected_shapes": [
+        [
+          4,
+          3
+        ]
+      ],
+      "expected_page_numbers": [
+        [
+          1
+        ]
+      ],
+      "expected_substrings": [
+        "اسم المنتج",
+        "حاسوب محمول",
+        "لوحة مفاتيح",
+        "3200"
+      ],
+      "expected_tables": [
+        {
+          "rows": [
+            [
+              "الإجمالي",
+              "الكمية",
+              "الفئة",
+              "اسم المنتج"
+            ],
+            [
+              "3200",
+              "4",
+              "أجهزة",
+              "حاسوب محمول"
+            ],
+            [
+              "8700",
+              "6",
+              "إلكترونيات",
+              "شاشة عرض ذكية"
+            ],
+            [
+              "1800",
+              "10",
+              "ملحقات",
+              "لوحة مفاتيح لاسلكية"
+            ]
+          ],
+          "has_header": true,
+          "exact": false,
+          "min_cell_sim": 90.0,
+          "min_num_acc": 95.0
+        }
+      ],
+      "max_auto_detect_calls": 1
+    },
+    {
+      "id": "japanese_mixed_kanji_kana_ascii",
+      "pdf": "japanese_mixed_kanji_kana_ascii.pdf",
+      "description": "Japanese mixed Kanji/Katakana/Hiragana/ASCII quote (PP-OCRv6 fast path -> 'ja')",
+      "page_count": 1,
+      "size_bytes": 136497,
+      "expected_native_pages": 0,
+      "expected_ocr_pages": 1,
+      "expected_detected_lang": "ja",
+      "expected_rtl": false,
+      "expected_table_count": 1,
+      "expected_shapes": [
+        [
+          4,
+          3
+        ]
+      ],
+      "expected_page_numbers": [
+        [
+          1
+        ]
+      ],
+      "expected_substrings": [
+        "MacBook",
+        "ノートパソコン",
+        "ルーター",
+        "年間サポート"
+      ],
+      "expected_tables": [
+        {
+          "rows": [
+            [
+              "品名・型番",
+              "カテゴリ",
+              "数量",
+              "金額"
+            ],
+            [
+              "MacBook Pro ノートパソコン",
+              "ハードウェア",
+              "3",
+              "720000"
+            ],
+            [
+              "Wi-Fi 7 ルーター機器",
+              "ネットワーク",
+              "5",
+              "145000"
+            ],
+            [
+              "年間サポートおよび保守",
+              "サービス",
+              "1",
+              "98000"
+            ]
+          ],
+          "has_header": true,
+          "exact": false,
+          "min_cell_sim": 90.0,
+          "min_num_acc": 95.0
+        }
+      ],
+      "max_auto_detect_calls": 1
+    },
+    {
+      "id": "faded_photocopy_korean",
+      "pdf": "faded_photocopy_korean.pdf",
+      "description": "Low-contrast faded gray-toner photocopy of a Korean table (aged paper + higher noise)",
+      "page_count": 1,
+      "size_bytes": 137570,
+      "expected_native_pages": 0,
+      "expected_ocr_pages": 1,
+      "expected_detected_lang": "ko",
+      "expected_rtl": false,
+      "expected_table_count": 1,
+      "expected_shapes": [
+        [
+          4,
+          3
+        ]
+      ],
+      "expected_page_numbers": [
+        [
+          1
+        ]
+      ],
+      "expected_substrings": [
+        "상품명",
+        "노트북",
+        "키보드",
+        "유지보수"
+      ],
+      "expected_tables": [
+        {
+          "rows": [
+            [
+              "상품명",
+              "분류",
+              "수량",
+              "합계"
+            ],
+            [
+              "사무용 노트북",
+              "전자제품",
+              "4",
+              "3200"
+            ],
+            [
+              "무선 키보드",
+              "주변기기",
+              "10",
+              "1800"
+            ],
+            [
+              "연간 유지보수",
+              "서비스",
+              "2",
+              "2500"
+            ]
+          ],
+          "has_header": true,
+          "exact": false,
+          "min_cell_sim": 90.0,
+          "min_num_acc": 95.0
+        }
+      ],
+      "max_auto_detect_calls": 1
+    },
+    {
+      "id": "prose_only_no_tables_russian",
+      "pdf": "prose_only_no_tables_russian.pdf",
+      "description": "2-page scanned Russian memo with zero tables (0 Rec probes, detected_ocr_lang=None)",
+      "page_count": 2,
+      "size_bytes": 293674,
+      "expected_native_pages": 0,
+      "expected_ocr_pages": 2,
+      "expected_detected_lang": null,
+      "expected_rtl": false,
+      "expected_table_count": 0,
+      "expected_shapes": [],
+      "expected_page_numbers": [],
+      "expected_substrings": [],
+      "expected_tables": [],
+      "max_auto_detect_calls": 0
+    },
+    {
+      "id": "borderless_whitespace_english",
+      "pdf": "borderless_whitespace_english.pdf",
+      "description": "Unruled whitespace-aligned English scan (no grid lines -> borderless detector + auto OCR)",
+      "page_count": 1,
+      "size_bytes": 129105,
+      "expected_native_pages": 0,
+      "expected_ocr_pages": 1,
+      "expected_detected_lang": "en",
+      "expected_rtl": false,
+      "expected_table_count": 1,
+      "expected_shapes": [
+        [
+          4,
+          5
+        ]
+      ],
+      "expected_page_numbers": [
+        [
+          1
+        ]
+      ],
+      "expected_substrings": [
+        "Department",
+        "Engineering",
+        "Operations",
+        "680000",
+        "225000"
+      ],
+      "expected_tables": [
+        {
+          "rows": [
+            [
+              "Department",
+              "Region",
+              "Headcount",
+              "Budget"
+            ],
+            [
+              "Engineering",
+              "North",
+              "42",
+              "680000"
+            ],
+            [
+              "Operations",
+              "Central",
+              "28",
+              "410000"
+            ],
+            [
+              "Marketing",
+              "South",
+              "19",
+              "295000"
+            ],
+            [
+              "Support",
+              "West",
+              "31",
+              "340000"
+            ],
+            [
+              "Finance",
+              "East",
+              "14",
+              "225000"
+            ]
+          ],
+          "has_header": true,
+          "exact": false,
+          "min_cell_sim": 90.0,
+          "min_num_acc": 95.0
+        }
+      ],
+      "max_auto_detect_calls": 1
+    },
+    {
+      "id": "duplex_opposing_skew_greek_2page",
+      "pdf": "duplex_opposing_skew_greek_2page.pdf",
+      "description": "Duplex 2-page Greek scan (+2.4/-2.1 deg) with shifted margins -> 1 merged CSV",
+      "page_count": 2,
+      "size_bytes": 290965,
+      "expected_native_pages": 0,
+      "expected_ocr_pages": 2,
+      "expected_detected_lang": "el",
+      "expected_rtl": false,
+      "expected_table_count": 1,
+      "expected_shapes": [
+        [
+          4,
+          6
+        ]
+      ],
+      "expected_page_numbers": [
+        [
+          1,
+          2
+        ]
+      ],
+      "expected_substrings": [
+        "Φορητός Υπολογιστής",
+        "Πληκτρολόγιο",
+        "Εκτυπωτής",
+        "Υποστήριξη"
+      ],
+      "expected_tables": [
+        {
+          "rows": [
+            [
+              "Όνομα Προϊόντος",
+              "Κατηγορία",
+              "Ποσότητα",
+              "Σύνολο"
+            ],
+            [
+              "Φορητός Υπολογιστής",
+              "Εξοπλισμός",
+              "4",
+              "3200"
+            ],
+            [
+              "Ασύρματο Πληκτρολόγιο",
+              "Περιφερειακά",
+              "10",
+              "1800"
+            ],
+            [
+              "Οθόνη Γραφείου",
+              "Εξοπλισμός",
+              "5",
+              "2400"
+            ],
+            [
+              "Εκτυπωτής Δικτύου",
+              "Εξοπλισμός",
+              "2",
+              "1450"
+            ],
+            [
+              "Σταθμός Σύνδεσης",
+              "Περιφερειακά",
+              "6",
+              "1260"
+            ],
+            [
+              "Ετήσια Υποστήριξη",
+              "Υπηρεσίες",
+              "1",
+              "2500"
+            ]
+          ],
+          "has_header": true,
+          "exact": false,
+          "min_cell_sim": 90.0,
+          "min_num_acc": 95.0
+        }
+      ],
+      "max_auto_detect_calls": 1
+    },
+    {
+      "id": "digital_cover_then_multipage_tables",
+      "pdf": "digital_cover_then_multipage_tables.pdf",
+      "description": "Pure digital 3-page PDF: prose cover P1 -> vector table P2 + headerless cont P3 (0 OCR)",
+      "page_count": 3,
+      "size_bytes": 4454,
+      "expected_native_pages": 3,
+      "expected_ocr_pages": 0,
+      "expected_detected_lang": null,
+      "expected_rtl": false,
+      "expected_table_count": 1,
+      "expected_shapes": [
+        [
+          4,
+          7
+        ]
+      ],
+      "expected_page_numbers": [
+        [
+          2,
+          3
+        ]
+      ],
+      "expected_substrings": [
+        "Enterprise Suite",
+        "Security Shield",
+        "Data Pipeline",
+        "Audit Archive",
+        "$290,000"
+      ],
+      "expected_tables": [
+        {
+          "rows": [
+            [
+              "Product",
+              "Region",
+              "Units",
+              "Revenue"
+            ],
+            [
+              "Enterprise Suite",
+              "North America",
+              "145",
+              "$290,000"
+            ],
+            [
+              "Cloud Connector",
+              "Europe",
+              "210",
+              "$168,000"
+            ],
+            [
+              "Analytics Module",
+              "Asia Pacific",
+              "98",
+              "$117,600"
+            ],
+            [
+              "Security Shield",
+              "Latin America",
+              "64",
+              "$83,200"
+            ],
+            [
+              "Data Pipeline",
+              "North America",
+              "112",
+              "$156,800"
+            ],
+            [
+              "Edge Gateway",
+              "Europe",
+              "87",
+              "$95,700"
+            ],
+            [
+              "Audit Archive",
+              "Asia Pacific",
+              "53",
+              "$63,600"
+            ]
+          ],
+          "has_header": true,
+          "exact": true,
+          "min_cell_sim": 100.0,
+          "min_num_acc": 100.0
+        }
+      ],
+      "max_auto_detect_calls": 0
+    },
+    {
+      "id": "digital_two_tables_same_page_prose",
+      "pdf": "digital_two_tables_same_page_prose.pdf",
+      "description": "Pure digital 1-page PDF with 2 distinct tables, middle prose, and signed numbers (0 OCR)",
+      "page_count": 1,
+      "size_bytes": 3372,
+      "expected_native_pages": 1,
+      "expected_ocr_pages": 0,
+      "expected_detected_lang": null,
+      "expected_rtl": false,
+      "expected_table_count": 2,
+      "expected_shapes": [
+        [
+          4,
+          3
+        ],
+        [
+          3,
+          3
+        ]
+      ],
+      "expected_page_numbers": [
+        [
+          1
+        ],
+        [
+          1
+        ]
+      ],
+      "expected_substrings": [
+        "Infrastructure",
+        "-$4,250",
+        "+3.8%",
+        "Sarah Lin",
+        "Marcus Weber",
+        "Milan"
+      ],
+      "expected_tables": [
+        {
+          "rows": [
+            [
+              "Account",
+              "Budget",
+              "Variance",
+              "Delta"
+            ],
+            [
+              "Infrastructure",
+              "$120,000",
+              "-$4,250",
+              "-3.5%"
+            ],
+            [
+              "Software Licenses",
+              "$48,000",
+              "+$1,800",
+              "+3.8%"
+            ],
+            [
+              "Cloud Compute",
+              "$95,000",
+              "-$6,120",
+              "-6.4%"
+            ]
+          ],
+          "has_header": true,
+          "exact": true,
+          "min_cell_sim": 100.0,
+          "min_num_acc": 100.0
+        },
+        {
+          "rows": [
+            [
+              "Department",
+              "Lead",
+              "Office"
+            ],
+            [
+              "Platform Eng",
+              "Sarah Lin",
+              "Austin"
+            ],
+            [
+              "Data Ops",
+              "Marcus Weber",
+              "Berlin"
+            ],
+            [
+              "FinOps",
+              "Elena Rossi",
+              "Milan"
+            ]
+          ],
+          "has_header": true,
+          "exact": true,
+          "min_cell_sim": 100.0,
+          "min_num_acc": 100.0
+        }
+      ],
+      "max_auto_detect_calls": 0
+    },
+    {
+      "id": "hybrid_stamped_hebrew_scan_bates",
+      "pdf": "hybrid_stamped_hebrew_scan_bates.pdf",
+      "description": "Hybrid PDF: English vector Bates stamp over tilted Hebrew RTL scan (auto OCR -> 'he')",
+      "page_count": 1,
+      "size_bytes": 122709,
+      "expected_native_pages": 0,
+      "expected_ocr_pages": 1,
+      "expected_detected_lang": "he",
+      "expected_rtl": true,
+      "expected_table_count": 1,
+      "expected_shapes": [
+        [
+          4,
+          3
+        ]
+      ],
+      "expected_page_numbers": [
+        [
+          1
+        ]
+      ],
+      "expected_substrings": [
+        "מחשב נייד",
+        "מקלדת",
+        "שירות תמיכה",
+        "12800"
+      ],
+      "expected_tables": [
+        {
+          "rows": [
+            [
+              "סה״כ",
+              "כמות",
+              "קטגוריה",
+              "שם המוצר"
+            ],
+            [
+              "12800",
+              "4",
+              "מחשבים",
+              "מחשב נייד משרדי"
+            ],
+            [
+              "1800",
+              "10",
+              "ציוד היקפי",
+              "מקלדת אלחוטית"
+            ],
+            [
+              "5000",
+              "2",
+              "שירותים",
+              "שירות תמיכה שנתי"
+            ]
+          ],
+          "has_header": true,
+          "exact": false,
+          "min_cell_sim": 90.0,
+          "min_num_acc": 95.0
+        }
+      ],
+      "max_auto_detect_calls": 1
+    },
+    {
+      "id": "hybrid_mixed_digital_p1_scanned_ru_p2",
+      "pdf": "hybrid_mixed_digital_p1_scanned_ru_p2.pdf",
+      "description": "Mixed PDF: digital English table P1 (native) + scanned Russian table P2 (auto -> 'ru')",
+      "page_count": 2,
+      "size_bytes": 139022,
+      "expected_native_pages": 1,
+      "expected_ocr_pages": 1,
+      "expected_detected_lang": "ru",
+      "expected_rtl": false,
+      "expected_table_count": 2,
+      "expected_shapes": [
+        [
+          4,
+          3
+        ],
+        [
+          4,
+          3
+        ]
+      ],
+      "expected_page_numbers": [
+        [
+          1
+        ],
+        [
+          2
+        ]
+      ],
+      "expected_substrings": [
+        "Active Users",
+        "+33.5%",
+        "Ноутбук офисный",
+        "обслуживание"
+      ],
+      "expected_tables": [
+        {
+          "rows": [
+            [
+              "Metric",
+              "Q3",
+              "Q4",
+              "Change"
+            ],
+            [
+              "Active Users",
+              "14,200",
+              "18,950",
+              "+33.5%"
+            ],
+            [
+              "Retention",
+              "91.2%",
+              "93.8%",
+              "+2.6%"
+            ],
+            [
+              "Avg Latency",
+              "420ms",
+              "310ms",
+              "-26.2%"
+            ]
+          ],
+          "has_header": true,
+          "exact": true,
+          "min_cell_sim": 100.0,
+          "min_num_acc": 100.0
+        },
+        {
+          "rows": [
+            [
+              "Наименование товара",
+              "Категория",
+              "Кол-во",
+              "Сумма"
+            ],
+            [
+              "Ноутбук офисный",
+              "Техника",
+              "4",
+              "260000"
+            ],
+            [
+              "Монитор настольный",
+              "Техника",
+              "6",
+              "171000"
+            ],
+            [
+              "Годовое обслуживание",
+              "Услуги",
+              "1",
+              "45000"
+            ]
+          ],
+          "has_header": true,
+          "exact": false,
+          "min_cell_sim": 90.0,
+          "min_num_acc": 95.0
+        }
+      ],
+      "max_auto_detect_calls": 1
+    }
+  ]
+}

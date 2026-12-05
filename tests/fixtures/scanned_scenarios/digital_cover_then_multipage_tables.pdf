@@ -1,0 +1,116 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [5 0 R 7 0 R 9 0 R] /Count 3 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 6 0 R >>
+endobj
+6 0 obj
+<< /Length 413 >>
+stream
+BT 0.1 0.1 0.15 rg /F2 18 Tf 54 710 Td (Quarterly Revenue Summary Report) Tj ET
+BT 0.2 0.2 0.25 rg /F1 11 Tf 54 670 Td (This executive cover page contains narrative commentary only and zero tables.) Tj ET
+BT /F1 11 Tf 54 650 Td (Detailed regional revenue tables begin on page 2 and continue onto page 3.) Tj ET
+BT /F1 11 Tf 54 630 Td (All figures are reported in USD and reconciled against audited ledgers.) Tj ET
+endstream
+endobj
+7 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 8 0 R >>
+endobj
+8 0 obj
+<< /Length 1745 >>
+stream
+BT 0.1 0.1 0.15 rg /F2 13 Tf 54 725 Td (Section 1: Regional Product Revenue) Tj ET
+0.75 w 0.15 0.17 0.20 RG
+q 0.91 0.93 0.96 rg 54.0 667.0 505.0 28.0 re f Q
+54.0 695.0 m 559.0 695.0 l S
+BT 0.08 0.09 0.12 rg /F2 10 Tf 61.0 676.0 Td (Product) Tj ET
+BT 0.08 0.09 0.12 rg /F2 10 Tf 236.0 676.0 Td (Region) Tj ET
+BT 0.08 0.09 0.12 rg /F2 10 Tf 381.0 676.0 Td (Units) Tj ET
+BT 0.08 0.09 0.12 rg /F2 10 Tf 456.0 676.0 Td (Revenue) Tj ET
+54.0 667.0 m 559.0 667.0 l S
+BT 0.08 0.09 0.12 rg /F1 10 Tf 61.0 648.0 Td (Enterprise Suite) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 236.0 648.0 Td (North America) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 381.0 648.0 Td (145) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 456.0 648.0 Td ($290,000) Tj ET
+54.0 639.0 m 559.0 639.0 l S
+BT 0.08 0.09 0.12 rg /F1 10 Tf 61.0 620.0 Td (Cloud Connector) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 236.0 620.0 Td (Europe) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 381.0 620.0 Td (210) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 456.0 620.0 Td ($168,000) Tj ET
+54.0 611.0 m 559.0 611.0 l S
+BT 0.08 0.09 0.12 rg /F1 10 Tf 61.0 592.0 Td (Analytics Module) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 236.0 592.0 Td (Asia Pacific) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 381.0 592.0 Td (98) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 456.0 592.0 Td ($117,600) Tj ET
+54.0 583.0 m 559.0 583.0 l S
+BT 0.08 0.09 0.12 rg /F1 10 Tf 61.0 564.0 Td (Security Shield) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 236.0 564.0 Td (Latin America) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 381.0 564.0 Td (64) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 456.0 564.0 Td ($83,200) Tj ET
+54.0 555.0 m 559.0 555.0 l S
+54.0 695.0 m 54.0 555.0 l S
+229.0 695.0 m 229.0 555.0 l S
+374.0 695.0 m 374.0 555.0 l S
+449.0 695.0 m 449.0 555.0 l S
+559.0 695.0 m 559.0 555.0 l S
+endstream
+endobj
+9 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 10 0 R >>
+endobj
+10 0 obj
+<< /Length 1119 >>
+stream
+BT 0.1 0.1 0.15 rg /F1 10 Tf 54 725 Td (Continued from previous page) Tj ET
+0.75 w 0.15 0.17 0.20 RG
+54.0 695.0 m 559.0 695.0 l S
+BT 0.08 0.09 0.12 rg /F1 10 Tf 61.0 676.0 Td (Data Pipeline) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 236.0 676.0 Td (North America) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 381.0 676.0 Td (112) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 456.0 676.0 Td ($156,800) Tj ET
+54.0 667.0 m 559.0 667.0 l S
+BT 0.08 0.09 0.12 rg /F1 10 Tf 61.0 648.0 Td (Edge Gateway) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 236.0 648.0 Td (Europe) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 381.0 648.0 Td (87) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 456.0 648.0 Td ($95,700) Tj ET
+54.0 639.0 m 559.0 639.0 l S
+BT 0.08 0.09 0.12 rg /F1 10 Tf 61.0 620.0 Td (Audit Archive) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 236.0 620.0 Td (Asia Pacific) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 381.0 620.0 Td (53) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 456.0 620.0 Td ($63,600) Tj ET
+54.0 611.0 m 559.0 611.0 l S
+54.0 695.0 m 54.0 611.0 l S
+229.0 695.0 m 229.0 611.0 l S
+374.0 695.0 m 374.0 611.0 l S
+449.0 695.0 m 449.0 611.0 l S
+559.0 695.0 m 559.0 611.0 l S
+endstream
+endobj
+xref
+0 11
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000127 00000 n 
+0000000224 00000 n 
+0000000326 00000 n 
+0000000462 00000 n 
+0000000926 00000 n 
+0000001062 00000 n 
+0000002859 00000 n 
+0000002996 00000 n 
+trailer
+<< /Size 11 /Root 1 0 R >>
+startxref
+4168
+%%EOF

@@ -399,9 +399,10 @@ def test_streaming_single_worker_renders_one_page_at_a_time_in_order(
             *,
             resolved_lang: object = None,
             is_rtl: bool | None = None,
+            auto_state: object = None,
         ) -> tuple[list[ExtractedTable], bool]:
             nonlocal live_pages
-            _ = (config, accelerator, resolved_lang, is_rtl)
+            _ = (config, accelerator, resolved_lang, is_rtl, auto_state)
             events.append(f"extract:{page.page_number}")
             live_pages -= 1
             return (
@@ -477,9 +478,10 @@ def test_multithread_streaming_bounds_in_flight_pages_and_preserves_order(
             *,
             resolved_lang: object = None,
             is_rtl: bool | None = None,
+            auto_state: object = None,
         ) -> tuple[list[ExtractedTable], bool]:
             nonlocal in_flight
-            _ = (config, accelerator, resolved_lang, is_rtl)
+            _ = (config, accelerator, resolved_lang, is_rtl, auto_state)
             # Deliberately make earlier pages slower than later pages to force out-of-order finish.
             delay = (num_pages - page.page_number) * 0.015
             time.sleep(delay)
@@ -540,8 +542,9 @@ def test_deterministic_out_of_order_streaming_preserves_order(tmp_path: Path) ->
             *,
             resolved_lang: object = None,
             is_rtl: bool | None = None,
+            auto_state: object = None,
         ) -> tuple[list[ExtractedTable], bool]:
-            _ = (config, accelerator, resolved_lang, is_rtl)
+            _ = (config, accelerator, resolved_lang, is_rtl, auto_state)
             if page.page_number == 1:
                 assert page2_done.wait(timeout=5.0), "Page 2 did not finish before page 1 timeout"
             with lock:
@@ -622,8 +625,9 @@ def test_streaming_exception_cleanup_pre_iter_and_mid_run(
             *,
             resolved_lang: object = None,
             is_rtl: bool | None = None,
+            auto_state: object = None,
         ) -> tuple[list[ExtractedTable], bool]:
-            _ = (config, accelerator, resolved_lang, is_rtl)
+            _ = (config, accelerator, resolved_lang, is_rtl, auto_state)
             if page.page_number == 3:
                 raise RuntimeError("boom on page 3")
             return [], True
@@ -721,8 +725,9 @@ def test_hybrid_stamped_pdf_gpu_clamps_to_single_worker_and_exports(
             *,
             resolved_lang: object = None,
             is_rtl: bool | None = None,
+            auto_state: object = None,
         ) -> tuple[list[ExtractedTable], bool]:
-            _ = (page, config, accelerator, resolved_lang, is_rtl)
+            _ = (page, config, accelerator, resolved_lang, is_rtl, auto_state)
             return [], False
 
     from typing import Any
@@ -734,3 +739,217 @@ def test_hybrid_stamped_pdf_gpu_clamps_to_single_worker_and_exports(
     )
     assert res.resolved_device == "cuda"
     assert res.ocr_pages == 2
+
+
+@pytest.mark.parametrize("merge_mode", ["schema", "none", "all"])
+def test_out_of_order_workers_preserve_headerless_and_same_col_schema_merging(
+    merge_mode: str,
+    tmp_path: Path,
+) -> None:
+    """Forced scrambled worker finish (P4 -> P2 -> P3 -> P1) MUST preserve exact page order for
+    headerless continuations (column count/types/x-spans) and interleaved same-width tables.
+    """
+    import threading
+
+    from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
+
+    pdf_path = save_images_as_pdf(
+        [Image.new("RGB", (200, 150), (255, 255, 255)) for _ in range(4)],
+        tmp_path / f"interleaved_4p_{merge_mode}.pdf",
+    )
+    shared_spans = [(0.05, 0.35), (0.35, 0.60), (0.60, 0.78), (0.78, 0.95)]
+    page_payloads: dict[int, list[list[str]]] = {
+        1: [
+            ["Item", "Department", "Qty", "Price"],
+            ["Laptop", "IT", "4", "$4,800"],
+        ],
+        2: [
+            ["Monitor", "IT", "6", "$2,400"],
+            ["Keyboard", "Ops", "10", "$800"],
+        ],
+        3: [
+            ["Vendor", "City", "Units", "Total"],
+            ["Acme Co", "Austin", "12", "$9,600"],
+        ],
+        4: [
+            ["Globex", "Berlin", "5", "$3,100"],
+            ["Initech", "Milan", "8", "$4,400"],
+        ],
+    }
+
+    p4_done = threading.Event()
+    p2_done = threading.Event()
+    p3_done = threading.Event()
+    completion_order: list[int] = []
+    lock = threading.Lock()
+
+    class _ScrambledBackend(OpenCVBackend):
+        def _checkout_worker_backends(self, count: int) -> list[OpenCVBackend]:
+            return [_ScrambledBackend() for _ in range(count)]
+
+        def extract_with_metadata(
+            self,
+            page: PageImage,
+            config: ExtractionConfig,
+            accelerator: ResolvedAccelerator,
+            *,
+            resolved_lang: object = None,
+            is_rtl: bool | None = None,
+            auto_state: object = None,
+        ) -> tuple[list[ExtractedTable], bool]:
+            _ = (config, accelerator, resolved_lang, is_rtl, auto_state)
+            p = page.page_number
+            # Force exact worst-case completion order: 4 -> 2 -> 3 -> 1.
+            if p == 2:
+                assert p4_done.wait(timeout=5.0), "P4 did not finish before P2"
+            elif p == 3:
+                assert p2_done.wait(timeout=5.0), "P2 did not finish before P3"
+            elif p == 1:
+                assert p3_done.wait(timeout=5.0), "P3 did not finish before P1"
+
+            with lock:
+                completion_order.append(p)
+            if p == 4:
+                p4_done.set()
+            elif p == 2:
+                p2_done.set()
+            elif p == 3:
+                p3_done.set()
+
+            return (
+                [
+                    ExtractedTable(
+                        page_number=p,
+                        table_index_on_page=1,
+                        rows=[list(r) for r in page_payloads[p]],
+                        column_x_spans=list(shared_spans),
+                        backend="opencv",
+                    )
+                ],
+                True,
+            )
+
+    res = extract_tables(
+        pdf_path,
+        ExtractionConfig(device="cpu", dpi=72, workers=4, merge=merge_mode),  # type: ignore[arg-type]
+        backend=_ScrambledBackend(),
+    )
+    assert completion_order == [4, 2, 3, 1], f"{merge_mode}: got {completion_order}"
+    assert [t.page_number for t in res.raw_tables] == [1, 2, 3, 4]
+
+    if merge_mode == "schema":
+        assert len(res.groups) == 2
+        g1, g2 = res.groups
+        assert g1.headers == ("Item", "Department", "Qty", "Price")
+        assert g1.page_numbers == [1, 2]
+        assert [s.matched_as for s in g1.sources] == ["initial", "continuation"]
+        assert g1.rows == [
+            ["Laptop", "IT", "4", "$4,800"],
+            ["Monitor", "IT", "6", "$2,400"],
+            ["Keyboard", "Ops", "10", "$800"],
+        ]
+        assert g2.headers == ("Vendor", "City", "Units", "Total")
+        assert g2.page_numbers == [3, 4]
+        assert [s.matched_as for s in g2.sources] == ["initial", "continuation"]
+        assert g2.rows == [
+            ["Acme Co", "Austin", "12", "$9,600"],
+            ["Globex", "Berlin", "5", "$3,100"],
+            ["Initech", "Milan", "8", "$4,400"],
+        ]
+    elif merge_mode == "none":
+        assert len(res.groups) == 4
+        assert [g.page_numbers for g in res.groups] == [[1], [2], [3], [4]]
+    else:
+        assert len(res.groups) == 1
+        assert res.groups[0].page_numbers == [1, 2, 3, 4]
+        assert [r[0] for r in res.groups[0].rows] == [
+            "Laptop",
+            "Monitor",
+            "Keyboard",
+            "Vendor",
+            "Acme Co",
+            "Globex",
+            "Initech",
+        ]
+
+
+def test_auto_lang_pure_digital_pdf_runs_parallel_workers_and_preserves_order() -> None:
+    """Pure digital PDFs under `ocr_lang='auto'` run genuinely in parallel (not serialized by
+    auto-detect prefetch) and merge headerless continuations in exact order even when P3 finishes
+    before P2 and P1.
+    """
+    import threading
+
+    from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
+
+    pdf_path = (
+        Path(__file__).resolve().parent
+        / "fixtures"
+        / "scanned_scenarios"
+        / "digital_cover_then_multipage_tables.pdf"
+    )
+    assert pdf_path.is_file()
+
+    p3_done = threading.Event()
+    p2_done = threading.Event()
+    completion_order: list[int] = []
+    lock = threading.Lock()
+
+    class _ReversedDigitalBackend(OpenCVBackend):
+        def _checkout_worker_backends(self, count: int) -> list[OpenCVBackend]:
+            return [_ReversedDigitalBackend() for _ in range(count)]
+
+        def _extract_with_context(
+            self,
+            page: PageImage,
+            config: ExtractionConfig,
+            accelerator: ResolvedAccelerator,
+            *,
+            resolved_lang: object = None,
+            is_rtl: bool | None = None,
+            auto_state: object = None,
+        ) -> tuple[list[ExtractedTable], bool]:
+            p = page.page_number
+            # If pipeline serialized Page 1 before spawning workers, waiting on P2/P3 here fails.
+            if p == 2:
+                assert p3_done.wait(timeout=5.0), "P3 did not run concurrently with P2"
+            elif p == 1:
+                assert p2_done.wait(timeout=5.0), "P2 did not run concurrently with P1"
+
+            out = super()._extract_with_context(
+                page,
+                config,
+                accelerator,
+                resolved_lang=resolved_lang,  # type: ignore[arg-type]
+                is_rtl=is_rtl,
+                auto_state=auto_state,  # type: ignore[arg-type]
+            )
+            with lock:
+                completion_order.append(p)
+            if p == 3:
+                p3_done.set()
+            elif p == 2:
+                p2_done.set()
+            return out
+
+    res = extract_tables(
+        pdf_path,
+        ExtractionConfig(device="cpu", text_source="auto", ocr_lang="auto", workers=3),
+        backend=_ReversedDigitalBackend(),
+    )
+    assert completion_order == [3, 2, 1]
+    assert res.native_text_pages == 3
+    assert res.ocr_pages == 0
+    assert res.detected_ocr_lang is None
+    assert len(res.groups) == 1
+    assert res.groups[0].page_numbers == [2, 3]
+    assert [s.matched_as for s in res.groups[0].sources] == ["initial", "continuation"]
+    assert [r[0] for r in res.groups[0].rows] == [
+        "Enterprise Suite",
+        "Cloud Connector",
+        "Analytics Module",
+        "Security Shield",
+        "Data Pipeline",
+        "Edge Gateway",
+        "Audit Archive",
+    ]

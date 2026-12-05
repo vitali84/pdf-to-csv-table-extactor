@@ -12,6 +12,9 @@ Language resolution precedence (highest first):
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -34,6 +37,44 @@ MAX_PACK_ZIP_FILES = 64
 MAX_PACK_ZIP_UNCOMPRESSED_BYTES = 512 * 1024 * 1024  # 512 MiB cap against ZIP bombs
 
 LanguageSource = Literal["builtin", "installed", "registered", "plugin"]
+RecPadMode = Literal["zero", "white"]
+
+
+@dataclass(frozen=True, slots=True)
+class _ExternalModelSpec:
+    """Verified downloadable ONNX recognition model bundled as a built-in language."""
+
+    model_filename: str
+    model_url: str
+    model_sha256: str
+    keys_filename: str
+    keys_url: str
+    keys_sha256: str
+    rec_pad_mode: RecPadMode = "white"
+    target_label: str = "SVTRv2-CTC"
+
+
+# Apache-2.0 Hebrew SVTRv2 INT8 CTC model from Rivok/paddleocr-hebrew (logical RTL Unicode order).
+_BUILTIN_EXTERNAL_MODELS: dict[str, _ExternalModelSpec] = {
+    "he": _ExternalModelSpec(
+        model_filename="he_svtrv2_ctc_int8.onnx",
+        model_url=(
+            "https://huggingface.co/Rivok/paddleocr-hebrew/resolve/main/server-svtrv2/ctc.int8.onnx"
+        ),
+        model_sha256="c1121cc6470eefe091cfaa72cd72ee5d257f9adde57badb1bbf54297622830d7",
+        keys_filename="he_charset_v2f.txt",
+        keys_url="https://huggingface.co/Rivok/paddleocr-hebrew/resolve/main/charset_v2f.txt",
+        keys_sha256="1bdb9e6baaf155ba0661c1a0687bd84ad2bb140a912e0a7c8e5c10eb496b4766",
+        rec_pad_mode="white",
+        target_label="SVTRv2-CTC (he)",
+    ),
+}
+_EXTERNAL_DOWNLOAD_LOCK = threading.Lock()
+
+# Scripts not covered by default PP-OCRv6_rec_small (EN + 48 Latin + ZH + ZH_TW + JA),
+# probed on-demand during `ocr_lang="auto"` ONLY when already installed locally.
+AUTO_PROBE_CORE_SCRIPTS: tuple[str, ...] = ("cyrillic", "ar", "he", "ko", "hi", "th", "el")
+AUTO_PROBE_EXTRA_SCRIPTS: tuple[str, ...] = ("ta", "te", "ka")
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +92,7 @@ class LanguagePack:
     keys_path: Path | None = None
     det_model_path: Path | None = None
     rec_img_shape: tuple[int, int, int] | None = None
+    rec_pad_mode: RecPadMode = "zero"
     rtl: bool = False
     description: str = ""
     pack_dir: Path | None = None
@@ -83,6 +125,8 @@ class LanguagePack:
             data["det_model_path"] = _fmt_path(self.det_model_path)
         if self.rec_img_shape is not None:
             data["rec_img_shape"] = list(self.rec_img_shape)
+        if self.rec_pad_mode != "zero":
+            data["rec_pad_mode"] = self.rec_pad_mode
         if self.rtl:
             data["rtl"] = True
         if self.description:
@@ -149,6 +193,9 @@ class LanguagePack:
         if raw_rapidocr_lang is not None and strict_base_dir:
             raw_rapidocr_lang = _validate_rapidocr_lang_name(raw_rapidocr_lang)
 
+        raw_pad_mode = str(data.get("rec_pad_mode") or "zero").strip().lower()
+        pad_mode: RecPadMode = "white" if raw_pad_mode == "white" else "zero"
+
         return cls(
             code=raw_code,
             name=str(data.get("name") or raw_code),
@@ -166,6 +213,7 @@ class LanguagePack:
                 "det_model_path",
             ),
             rec_img_shape=rec_shape,
+            rec_pad_mode=pad_mode,
             rtl=bool(data.get("rtl", False)),
             description=str(data.get("description") or ""),
             pack_dir=resolved_base,
@@ -195,6 +243,8 @@ class ResolvedRapidOCRLanguage:
     keys_path: Path | None = None
     det_model_path: Path | None = None
     rec_img_shape: tuple[int, int, int] | None = None
+    rec_pad_mode: RecPadMode = "zero"
+    external_model_code: str | None = None
     model_root_dir: Path | None = None
     pack: LanguagePack | None = None
     warnings: tuple[str, ...] = field(default_factory=tuple)
@@ -507,6 +557,19 @@ _BUILTIN_PACKS: tuple[LanguagePack, ...] = (
         rtl=True,
     ),
     LanguagePack(
+        code="he",
+        name="Hebrew",
+        aliases=("heb", "iw", "hebrew"),
+        source="builtin",
+        rapidocr_lang=None,
+        rec_pad_mode="white",
+        rtl=True,
+        description=(
+            "Hebrew + English SVTRv2 INT8 CTC ONNX model "
+            "(Rivok/paddleocr-hebrew, Apache-2.0, logical RTL order)"
+        ),
+    ),
+    LanguagePack(
         code="zh",
         name="Chinese (Simplified)",
         aliases=("ch", "chi_sim", "ch_sim", "chinese"),
@@ -638,6 +701,7 @@ def register_language(pack: LanguagePack) -> LanguagePack:
         keys_path=Path(pack.keys_path) if pack.keys_path else None,
         det_model_path=Path(pack.det_model_path) if pack.det_model_path else None,
         rec_img_shape=pack.rec_img_shape,
+        rec_pad_mode=pack.rec_pad_mode,
         rtl=pack.rtl,
         description=pack.description,
         pack_dir=pack.pack_dir,
@@ -708,6 +772,7 @@ def discover_plugin_languages() -> list[LanguagePack]:
                                 keys_path=item.keys_path,
                                 det_model_path=item.det_model_path,
                                 rec_img_shape=item.rec_img_shape,
+                                rec_pad_mode=item.rec_pad_mode,
                                 rtl=item.rtl,
                                 description=item.description,
                                 pack_dir=item.pack_dir,
@@ -819,12 +884,19 @@ def _parse_language_tokens(
     return LanguageSpec(raw=raw, codes=tuple(codes))
 
 
+def is_auto_language(ocr_lang: str | None) -> bool:
+    """Return True if the caller requested automatic OCR script detection (`ocr_lang='auto'`)."""
+    return (ocr_lang or "").strip().lower() == "auto"
+
+
 def is_rtl_language(
     ocr_lang: str | None,
     *,
     lang_dir: Path | str | None = None,
 ) -> bool:
     """Return True if the resolved primary language pack is right-to-left (no RapidOCR import)."""
+    if is_auto_language(ocr_lang):
+        return False
     packs, alias_map = get_language_registry(lang_dir)
     spec = _parse_language_tokens(ocr_lang, alias_map)
     ordered = [c for c in spec.codes if c != "en"] + [c for c in spec.codes if c == "en"]
@@ -833,6 +905,314 @@ def is_rtl_language(
         if pack is not None:
             return bool(pack.rtl)
     return False
+
+
+def count_script_chars(text: str, script_code: str) -> int:
+    """Count characters in `text` belonging to `script_code`'s Unicode script range(s)."""
+    if not text:
+        return 0
+    code = script_code.strip().lower()
+    count = 0
+    for ch in text:
+        cp = ord(ch)
+        if code in ("cyrillic", "ru", "uk", "bg", "sr", "be", "eslav"):
+            if 0x0400 <= cp <= 0x052F:
+                count += 1
+        elif code in ("ar", "fa", "ur", "arabic"):
+            if (
+                0x0600 <= cp <= 0x06FF
+                or 0x0750 <= cp <= 0x077F
+                or 0x08A0 <= cp <= 0x08FF
+                or 0xFB50 <= cp <= 0xFDFF
+                or 0xFE70 <= cp <= 0xFEFF
+            ):
+                count += 1
+        elif code in ("he", "heb", "iw", "hebrew"):
+            if 0x0590 <= cp <= 0x05FF or 0xFB1D <= cp <= 0xFB4F:
+                count += 1
+        elif code in ("ko", "kor", "korean"):
+            if 0xAC00 <= cp <= 0xD7AF or 0x1100 <= cp <= 0x11FF or 0x3130 <= cp <= 0x318F:
+                count += 1
+        elif code in ("hi", "mr", "ne", "devanagari"):
+            if 0x0900 <= cp <= 0x097F:
+                count += 1
+        elif code in ("th", "thai"):
+            if 0x0E00 <= cp <= 0x0E7F:
+                count += 1
+        elif code in ("el", "greek"):
+            if 0x0370 <= cp <= 0x03FF or 0x1F00 <= cp <= 0x1FFF:
+                count += 1
+        elif code in ("ta", "tamil"):
+            if 0x0B80 <= cp <= 0x0BFF:
+                count += 1
+        elif code in ("te", "telugu"):
+            if 0x0C00 <= cp <= 0x0C7F:
+                count += 1
+        elif code in ("ka", "kannada"):
+            if 0x0C80 <= cp <= 0x0CFF:
+                count += 1
+        elif code in ("ja", "jp", "japan", "japanese"):
+            if 0x3040 <= cp <= 0x309F or 0x30A0 <= cp <= 0x30FF or 0x31F0 <= cp <= 0x31FF:
+                count += 1
+        elif code in ("zh", "zh_tw", "ch", "chinese"):
+            if 0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF:
+                count += 1
+        elif code == "latin_ext" and (0x00C0 <= cp <= 0x024F or 0x1E00 <= cp <= 0x1EFF):
+            count += 1
+    return count
+
+
+def map_hint_to_probe_script(
+    hint: str | None,
+    *,
+    lang_dir: Path | str | None = None,
+) -> str | None:
+    """Map an optional user/locale language hint to a non-v6 auto-probe script key, if any."""
+    if not hint or is_auto_language(hint):
+        return None
+    packs, alias_map = get_language_registry(lang_dir)
+    spec = _parse_language_tokens(hint, alias_map)
+    for code in spec.codes:
+        if code in AUTO_PROBE_CORE_SCRIPTS or code in AUTO_PROBE_EXTRA_SCRIPTS:
+            return code
+        pack = packs.get(code)
+        if pack is None:
+            continue
+        if pack.code == "he":
+            return "he"
+        rapid = (pack.rapidocr_lang or "").upper()
+        rapid_to_probe = {
+            "CYRILLIC": "cyrillic",
+            "ESLAV": "cyrillic",
+            "ARABIC": "ar",
+            "KOREAN": "ko",
+            "DEVANAGARI": "hi",
+            "TH": "th",
+            "EL": "el",
+            "TA": "ta",
+            "TE": "te",
+            "KA": "ka",
+        }
+        if rapid in rapid_to_probe:
+            return rapid_to_probe[rapid]
+    return None
+
+
+def detect_non_v6_script_from_text(text: str, *, min_chars: int = 4) -> str | None:
+    """Return the dominant non-v6 probe script present in Unicode `text`, or `None`."""
+    if not text:
+        return None
+    best_code: str | None = None
+    best_count = 0
+    for code in (*AUTO_PROBE_CORE_SCRIPTS, *AUTO_PROBE_EXTRA_SCRIPTS):
+        cnt = count_script_chars(text, code)
+        if cnt > best_count:
+            best_count = cnt
+            best_code = code
+    if best_code is not None and best_count >= min_chars:
+        return best_code
+    return None
+
+
+def canonical_detected_lang_code(
+    winning_script: str,
+    *,
+    hint: str | None = None,
+    sample_text: str = "",
+    lang_dir: Path | str | None = None,
+) -> str:
+    """Convert an auto-detected script family into a clean canonical ISO/pack language code."""
+    script = winning_script.strip().lower()
+    hint_code: str | None = None
+    if hint and not is_auto_language(hint):
+        _, alias_map = get_language_registry(lang_dir)
+        spec = _parse_language_tokens(hint, alias_map)
+        non_en = [c for c in spec.codes if c != "en"]
+        hint_code = non_en[0] if non_en else spec.primary
+
+    if script == "cyrillic":
+        return hint_code if hint_code in ("ru", "uk", "bg", "sr", "be") else "ru"
+    if script == "ar":
+        return hint_code if hint_code in ("ar", "fa", "ur") else "ar"
+    if script == "hi":
+        return hint_code if hint_code in ("hi", "mr", "ne") else "hi"
+    if script in ("he", "ko", "th", "el", "ta", "te", "ka"):
+        return script
+
+    # Default PP-OCRv6 winner (covers EN + 48 Latin + ZH + ZH_TW + JA):
+    if count_script_chars(sample_text, "ja") >= 2:
+        return "ja"
+    if count_script_chars(sample_text, "zh") >= 2:
+        if hint_code == "ja":
+            return "ja"
+        return "zh_tw" if hint_code == "zh_tw" else "zh"
+    if hint_code and count_script_chars(sample_text, "latin_ext") >= 1:
+        packs, _ = get_language_registry(lang_dir)
+        pack = packs.get(hint_code)
+        if pack is not None and (pack.rapidocr_lang or "").upper() == "LATIN":
+            return hint_code
+    return "en"
+
+
+def _sha256_file(path: Path) -> str:
+    """Compute the lowercase hex SHA-256 digest of a file using bounded chunked reads."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _download_verified_file(
+    url: str,
+    expected_sha256: str,
+    final_path: Path,
+) -> None:
+    """Download `url` to a sibling temp file, verify SHA-256, then atomically replace."""
+    expected = expected_sha256.strip().lower()
+    if final_path.is_file() and _sha256_file(final_path) == expected:
+        return
+
+    from rapidocr.utils.download_file import DownloadFile, DownloadFileInput
+    from rapidocr.utils.log import logger as rapid_logger
+
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = final_path.parent / f".{final_path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        DownloadFile.run(
+            DownloadFileInput(
+                file_url=url,
+                sha256=None,
+                save_path=tmp_path,
+                logger=rapid_logger,
+            )
+        )
+        if not tmp_path.is_file():
+            raise ValueError(f"Failed to download {final_path.name} from {url}")
+        actual = _sha256_file(tmp_path)
+        if actual != expected:
+            raise ValueError(
+                f"SHA-256 mismatch for {final_path.name}: expected {expected}, got {actual}"
+            )
+        os.replace(tmp_path, final_path)
+    finally:
+        if tmp_path.exists():
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+
+
+def _find_cached_external_model(
+    code: str,
+    *,
+    lang_dir: Path | str | None = None,
+) -> tuple[Path, Path] | None:
+    """Return `(model_path, keys_path)` if built-in external model `code` is cached on disk."""
+    spec = _BUILTIN_EXTERNAL_MODELS.get(code)
+    if spec is None:
+        return None
+    rapid_dir = get_languages_dir(lang_dir) / "rapidocr"
+    model_path = rapid_dir / spec.model_filename
+    keys_path = rapid_dir / spec.keys_filename
+    if model_path.is_file() and keys_path.is_file():
+        return model_path, keys_path
+    return None
+
+
+def ensure_external_builtin_model(
+    code: str,
+    *,
+    lang_dir: Path | str | None = None,
+) -> tuple[Path, Path]:
+    """Ensure a built-in external ONNX language model (e.g. Hebrew) is downloaded & verified."""
+    spec = _BUILTIN_EXTERNAL_MODELS.get(code)
+    if spec is None:
+        raise ValueError(f"Unknown external built-in language model: {code!r}")
+
+    with _EXTERNAL_DOWNLOAD_LOCK:
+        target_dir = get_languages_dir(lang_dir) / "rapidocr"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        model_path = target_dir / spec.model_filename
+        keys_path = target_dir / spec.keys_filename
+
+        _download_verified_file(spec.model_url, spec.model_sha256, model_path)
+        _download_verified_file(spec.keys_url, spec.keys_sha256, keys_path)
+        return model_path, keys_path
+
+
+def _is_script_model_installed(
+    code: str,
+    *,
+    lang_dir: Path | str | None = None,
+    engine: Literal["onnx", "torch", "any"] = "any",
+) -> bool:
+    """Return True if the recognition model for `code` is already present locally on disk."""
+    packs, alias_map = get_language_registry(lang_dir)
+    canonical = alias_map.get(code.lower(), code.lower())
+    pack = packs.get(canonical)
+    if pack is None:
+        return False
+    if pack.model_path is not None:
+        return pack.model_path.is_file()
+    if canonical in _BUILTIN_EXTERNAL_MODELS:
+        return _find_cached_external_model(canonical, lang_dir=lang_dir) is not None
+    if pack.rapidocr_lang:
+        from rapidocr import EngineType, LangRec
+
+        member = getattr(LangRec, pack.rapidocr_lang, None)
+        if member is None:
+            return False
+        if engine == "onnx":
+            engines: tuple[Any, ...] = (EngineType.ONNXRUNTIME,)
+        elif engine == "torch":
+            # Match build_rapidocr_params: scripts without Torch weights fall back to ONNX.
+            torch_info = _rapidocr_model_info_for_lang(member, engine_type=EngineType.TORCH)
+            engines = (EngineType.TORCH,) if torch_info is not None else (EngineType.ONNXRUNTIME,)
+        else:
+            engines = (EngineType.ONNXRUNTIME, EngineType.TORCH)
+
+        for eng in engines:
+            info_tuple = _rapidocr_model_info_for_lang(member, engine_type=eng)
+            if info_tuple is None:
+                continue
+            _, _, info = info_tuple
+            fname = Path(info["model_dir"]).name
+            if _find_cached_rapidocr_model(fname, lang_dir=lang_dir) is not None:
+                return True
+    return False
+
+
+def list_installed_auto_probe_candidates(
+    *,
+    lang_dir: Path | str | None = None,
+    hint: str | None = None,
+    engine: Literal["onnx", "torch", "any"] = "any",
+) -> tuple[list[str], list[str]]:
+    """Return `(core, extra)` installed non-v6 script codes prioritized by optional `hint`.
+
+    Only locally installed models matching `engine` are returned so `ocr_lang='auto'` never
+    triggers surprise downloads on CLI users' machines. Arabic is skipped when `python-bidi`
+    is absent.
+    """
+    has_bidi = importlib.util.find_spec("bidi") is not None
+
+    def _allowed(code: str) -> bool:
+        if code == "ar" and not has_bidi:
+            return False
+        return _is_script_model_installed(code, lang_dir=lang_dir, engine=engine)
+
+    core = [c for c in AUTO_PROBE_CORE_SCRIPTS if _allowed(c)]
+    extra = [c for c in AUTO_PROBE_EXTRA_SCRIPTS if _allowed(c)]
+
+    hint_script = map_hint_to_probe_script(hint, lang_dir=lang_dir)
+    if hint_script is not None:
+        if hint_script in core:
+            core.remove(hint_script)
+            core.insert(0, hint_script)
+        elif hint_script in extra:
+            extra.remove(hint_script)
+            core.insert(0, hint_script)
+
+    return core, extra
 
 
 def parse_language_spec(
@@ -940,15 +1320,35 @@ def resolve_rapidocr_config(
     from rapidocr import LangRec
 
     packs, alias_map = get_language_registry(lang_dir)
+    managed_rapid_dir = get_languages_dir(lang_dir) / "rapidocr"
+
+    if is_auto_language(ocr_lang):
+        en_ver, en_mtype = select_rapidocr_rec_version_and_model(LangRec.EN)
+        en_cached: Path | None = None
+        if en_ver is not None and en_mtype is not None:
+            try:
+                info_tuple = _rapidocr_model_info_for_lang(LangRec.EN)
+                if info_tuple is not None:
+                    fname = Path(info_tuple[2]["model_dir"]).name
+                    en_cached = _find_cached_rapidocr_model(fname, lang_dir=lang_dir)
+            except Exception:
+                pass
+        return ResolvedRapidOCRLanguage(
+            lang_rec=LangRec.EN,
+            ocr_version=en_ver,
+            model_type=en_mtype,
+            model_path=en_cached,
+            model_root_dir=managed_rapid_dir,
+            pack=packs.get("en"),
+            warnings=(),
+        )
+
     spec = _parse_language_tokens(ocr_lang, alias_map)
     warnings: list[str] = []
 
     # Prioritize non-English scripts for bilingual specs like "de,en" or "ru,en"
     # because RapidOCR's non-English/custom models also recognize ASCII digits & English.
     ordered = [c for c in spec.codes if c != "en"] + [c for c in spec.codes if c == "en"]
-    # Always default RapidOCR's download/cache root to the user-writable managed directory
-    # so read-only `site-packages` installs and non-root containers never fail with PermissionError.
-    managed_rapid_dir = get_languages_dir(lang_dir) / "rapidocr"
 
     for code in ordered:
         pack = packs.get(code)
@@ -970,6 +1370,24 @@ def resolve_rapidocr_config(
                 keys_path=pack.keys_path,
                 det_model_path=pack.det_model_path,
                 rec_img_shape=pack.rec_img_shape,
+                rec_pad_mode=pack.rec_pad_mode,
+                model_root_dir=managed_rapid_dir,
+                pack=pack,
+                warnings=tuple(warnings),
+            )
+
+        # 1b. Built-in external verified ONNX model (e.g. Hebrew SVTRv2 INT8 CTC, Apache-2.0).
+        if pack is not None and pack.code in _BUILTIN_EXTERNAL_MODELS:
+            ext_spec = _BUILTIN_EXTERNAL_MODELS[pack.code]
+            cached_ext = _find_cached_external_model(pack.code, lang_dir=lang_dir)
+            ext_model_path = cached_ext[0] if cached_ext is not None else None
+            ext_keys_path = cached_ext[1] if cached_ext is not None else None
+            return ResolvedRapidOCRLanguage(
+                lang_rec=LangRec.EN,
+                model_path=ext_model_path,
+                keys_path=ext_keys_path,
+                rec_pad_mode=ext_spec.rec_pad_mode,
+                external_model_code=pack.code,
                 model_root_dir=managed_rapid_dir,
                 pack=pack,
                 warnings=tuple(warnings),
@@ -989,9 +1407,7 @@ def resolve_rapidocr_config(
                     if info_tuple is not None:
                         _, _, info = info_tuple
                         fname = Path(info["model_dir"]).name
-                        managed_file = managed_rapid_dir / fname
-                        if managed_file.is_file():
-                            cached_path = managed_file
+                        cached_path = _find_cached_rapidocr_model(fname, lang_dir=lang_dir)
                 except Exception:
                     pass
 
@@ -1320,6 +1736,11 @@ def install_language(
     """
     if engine not in ("onnx", "torch", "both"):
         raise ValueError(f"Unsupported engine {engine!r}. Expected 'onnx', 'torch', or 'both'.")
+    if is_auto_language(lang):
+        raise ValueError(
+            "Cannot install 'auto' directly — specify concrete language codes to pre-download, "
+            "e.g. `pdf2csv-tables languages install de ru he ar ja`."
+        )
 
     # Check known language codes/aliases BEFORE CWD paths so a stray `./en` or `./de` file
     # in the working directory never shadows built-in language installation.
@@ -1347,28 +1768,6 @@ def install_language(
         return [resolved.pack.model_path]
     if resolved.warnings:
         raise ValueError(" ".join(resolved.warnings))
-
-    rec_infos: list[dict[str, str]] = []
-    if engine in ("onnx", "both"):
-        onnx_info = _rapidocr_model_info_for_lang(
-            resolved.lang_rec, engine_type=EngineType.ONNXRUNTIME
-        )
-        if onnx_info is not None:
-            rec_infos.append(onnx_info[2])
-    if engine in ("torch", "both"):
-        torch_info = _rapidocr_model_info_for_lang(resolved.lang_rec, engine_type=EngineType.TORCH)
-        if torch_info is not None:
-            rec_infos.append(torch_info[2])
-        elif engine == "torch":
-            # Scripts lacking Torch weights (e.g. el, th, eslav) fall back to ONNX at runtime.
-            fallback_info = _rapidocr_model_info_for_lang(
-                resolved.lang_rec, engine_type=EngineType.ONNXRUNTIME
-            )
-            if fallback_info is not None:
-                rec_infos.append(fallback_info[2])
-
-    if not rec_infos:
-        raise ValueError(f"No downloadable RapidOCR {engine} model found for language {lang!r}.")
 
     target_dir = get_languages_dir(lang_dir) / "rapidocr"
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -1407,8 +1806,43 @@ def install_language(
                 downloaded.append(dict_path)
         return save_path
 
-    for rec_info in rec_infos:
-        _download_entry(rec_info)
+    if resolved.external_model_code is not None:
+        ext_model, ext_keys = ensure_external_builtin_model(
+            resolved.external_model_code, lang_dir=lang_dir
+        )
+        for p in (ext_model, ext_keys):
+            if p not in seen_paths:
+                seen_paths.add(p)
+                downloaded.append(p)
+    else:
+        rec_infos: list[dict[str, str]] = []
+        if engine in ("onnx", "both"):
+            onnx_info = _rapidocr_model_info_for_lang(
+                resolved.lang_rec, engine_type=EngineType.ONNXRUNTIME
+            )
+            if onnx_info is not None:
+                rec_infos.append(onnx_info[2])
+        if engine in ("torch", "both"):
+            torch_info = _rapidocr_model_info_for_lang(
+                resolved.lang_rec, engine_type=EngineType.TORCH
+            )
+            if torch_info is not None:
+                rec_infos.append(torch_info[2])
+            elif engine == "torch":
+                # Scripts lacking Torch weights (e.g. el, th, eslav) fall back to ONNX at runtime.
+                fallback_info = _rapidocr_model_info_for_lang(
+                    resolved.lang_rec, engine_type=EngineType.ONNXRUNTIME
+                )
+                if fallback_info is not None:
+                    rec_infos.append(fallback_info[2])
+
+        if not rec_infos:
+            raise ValueError(
+                f"No downloadable RapidOCR {engine} model found for language {lang!r}."
+            )
+
+        for rec_info in rec_infos:
+            _download_entry(rec_info)
 
     if include_base_models:
         # Global.use_cls is permanently disabled (table pages are oriented/deskewed at page level),
@@ -1461,6 +1895,16 @@ def remove_language(
         if canonical in _REGISTERED_PACKS:
             del _REGISTERED_PACKS[canonical]
             removed = True
+
+    # Also remove managed downloaded built-in external models (e.g. Hebrew SVTRv2) if present.
+    if canonical in _BUILTIN_EXTERNAL_MODELS:
+        ext_spec = _BUILTIN_EXTERNAL_MODELS[canonical]
+        rapid_dir = get_languages_dir(lang_dir) / "rapidocr"
+        for fname in (ext_spec.model_filename, ext_spec.keys_filename):
+            ext_file = rapid_dir / fname
+            if ext_file.is_file():
+                ext_file.unlink()
+                removed = True
 
     # Also remove managed downloaded RapidOCR recognition models (ONNX & Torch + dicts) if present.
     pack = packs.get(canonical)
@@ -1539,6 +1983,14 @@ def list_languages(lang_dir: Path | str | None = None) -> list[LanguageStatus]:
                 size_bytes = _dir_size_bytes(pack.pack_dir)
             elif installed:
                 size_bytes = pack.model_path.stat().st_size
+        elif pack.code in _BUILTIN_EXTERNAL_MODELS:
+            ext_spec = _BUILTIN_EXTERNAL_MODELS[pack.code]
+            rapid_target = ext_spec.target_label
+            cached_ext = _find_cached_external_model(pack.code, lang_dir=lang_dir)
+            if cached_ext is not None:
+                installed = True
+                model_file = str(cached_ext[0])
+                size_bytes = cached_ext[0].stat().st_size + cached_ext[1].stat().st_size
         elif pack.rapidocr_lang:
             rapid_target = pack.rapidocr_lang
             member = getattr(LangRec, pack.rapidocr_lang, None)

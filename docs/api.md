@@ -1,8 +1,8 @@
 # Python API
 
-Use `extract_tables` (alias `extract_pdf_tables`) directly from Python with PDF paths, image paths, folders of images, lists of inputs, `PIL.Image.Image`, or raw `bytes`.
+Call `extract_tables` (also aliased as `extract_pdf_tables`) with a PDF path, image path, folder of images, list of inputs, `PIL.Image`, or raw `bytes`.
 
-## Basic Usage
+## Basic Extraction
 
 ```python
 from pathlib import Path
@@ -10,9 +10,10 @@ from pdf_table_extractor import ExtractionConfig, extract_tables
 
 cfg = ExtractionConfig(
     text_source="auto",  # "auto" | "ocr" | "native"
-    workers=0,  # 0 = auto multi-core CPU parallelism
+    workers=0,  # 0 = auto CPU parallelism (page order is preserved before merging)
     pages="1-5",
-    ocr_lang="en",
+    ocr_lang="auto",  # "auto" | "en" | "de" | "ru" | "he" | "ar" | ...
+    ocr_lang_hint=None,  # optional hint (e.g. "he", "ru") checked first during auto-detect
     merge="schema",  # "schema" | "none" | "all"
     deduplicate_headers=True,
     device="auto",  # "auto" | "cpu" | "cuda" | "rocm"
@@ -20,12 +21,20 @@ cfg = ExtractionConfig(
 )
 
 result = extract_tables("report.pdf", cfg)
-print(f"Tables: {len(result)} | native={result.native_text_pages}p, ocr={result.ocr_pages}p")
+print(
+    f"Tables: {len(result)} | native={result.native_text_pages}p, "
+    f"ocr={result.ocr_pages}p, detected_lang={result.detected_ocr_lang}"
+)
 ```
 
-## Consuming Extracted Tables
+When `ocr_lang="auto"` is used:
+- `result.detected_ocr_lang` holds the canonical detected code (`"en"`, `"ru"`, `"he"`, `"ar"`, `"ja"`, `"ko"`, `"hi"`, `"th"`, `"el"`, etc.), or `None` if no OCR tables were found (for example on pure digital PDFs or prose-only scans).
+- Only models already installed locally are probed — extraction never silently downloads new models.
+- Pure digital PDFs skip the sequential auto-detect prefetch and run across all configured workers immediately.
 
-Each item in `result` is a `TableGroup`:
+## Working With Results
+
+Iterating over `result` yields `TableGroup` objects in document order:
 
 ```python
 for table in result:
@@ -33,10 +42,10 @@ for table in result:
     columns = table.to_columns()  # dict[str, list[str]]
     rows = table.to_rows()  # list[list[str]]
     csv_str = table.to_csv_string()  # RFC 4180 CSV string
-    markdown = table.to_markdown()  # GitHub-Flavored Markdown
+    markdown = table.to_markdown()  # GitHub-Flavored Markdown table
     json_str = table.to_json()  # JSON array of row objects
 
-    # Optional lazy DataFrame conversions (if pandas / polars installed):
+    # Optional DataFrames (lazy import if pandas / polars is installed):
     # df = table.to_dataframe()
     # pl_df = table.to_polars()
 ```
@@ -51,13 +60,26 @@ full_json = result.to_json()
 all_markdown = result.to_markdown()
 ```
 
-## Programmatic Language Registration
+## Resource Limits & CSV Safety
+
+If you process untrusted uploads (for example inside a web service or batch worker), `ExtractionConfig` exposes built-in limits and CWE-1236 spreadsheet formula escaping:
+
+```python
+cfg = ExtractionConfig(
+    max_pages=50,
+    max_page_pixels=85_000_000,
+    max_total_pixels=500_000_000,
+    formula_guard="non_numeric",  # "none" | "non_numeric" (keeps signed numbers) | "strict"
+)
+```
+
+## Installing or Registering Languages in Code
 
 ```python
 from pathlib import Path
 from pdf_table_extractor import LanguagePack, install_language, register_language
 
-install_language("de")
+install_language("he")
 register_language(
     LanguagePack(
         code="custom_font",

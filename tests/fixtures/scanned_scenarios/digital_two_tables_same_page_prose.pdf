@@ -1,0 +1,88 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [5 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 6 0 R >>
+endobj
+6 0 obj
+<< /Length 2666 >>
+stream
+BT 0.1 0.1 0.15 rg /F2 14 Tf 54 735 Td (Financial Variance & Team Directory) Tj ET
+0.75 w 0.15 0.17 0.20 RG
+q 0.91 0.93 0.96 rg 54.0 677.0 500.0 28.0 re f Q
+54.0 705.0 m 554.0 705.0 l S
+BT 0.08 0.09 0.12 rg /F2 10 Tf 61.0 686.0 Td (Account) Tj ET
+BT 0.08 0.09 0.12 rg /F2 10 Tf 236.0 686.0 Td (Budget) Tj ET
+BT 0.08 0.09 0.12 rg /F2 10 Tf 351.0 686.0 Td (Variance) Tj ET
+BT 0.08 0.09 0.12 rg /F2 10 Tf 466.0 686.0 Td (Delta) Tj ET
+54.0 677.0 m 554.0 677.0 l S
+BT 0.08 0.09 0.12 rg /F1 10 Tf 61.0 658.0 Td (Infrastructure) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 236.0 658.0 Td ($120,000) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 351.0 658.0 Td (-$4,250) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 466.0 658.0 Td (-3.5%) Tj ET
+54.0 649.0 m 554.0 649.0 l S
+BT 0.08 0.09 0.12 rg /F1 10 Tf 61.0 630.0 Td (Software Licenses) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 236.0 630.0 Td ($48,000) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 351.0 630.0 Td (+$1,800) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 466.0 630.0 Td (+3.8%) Tj ET
+54.0 621.0 m 554.0 621.0 l S
+BT 0.08 0.09 0.12 rg /F1 10 Tf 61.0 602.0 Td (Cloud Compute) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 236.0 602.0 Td ($95,000) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 351.0 602.0 Td (-$6,120) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 466.0 602.0 Td (-6.4%) Tj ET
+54.0 593.0 m 554.0 593.0 l S
+54.0 705.0 m 54.0 593.0 l S
+229.0 705.0 m 229.0 593.0 l S
+344.0 705.0 m 344.0 593.0 l S
+459.0 705.0 m 459.0 593.0 l S
+554.0 705.0 m 554.0 593.0 l S
+BT 0.2 0.2 0.25 rg /F1 10 Tf 54 550 Td (Note: Approved variances above are reviewed weekly by the leads listed below.) Tj ET
+0.75 w 0.15 0.17 0.20 RG
+q 0.91 0.93 0.96 rg 54.0 487.0 500.0 28.0 re f Q
+54.0 515.0 m 554.0 515.0 l S
+BT 0.08 0.09 0.12 rg /F2 10 Tf 61.0 496.0 Td (Department) Tj ET
+BT 0.08 0.09 0.12 rg /F2 10 Tf 226.0 496.0 Td (Lead) Tj ET
+BT 0.08 0.09 0.12 rg /F2 10 Tf 401.0 496.0 Td (Office) Tj ET
+54.0 487.0 m 554.0 487.0 l S
+BT 0.08 0.09 0.12 rg /F1 10 Tf 61.0 468.0 Td (Platform Eng) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 226.0 468.0 Td (Sarah Lin) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 401.0 468.0 Td (Austin) Tj ET
+54.0 459.0 m 554.0 459.0 l S
+BT 0.08 0.09 0.12 rg /F1 10 Tf 61.0 440.0 Td (Data Ops) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 226.0 440.0 Td (Marcus Weber) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 401.0 440.0 Td (Berlin) Tj ET
+54.0 431.0 m 554.0 431.0 l S
+BT 0.08 0.09 0.12 rg /F1 10 Tf 61.0 412.0 Td (FinOps) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 226.0 412.0 Td (Elena Rossi) Tj ET
+BT 0.08 0.09 0.12 rg /F1 10 Tf 401.0 412.0 Td (Milan) Tj ET
+54.0 403.0 m 554.0 403.0 l S
+54.0 515.0 m 54.0 403.0 l S
+219.0 515.0 m 219.0 403.0 l S
+394.0 515.0 m 394.0 403.0 l S
+554.0 515.0 m 554.0 403.0 l S
+endstream
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000212 00000 n 
+0000000314 00000 n 
+0000000450 00000 n 
+trailer
+<< /Size 7 /Root 1 0 R >>
+startxref
+3168
+%%EOF

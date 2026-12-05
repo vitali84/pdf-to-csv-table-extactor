@@ -408,6 +408,7 @@ class ExtractionConfig:
     implicit_rows: bool = True
     min_confidence: int = 40
     ocr_lang: str = "en"
+    ocr_lang_hint: str | None = None
     lang_dir: Path | None = None
     merge: MergeMode = "schema"
     deduplicate_headers: bool = True
@@ -509,6 +510,7 @@ class ExtractionResult:
     default_formula_guard: FormulaGuardMode = "none"
     native_text_pages: int = 0
     ocr_pages: int = 0
+    detected_ocr_lang: str | None = None
 
     @property
     def source(self) -> Path:
@@ -553,7 +555,7 @@ class ExtractionResult:
 
     def to_dict(self) -> dict[str, Any]:
         """Return a complete Python dict representation including metadata and table records."""
-        return {
+        data: dict[str, Any] = {
             "source_pdf": str(self.source_pdf),
             "backend": self.backend,
             "resolved_device": self.resolved_device,
@@ -571,6 +573,9 @@ class ExtractionResult:
                 for group in self.groups
             ],
         }
+        if self.detected_ocr_lang is not None:
+            data["detected_ocr_lang"] = self.detected_ocr_lang
+        return data
 
     def to_json(self, *, indent: int | None = 2) -> str:
         """Serialize the complete extraction result (metadata + records) as JSON."""

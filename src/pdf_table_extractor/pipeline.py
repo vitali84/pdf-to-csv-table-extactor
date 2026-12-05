@@ -6,11 +6,17 @@ from collections.abc import Callable
 from pathlib import Path
 
 from pdf_table_extractor.backends import TableExtractionBackend, get_backend
-from pdf_table_extractor.backends.opencv_backend import OpenCVBackend, _resolve_page_workers
+from pdf_table_extractor.backends.opencv_backend import (
+    AutoLangState,
+    OpenCVBackend,
+    _accepts_kwarg,
+    _resolve_page_workers,
+)
 from pdf_table_extractor.debug_viz import save_debug_overlays
 from pdf_table_extractor.hardware import resolve_accelerator
 from pdf_table_extractor.languages import (
     ResolvedRapidOCRLanguage,
+    is_auto_language,
     is_rtl_language,
     resolve_rapidocr_config,
 )
@@ -68,6 +74,7 @@ def extract_tables(
     raw_tables: list[ExtractedTable] = []
     native_text_pages = 0
     ocr_pages = 0
+    ocr_tables_count = 0
 
     with open_input_pages(
         source,
@@ -93,6 +100,10 @@ def extract_tables(
 
         # Resolve RapidOCR language config at most once per document (skipping RapidOCR completely
         # when all pages are pure native PDF text; hybrid fallback still resolves on demand).
+        auto_lang_requested = is_auto_language(cfg.ocr_lang)
+        auto_state: AutoLangState | None = (
+            AutoLangState() if (auto_lang_requested and active_backend.name == "opencv") else None
+        )
         resolved_lang: ResolvedRapidOCRLanguage | None = None
         if active_backend.name == "opencv" and ocr_candidate_count > 0:
             resolved_lang = resolve_rapidocr_config(cfg.ocr_lang, lang_dir=cfg.lang_dir)
@@ -119,31 +130,124 @@ def extract_tables(
         )
 
         if use_parallel_batch and isinstance(active_backend, OpenCVBackend):
-            batch_results = active_backend.extract_pages_streaming(
-                opened.pages,
-                cfg,
-                accelerator,
-                total_pages=selected_count,
-                estimated_ocr_pages=ocr_candidate_count,
-                on_progress=on_progress,
-                preprocess=True,
-                keep_debug_images=keep_debug_images,
-                resolved_lang=resolved_lang,
+            pages_iter = iter(opened.pages)
+            prefetched_count = 0
+            prefetched_exhausted = False
+            meta_accepts_auto = _accepts_kwarg(active_backend.extract_with_metadata, "auto_state")
+            stream_accepts_auto = _accepts_kwarg(
+                active_backend.extract_pages_streaming, "auto_state"
             )
-            for page_number, image_index, page_tables, used_native, kept_page in batch_results:
-                processed_page_set.add(page_number)
-                if keep_debug_images and kept_page is not None:
-                    processed_images.append(kept_page)
-                if used_native:
-                    native_text_pages += 1
+            # When ocr_lang="auto" and OCR pages are expected, probe sequentially until the first
+            # text-bearing OCR page locks the script so all parallel worker threads immediately
+            # reuse the winning model. Skip prefetch for pure-digital PDFs (ocr_candidate_count==0)
+            # so native pages run across all workers immediately.
+            if auto_state is not None and ocr_candidate_count > 0:
+                while not auto_state.locked:
+                    next_page = next(pages_iter, None)
+                    if next_page is None:
+                        prefetched_exhausted = True
+                        break
+                    prefetched_count += 1
+                    if on_progress is not None:
+                        on_progress(
+                            prefetched_count,
+                            max(total_steps, prefetched_count),
+                            f"Page {next_page.page_number} (image {next_page.image_index + 1})",
+                        )
+                    prepared = preprocess_page(next_page, deskew=cfg.deskew, denoise=cfg.denoise)
+                    processed_page_set.add(prepared.page_number)
+                    if keep_debug_images:
+                        processed_images.append(prepared)
+                    if meta_accepts_auto:
+                        page_tables, used_native = active_backend.extract_with_metadata(
+                            prepared,
+                            cfg,
+                            accelerator,
+                            resolved_lang=resolved_lang,
+                            is_rtl=is_rtl,
+                            auto_state=auto_state,
+                        )
+                    else:
+                        page_tables, used_native = active_backend.extract_with_metadata(
+                            prepared,
+                            cfg,
+                            accelerator,
+                            resolved_lang=resolved_lang,
+                            is_rtl=is_rtl,
+                        )
+                    if used_native:
+                        native_text_pages += 1
+                    else:
+                        ocr_pages += 1
+                        ocr_tables_count += len(page_tables)
+                    for tbl_idx, tbl in enumerate(page_tables, start=1):
+                        tbl.page_number = prepared.page_number
+                        tbl.image_index = prepared.image_index
+                        tbl.table_index_on_page = tbl_idx
+                        raw_tables.append(tbl)
+                    del next_page, prepared
+                if auto_state.locked and auto_state.resolved is not None:
+                    resolved_lang = auto_state.resolved
+
+            remaining_total = max(0, selected_count - prefetched_count)
+            if not prefetched_exhausted:
+
+                def _offset_progress(cur: int, tot: int, lbl: str) -> None:
+                    if on_progress is not None:
+                        on_progress(
+                            prefetched_count + cur,
+                            max(total_steps, prefetched_count + tot),
+                            lbl,
+                        )
+
+                stream_total_pages: int | None = (
+                    None
+                    if cfg.pdf_mode == "embedded"
+                    else (remaining_total if prefetched_count > 0 else selected_count)
+                )
+                if auto_state is not None and stream_accepts_auto:
+                    batch_results = active_backend.extract_pages_streaming(
+                        pages_iter,
+                        cfg,
+                        accelerator,
+                        total_pages=stream_total_pages,
+                        estimated_ocr_pages=max(0, ocr_candidate_count - ocr_pages),
+                        on_progress=_offset_progress if on_progress is not None else None,
+                        preprocess=True,
+                        keep_debug_images=keep_debug_images,
+                        resolved_lang=resolved_lang,
+                        auto_state=auto_state,
+                    )
                 else:
-                    ocr_pages += 1
-                for tbl_idx, tbl in enumerate(page_tables, start=1):
-                    tbl.page_number = page_number
-                    tbl.image_index = image_index
-                    tbl.table_index_on_page = tbl_idx
-                    raw_tables.append(tbl)
+                    batch_results = active_backend.extract_pages_streaming(
+                        pages_iter,
+                        cfg,
+                        accelerator,
+                        total_pages=stream_total_pages,
+                        estimated_ocr_pages=max(0, ocr_candidate_count - ocr_pages),
+                        on_progress=_offset_progress if on_progress is not None else None,
+                        preprocess=True,
+                        keep_debug_images=keep_debug_images,
+                        resolved_lang=resolved_lang,
+                    )
+                for page_number, image_index, page_tables, used_native, kept_page in batch_results:
+                    processed_page_set.add(page_number)
+                    if keep_debug_images and kept_page is not None:
+                        processed_images.append(kept_page)
+                    if used_native:
+                        native_text_pages += 1
+                    else:
+                        ocr_pages += 1
+                        ocr_tables_count += len(page_tables)
+                    for tbl_idx, tbl in enumerate(page_tables, start=1):
+                        tbl.page_number = page_number
+                        tbl.image_index = image_index
+                        tbl.table_index_on_page = tbl_idx
+                        raw_tables.append(tbl)
         else:
+            seq_meta_accepts_auto = isinstance(active_backend, OpenCVBackend) and _accepts_kwarg(
+                active_backend.extract_with_metadata, "auto_state"
+            )
             for idx, page in enumerate(opened.pages, start=1):
                 if on_progress is not None:
                     on_progress(
@@ -157,17 +261,38 @@ def extract_tables(
                     processed_images.append(prepared)
 
                 if isinstance(active_backend, OpenCVBackend):
-                    page_tables, used_native = active_backend.extract_with_metadata(
-                        prepared,
-                        cfg,
-                        accelerator,
-                        resolved_lang=resolved_lang,
-                        is_rtl=is_rtl,
+                    eff_resolved = (
+                        auto_state.resolved
+                        if (auto_state is not None and auto_state.locked and auto_state.resolved)
+                        else resolved_lang
                     )
+                    eff_rtl = (
+                        bool(eff_resolved.pack and eff_resolved.pack.rtl)
+                        if eff_resolved is not None
+                        else is_rtl
+                    )
+                    if auto_state is not None and seq_meta_accepts_auto:
+                        page_tables, used_native = active_backend.extract_with_metadata(
+                            prepared,
+                            cfg,
+                            accelerator,
+                            resolved_lang=eff_resolved,
+                            is_rtl=eff_rtl,
+                            auto_state=auto_state,
+                        )
+                    else:
+                        page_tables, used_native = active_backend.extract_with_metadata(
+                            prepared,
+                            cfg,
+                            accelerator,
+                            resolved_lang=eff_resolved,
+                            is_rtl=eff_rtl,
+                        )
                     if used_native:
                         native_text_pages += 1
                     else:
                         ocr_pages += 1
+                        ocr_tables_count += len(page_tables)
                 else:
                     page_tables = active_backend.extract(prepared, cfg, accelerator)
 
@@ -184,6 +309,10 @@ def extract_tables(
     if active_backend.name == "opencv" and resolved_lang is None and ocr_pages > 0:
         fallback_lang = resolve_rapidocr_config(cfg.ocr_lang, lang_dir=cfg.lang_dir)
         warnings.extend(fallback_lang.warnings)
+
+    detected_ocr_lang: str | None = None
+    if auto_state is not None and ocr_tables_count > 0:
+        detected_ocr_lang = auto_state.detected_code or "en"
 
     groups, table_to_group = group_tables(raw_tables, cfg)
 
@@ -215,6 +344,7 @@ def extract_tables(
         default_formula_guard=cfg.formula_guard,
         native_text_pages=native_text_pages,
         ocr_pages=ocr_pages,
+        detected_ocr_lang=detected_ocr_lang,
     )
 
 

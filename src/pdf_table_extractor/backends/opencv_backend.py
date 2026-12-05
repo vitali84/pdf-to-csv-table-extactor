@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import inspect
 import math
 import os
 import queue
+import statistics
 import threading
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -33,7 +36,13 @@ from pdf_table_extractor.hardware import (
 )
 from pdf_table_extractor.languages import (
     ResolvedRapidOCRLanguage,
+    canonical_detected_lang_code,
+    count_script_chars,
+    detect_non_v6_script_from_text,
+    ensure_external_builtin_model,
+    is_auto_language,
     is_rtl_language,
+    list_installed_auto_probe_candidates,
     resolve_rapidocr_config,
     select_rapidocr_rec_version_and_model,
 )
@@ -453,12 +462,215 @@ def _ensure_rtl_support(resolved: ResolvedRapidOCRLanguage) -> None:
         )
 
 
+# Auto script-detection probe thresholds (calibrated on EN/DE/JA/RU/AR/HE/KO/HI/TH/EL).
+_AUTO_PROBE_SAMPLE_CROPS = 16
+_AUTO_PROBE_MAX_HEADER_CROPS = 10
+_AUTO_PROBE_CAND_CROPS = 10
+_AUTO_LOW_CONF_THRESHOLD = 0.70
+_AUTO_MAX_FAST_PATH_LOW_RATIO = 0.25
+_AUTO_FAST_PATH_MIN_CONF = 0.88
+_AUTO_NUMERIC_PAGE_MIN_CONF = 0.90
+_AUTO_SHORT_CIRCUIT_CONF = 0.90
+_AUTO_SHORT_CIRCUIT_MARGIN = 0.08
+_AUTO_WINNER_MIN_CONF = 0.72
+_AUTO_WINNER_MIN_MARGIN = 0.06
+_AUTO_MIN_NATIVE_CHARS = 4
+_AUTO_MIN_NATIVE_RATIO = 0.35
+_MAX_WHITE_REC_WIDTH = 2048
+
+
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    """Return True if callable `fn` accepts keyword argument `name` (or `**kwargs`)."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind is inspect.Parameter.VAR_KEYWORD
+        or (p.name == name and p.kind is not inspect.Parameter.POSITIONAL_ONLY)
+        for p in params
+    )
+
+
+def _stitch_precomputed_crops(
+    crops: Sequence[np.ndarray],
+    precomputed_indices: Sequence[int],
+    precomputed_txts: Sequence[str],
+    precomputed_scores: Sequence[float],
+    recognize_fn: Callable[[Sequence[np.ndarray]], tuple[list[str], list[float]]],
+) -> tuple[list[str], list[float]]:
+    """Reuse already-recognized probe crops and run `recognize_fn` only on remaining crops."""
+    n = len(crops)
+    txts: list[str] = [""] * n
+    scores: list[float] = [0.0] * n
+    done: set[int] = set()
+    for orig_idx, txt, sc in zip(
+        precomputed_indices, precomputed_txts, precomputed_scores, strict=False
+    ):
+        if 0 <= orig_idx < n:
+            txts[orig_idx] = txt
+            scores[orig_idx] = sc
+            done.add(orig_idx)
+    rem_indices = [i for i in range(n) if i not in done]
+    if rem_indices:
+        rem_txts, rem_scores = recognize_fn([crops[i] for i in rem_indices])
+        for orig_idx, txt, sc in zip(rem_indices, rem_txts, rem_scores, strict=False):
+            txts[orig_idx] = txt
+            scores[orig_idx] = sc
+    return txts, scores
+
+
+@dataclass(slots=True)
+class AutoLangState:
+    """Document-level state tracking dynamically detected OCR script under `ocr_lang='auto'`."""
+
+    resolved: ResolvedRapidOCRLanguage | None = None
+    detected_code: str | None = None
+    locked: bool = False
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
+
+class _WhitePaddedCtcRecognizer:
+    """Lightweight ONNX Runtime CTC recognizer for white-padded models (e.g. Rivok Hebrew SVTRv2).
+
+    Preprocesses crops identically to Rivok/paddleocr-hebrew: resize height to 48 keeping aspect
+    ratio, add a 4 px white right margin to avoid edge clipping, right-pad with white (255) to a
+    multiple of 16, normalize `(x / 255 - 0.5) / 0.5`, and run greedy CTC decoding in logical
+    Unicode reading order.
+    """
+
+    def __init__(
+        self,
+        model_path: Path,
+        keys_path: Path,
+        *,
+        accelerator: ResolvedAccelerator,
+        ort_intra_threads: int | None = None,
+    ) -> None:
+        import onnxruntime as ort
+
+        self.model_path = model_path
+        self.keys_path = keys_path
+        raw_lines = keys_path.read_text(encoding="utf-8-sig").splitlines()
+        self.chars: list[str] = ["<blank>", *raw_lines, " "]
+
+        providers: list[Any]
+        if accelerator.resolved_device == "cuda" and accelerator.onnx_primary_provider == CUDA_EP:
+            providers = [(CUDA_EP, {"device_id": accelerator.gpu_id}), "CPUExecutionProvider"]
+        elif accelerator.resolved_device == "rocm" and accelerator.onnx_primary_provider in (
+            MIGRAPHX_EP,
+            ROCM_EP,
+        ):
+            providers = [
+                (accelerator.onnx_primary_provider, {"device_id": accelerator.gpu_id}),
+                "CPUExecutionProvider",
+            ]
+        else:
+            providers = ["CPUExecutionProvider"]
+
+        sess_opts = ort.SessionOptions()
+        if providers == ["CPUExecutionProvider"]:
+            eff_threads = (
+                ort_intra_threads
+                if ort_intra_threads is not None
+                else _compute_ort_intra_threads(1)
+            )
+            sess_opts.intra_op_num_threads = max(1, eff_threads)
+            sess_opts.inter_op_num_threads = 1
+        sess_opts.log_severity_level = 3
+
+        self._session = ort.InferenceSession(
+            str(model_path), sess_options=sess_opts, providers=providers
+        )
+        self._input_name = self._session.get_inputs()[0].name
+
+    def recognize_crops(self, crops: Sequence[np.ndarray]) -> tuple[list[str], list[float]]:
+        if not crops:
+            return [], []
+
+        prepared: list[tuple[int, int, np.ndarray]] = []
+        for idx, crop in enumerate(crops):
+            if crop is None or crop.size == 0:
+                prepared.append((idx, 16, np.full((48, 16, 3), 255, dtype=np.uint8)))
+                continue
+            h, w = crop.shape[:2]
+            if h <= 0 or w <= 0:
+                prepared.append((idx, 16, np.full((48, 16, 3), 255, dtype=np.uint8)))
+                continue
+            if crop.ndim == 2:
+                bgr_crop = cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR)
+            elif crop.shape[2] == 4:
+                bgr_crop = crop[:, :, :3]
+            elif crop.shape[2] == 1:
+                bgr_crop = cv2.cvtColor(crop[:, :, 0], cv2.COLOR_GRAY2BGR)
+            else:
+                bgr_crop = crop
+            new_w = max(16, min(_MAX_WHITE_REC_WIDTH, int(round(w * (48.0 / float(h))))))
+            interp = cv2.INTER_AREA if h > 48 else cv2.INTER_CUBIC
+            resized = cv2.resize(bgr_crop, (new_w, 48), interpolation=interp)
+            # Small white right margin prevents edge-clipped trailing characters (e.g. "USB-C").
+            padded_w = new_w + 4
+            pad_w = max(16, ((padded_w + 15) // 16) * 16)
+            canvas = np.full((48, pad_w, 3), 255, dtype=np.uint8)
+            canvas[:, :new_w, :] = resized
+            prepared.append((idx, pad_w, canvas))
+
+        # Sort by width and run compact batches (up to 8) padded with white so inference is fast
+        # without excessive padding waste on wide vs narrow cells.
+        prepared.sort(key=lambda item: item[1])
+        txts: list[str] = [""] * len(crops)
+        scores: list[float] = [0.0] * len(crops)
+        chars = self.chars
+        n_chars = len(chars)
+        batch_size = 8
+
+        for start in range(0, len(prepared), batch_size):
+            chunk = prepared[start : start + batch_size]
+            max_w = max(item[1] for item in chunk)
+            batch_arr = np.ones((len(chunk), 3, 48, max_w), dtype=np.float32)
+            for b_idx, (_orig_idx, pw, canvas) in enumerate(chunk):
+                norm = (canvas.astype(np.float32) / 255.0 - 0.5) / 0.5
+                batch_arr[b_idx, :, :, :pw] = norm.transpose(2, 0, 1)
+
+            logits_batch = self._session.run(None, {self._input_name: batch_arr})[0]
+            for b_idx, (orig_idx, _pw, _canvas) in enumerate(chunk):
+                logits = logits_batch[b_idx]
+                indices = logits.argmax(axis=-1)
+                max_vals = logits.max(axis=-1)
+                already_probs = (
+                    logits.size > 0
+                    and float(logits.min()) >= -1e-3
+                    and bool(np.allclose(logits.sum(axis=-1), 1.0, atol=1e-2))
+                )
+                if max_vals.size > 0 and not already_probs:
+                    shifted = logits - max_vals[:, None]
+                    exp_v = np.exp(shifted)
+                    probs = (exp_v / exp_v.sum(axis=-1, keepdims=True)).max(axis=-1)
+                else:
+                    probs = max_vals
+
+                out_chars: list[str] = []
+                out_probs: list[float] = []
+                prev = -1
+                for ci_raw, pr_raw in zip(indices, probs, strict=True):
+                    ci = int(ci_raw)
+                    if ci != 0 and ci != prev and ci < n_chars:
+                        out_chars.append(chars[ci])
+                        out_probs.append(float(pr_raw))
+                    prev = ci
+                txts[orig_idx] = "".join(out_chars).strip()
+                scores[orig_idx] = float(np.mean(out_probs)) if out_probs else 0.0
+
+        return txts, scores
+
+
 def build_rapidocr_params(
     config: ExtractionConfig,
     accelerator: ResolvedAccelerator,
     *,
     resolved: ResolvedRapidOCRLanguage | None = None,
     ort_intra_threads: int | None = None,
+    rec_only: bool = False,
 ) -> dict[str, Any]:
     """Build RapidOCR v3 parameter dictionary for the requested language and accelerator."""
     from rapidocr import EngineType
@@ -469,6 +681,7 @@ def build_rapidocr_params(
         else resolve_rapidocr_config(config.ocr_lang, lang_dir=config.lang_dir)
     )
     min_conf = max(0.0, min(1.0, config.min_confidence / 100.0))
+    use_external_white_rec = lang_cfg.rec_pad_mode == "white" and not rec_only
 
     params: dict[str, Any] = {
         "Global.log_level": "warning",
@@ -480,16 +693,26 @@ def build_rapidocr_params(
         "Det.max_candidates": 5000,
         "Rec.lang_type": lang_cfg.lang_rec,
     }
+    if rec_only:
+        params["Global.use_det"] = False
+        params["Global.use_rec"] = True
+    elif use_external_white_rec:
+        params["Global.use_rec"] = False
     if lang_cfg.model_root_dir is not None:
         params["Global.model_root_dir"] = str(lang_cfg.model_root_dir)
-    if lang_cfg.keys_path is not None:
-        params["Rec.rec_keys_path"] = str(lang_cfg.keys_path)
+    if not use_external_white_rec:
+        if lang_cfg.keys_path is not None:
+            params["Rec.rec_keys_path"] = str(lang_cfg.keys_path)
+        if lang_cfg.rec_img_shape is not None:
+            params["Rec.rec_img_shape"] = list(lang_cfg.rec_img_shape)
     if lang_cfg.det_model_path is not None:
         params["Det.model_path"] = str(lang_cfg.det_model_path)
-    if lang_cfg.rec_img_shape is not None:
-        params["Rec.rec_img_shape"] = list(lang_cfg.rec_img_shape)
 
-    is_custom_rec_pack = lang_cfg.pack is not None and lang_cfg.pack.model_path is not None
+    is_custom_rec_pack = (
+        not use_external_white_rec
+        and lang_cfg.pack is not None
+        and lang_cfg.pack.model_path is not None
+    )
     wants_torch = _wants_torch_gpu(accelerator)
 
     if wants_torch:
@@ -508,34 +731,36 @@ def build_rapidocr_params(
         # Recognition: honor custom `.onnx` packs via ONNXRUNTIME and route built-in scripts
         # using EngineType.TORCH-compatible (OCRVersion, ModelType) pairs (falling back to
         # ONNXRUNTIME for scripts that have no PyTorch weights such as ESLAV/TH/EL).
-        if is_custom_rec_pack and lang_cfg.model_path is not None:
-            params["Rec.model_path"] = str(lang_cfg.model_path)
-            if lang_cfg.model_path.suffix.lower() == ".onnx":
-                params["Rec.engine_type"] = EngineType.ONNXRUNTIME
+        if not use_external_white_rec:
+            if is_custom_rec_pack and lang_cfg.model_path is not None:
+                params["Rec.model_path"] = str(lang_cfg.model_path)
+                if lang_cfg.model_path.suffix.lower() == ".onnx":
+                    params["Rec.engine_type"] = EngineType.ONNXRUNTIME
+                else:
+                    params["Rec.engine_type"] = EngineType.TORCH
             else:
-                params["Rec.engine_type"] = EngineType.TORCH
-        else:
-            torch_ver, torch_mtype = select_rapidocr_rec_version_and_model(
-                lang_cfg.lang_rec,
-                engine_type=EngineType.TORCH,
-            )
-            if torch_ver is not None and torch_mtype is not None:
-                params["Rec.engine_type"] = EngineType.TORCH
-                params["Rec.ocr_version"] = torch_ver
-                params["Rec.model_type"] = torch_mtype
-            else:
-                params["Rec.engine_type"] = EngineType.ONNXRUNTIME
-                if lang_cfg.ocr_version is not None and lang_cfg.model_type is not None:
-                    params["Rec.ocr_version"] = lang_cfg.ocr_version
-                    params["Rec.model_type"] = lang_cfg.model_type
-                if lang_cfg.model_path is not None:
-                    params["Rec.model_path"] = str(lang_cfg.model_path)
+                torch_ver, torch_mtype = select_rapidocr_rec_version_and_model(
+                    lang_cfg.lang_rec,
+                    engine_type=EngineType.TORCH,
+                )
+                if torch_ver is not None and torch_mtype is not None:
+                    params["Rec.engine_type"] = EngineType.TORCH
+                    params["Rec.ocr_version"] = torch_ver
+                    params["Rec.model_type"] = torch_mtype
+                else:
+                    params["Rec.engine_type"] = EngineType.ONNXRUNTIME
+                    if lang_cfg.ocr_version is not None and lang_cfg.model_type is not None:
+                        params["Rec.ocr_version"] = lang_cfg.ocr_version
+                        params["Rec.model_type"] = lang_cfg.model_type
+                    if lang_cfg.model_path is not None:
+                        params["Rec.model_path"] = str(lang_cfg.model_path)
     else:
-        if lang_cfg.ocr_version is not None and lang_cfg.model_type is not None:
-            params["Rec.ocr_version"] = lang_cfg.ocr_version
-            params["Rec.model_type"] = lang_cfg.model_type
-        if lang_cfg.model_path is not None:
-            params["Rec.model_path"] = str(lang_cfg.model_path)
+        if not use_external_white_rec:
+            if lang_cfg.ocr_version is not None and lang_cfg.model_type is not None:
+                params["Rec.ocr_version"] = lang_cfg.ocr_version
+                params["Rec.model_type"] = lang_cfg.model_type
+            if lang_cfg.model_path is not None:
+                params["Rec.model_path"] = str(lang_cfg.model_path)
 
         if accelerator.resolved_device == "cpu":
             threads = (
@@ -604,10 +829,60 @@ class OpenCVBackend:
     def __init__(self, *, ort_intra_threads: int | None = None) -> None:
         self._ocr: Any = None
         self._ocr_key: tuple[Any, ...] | None = None
+        self._white_ctc: _WhitePaddedCtcRecognizer | None = None
+        self._white_ctc_key: tuple[Any, ...] | None = None
         self._ort_intra_threads = ort_intra_threads
         self._lock = threading.RLock()
         self._pool_lock = threading.Lock()
         self._pool_idle: list[OpenCVBackend] = []
+
+    def _effective_ort_threads(self, accelerator: ResolvedAccelerator) -> int | None:
+        return (
+            self._ort_intra_threads
+            if self._ort_intra_threads is not None
+            else (_compute_ort_intra_threads(1) if accelerator.resolved_device == "cpu" else None)
+        )
+
+    def _get_white_padded_rec(
+        self,
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+        resolved: ResolvedRapidOCRLanguage,
+    ) -> _WhitePaddedCtcRecognizer:
+        model_path = resolved.model_path
+        keys_path = resolved.keys_path
+        if resolved.external_model_code is not None and (
+            model_path is None
+            or keys_path is None
+            or not model_path.is_file()
+            or not keys_path.is_file()
+        ):
+            model_path, keys_path = ensure_external_builtin_model(
+                resolved.external_model_code, lang_dir=config.lang_dir
+            )
+        if model_path is None or keys_path is None:
+            raise ValueError("White-padded CTC recognition requires both model_path and keys_path.")
+        eff_threads = self._effective_ort_threads(accelerator)
+        key = (
+            str(model_path),
+            str(keys_path),
+            accelerator.resolved_device,
+            accelerator.gpu_id,
+            accelerator.onnx_primary_provider,
+            eff_threads,
+        )
+        with self._lock:
+            if self._white_ctc is not None and self._white_ctc_key == key:
+                return self._white_ctc
+            rec = _WhitePaddedCtcRecognizer(
+                model_path,
+                keys_path,
+                accelerator=accelerator,
+                ort_intra_threads=eff_threads,
+            )
+            self._white_ctc = rec
+            self._white_ctc_key = key
+            return rec
 
     def _get_ocr(
         self,
@@ -615,23 +890,22 @@ class OpenCVBackend:
         accelerator: ResolvedAccelerator,
         resolved: ResolvedRapidOCRLanguage,
     ) -> Any:
-        eff_threads = (
-            self._ort_intra_threads
-            if self._ort_intra_threads is not None
-            else (_compute_ort_intra_threads(1) if accelerator.resolved_device == "cpu" else None)
-        )
+        eff_threads = self._effective_ort_threads(accelerator)
         max_side_len = _compute_max_side_len(config.dpi)
         is_custom_rec_pack = bool(
             resolved.pack is not None and resolved.pack.model_path is not None
         )
+        lang_key = resolved.pack.code if resolved.pack is not None else str(resolved.lang_rec)
         cache_key = (
-            config.ocr_lang,
+            lang_key,
             str(config.lang_dir or ""),
             str(resolved.model_root_dir or ""),
             str(resolved.lang_rec),
             str(resolved.ocr_version or ""),
             str(resolved.model_type or ""),
             is_custom_rec_pack,
+            resolved.rec_pad_mode,
+            str(resolved.external_model_code or ""),
             str(resolved.model_path or ""),
             str(resolved.keys_path or ""),
             str(resolved.det_model_path or ""),
@@ -667,6 +941,402 @@ class OpenCVBackend:
             self._ocr_key = cache_key
             return self._ocr
 
+    def _recognize_crops_with_lang(
+        self,
+        crops: Sequence[np.ndarray],
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+        resolved: ResolvedRapidOCRLanguage,
+        *,
+        det_ocr: Any | None = None,
+    ) -> tuple[list[str], list[float]]:
+        """Recognize cropped BGR text boxes using either white-padded CTC or RapidOCR."""
+        if not crops:
+            return [], []
+        if resolved.rec_pad_mode == "white":
+            rec = self._get_white_padded_rec(config, accelerator, resolved)
+            return rec.recognize_crops(crops)
+
+        from rapidocr.main import RapidOCRError
+
+        ocr = det_ocr if det_ocr is not None else self._get_ocr(config, accelerator, resolved)
+        try:
+            rec_res = ocr.recognize_txt(list(crops))
+        except RapidOCRError:
+            return [], []
+        except ModuleNotFoundError as exc:
+            if "bidi" in str(exc).lower():
+                raise ModuleNotFoundError(
+                    "RTL OCR requires the optional dependency 'python-bidi'. "
+                    "Install it with: pip install 'pdf-to-csv-table-extractor[rtl]'"
+                ) from exc
+            raise
+        txts = [str(t) for t in (getattr(rec_res, "txts", None) or ())]
+        scores = [float(s) for s in (getattr(rec_res, "scores", None) or ())]
+        return txts, scores
+
+    def _probe_candidate_rec(
+        self,
+        probe_crops: Sequence[np.ndarray],
+        cand_code: str,
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+    ) -> tuple[float, int, ResolvedRapidOCRLanguage, str, list[str], list[float], Any, list[int]]:
+        """Run lightweight Rec-only inference on `probe_crops` for one installed script."""
+        cand_cfg = resolve_rapidocr_config(cand_code, lang_dir=config.lang_dir)
+        eff_threads = self._effective_ort_threads(accelerator)
+        loaded_rec: Any = None
+        if cand_cfg.rec_pad_mode == "white":
+            if (
+                cand_cfg.model_path is None
+                or cand_cfg.keys_path is None
+                or not cand_cfg.model_path.is_file()
+                or not cand_cfg.keys_path.is_file()
+            ):
+                return 0.0, 0, cand_cfg, "", [], [], None, []
+            rec = _WhitePaddedCtcRecognizer(
+                cand_cfg.model_path,
+                cand_cfg.keys_path,
+                accelerator=accelerator,
+                ort_intra_threads=eff_threads,
+            )
+            loaded_rec = rec
+            txts, scores = rec.recognize_crops(probe_crops)
+        else:
+            from rapidocr import RapidOCR
+            from rapidocr.main import RapidOCRError
+
+            params = build_rapidocr_params(
+                config,
+                accelerator,
+                resolved=cand_cfg,
+                ort_intra_threads=eff_threads,
+                rec_only=True,
+            )
+            with _RAPIDOCR_INIT_LOCK, _rocm_ort_provider_patch(accelerator):
+                rec_ocr = RapidOCR(params=params)
+                load_rec = getattr(rec_ocr, "_load_rec_model", None)
+                if callable(load_rec):
+                    load_rec()
+            loaded_rec = rec_ocr
+            try:
+                rec_res = rec_ocr.recognize_txt(list(probe_crops))
+            except (RapidOCRError, ModuleNotFoundError):
+                return 0.0, 0, cand_cfg, "", [], [], None, []
+            txts = [str(t) for t in (getattr(rec_res, "txts", None) or ())]
+            scores = [float(s) for s in (getattr(rec_res, "scores", None) or ())]
+
+        if not txts or not scores:
+            return 0.0, 0, cand_cfg, "", [], [], None, []
+
+        native_chars = sum(count_script_chars(t, cand_code) for t in txts)
+        total_alpha = sum(sum(ch.isalpha() for ch in t) for t in txts)
+        if native_chars < _AUTO_MIN_NATIVE_CHARS or total_alpha <= 0:
+            return 0.0, native_chars, cand_cfg, "", [], [], None, []
+        if (native_chars / float(total_alpha)) < _AUTO_MIN_NATIVE_RATIO:
+            return 0.0, native_chars, cand_cfg, "", [], [], None, []
+
+        native_scores: list[float] = []
+        native_indices: list[int] = []
+        for idx, (t, sc) in enumerate(zip(txts, scores, strict=True)):
+            if math.isfinite(float(sc)) and count_script_chars(t, cand_code) >= 2:
+                native_scores.append(float(sc))
+                native_indices.append(idx)
+        min_native_crops = 2 if len(probe_crops) >= 4 else 1
+        if len(native_scores) < min_native_crops:
+            return 0.0, native_chars, cand_cfg, "", [], [], None, []
+
+        return (
+            statistics.median(native_scores),
+            native_chars,
+            cand_cfg,
+            " ".join(txts),
+            txts,
+            scores,
+            loaded_rec,
+            native_indices,
+        )
+
+    def _auto_detect_and_recognize(
+        self,
+        crops: Sequence[np.ndarray],
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+        default_resolved: ResolvedRapidOCRLanguage,
+        default_ocr: Any,
+        auto_state: AutoLangState,
+        *,
+        native_text_hint: str = "",
+        header_crop_indices: Sequence[int] = (),
+    ) -> tuple[list[str], list[float]]:
+        """Detect OCR script once on the first text-bearing OCR page and recognize all crops.
+
+        Prioritizes header-row crops first so 80%-numeric tables still expose native headers, and
+        reuses already-recognized probe crops + the winning Rec session in Stage 2 so EN/Latin/ZH/JA
+        incurs 0 ms extra recognition overhead and non-v6 avoids duplicate session loading.
+        """
+        probe_engine: Literal["onnx", "torch"] = (
+            "torch" if _wants_torch_gpu(accelerator) else "onnx"
+        )
+        core_cands, extra_cands = list_installed_auto_probe_candidates(
+            lang_dir=config.lang_dir, hint=config.ocr_lang_hint, engine=probe_engine
+        )
+        installed_set = set(core_cands) | set(extra_cands)
+
+        # Signal 0 (0 ms): Embedded PDF Unicode text on hybrid pages reveals non-v6 script directly.
+        if native_text_hint:
+            hinted_script = detect_non_v6_script_from_text(native_text_hint)
+            if hinted_script is not None and hinted_script in installed_set:
+                win_cfg = resolve_rapidocr_config(hinted_script, lang_dir=config.lang_dir)
+                auto_state.resolved = win_cfg
+                auto_state.detected_code = canonical_detected_lang_code(
+                    hinted_script,
+                    hint=config.ocr_lang_hint,
+                    sample_text=native_text_hint,
+                    lang_dir=config.lang_dir,
+                )
+                auto_state.locked = True
+                return self._recognize_crops_with_lang(crops, config, accelerator, win_cfg)
+
+        # Pick up to 16 non-tiny crops with table header rows prioritized first (up to 10 header
+        # crops widest-first), followed by the widest body crops so numeric-heavy financial tables
+        # never crowd out non-Latin column headers.
+        indexed_crops = [
+            (idx, c.shape[1] if c is not None and c.ndim >= 2 else 0) for idx, c in enumerate(crops)
+        ]
+        non_tiny = [item for item in indexed_crops if item[1] >= 12]
+        pool = non_tiny if non_tiny else indexed_crops
+        header_set = set(header_crop_indices)
+        header_pool = sorted(
+            [item for item in pool if item[0] in header_set],
+            key=lambda item: item[1],
+            reverse=True,
+        )
+        body_pool = sorted(
+            [item for item in pool if item[0] not in header_set],
+            key=lambda item: item[1],
+            reverse=True,
+        )
+        selected_headers = header_pool[:_AUTO_PROBE_MAX_HEADER_CROPS]
+        rem_slots = max(0, _AUTO_PROBE_SAMPLE_CROPS - len(selected_headers))
+        selected_body = body_pool[:rem_slots]
+        # If body had fewer crops than rem_slots, top up from any remaining header crops.
+        if len(selected_headers) + len(selected_body) < _AUTO_PROBE_SAMPLE_CROPS:
+            extra_slots = _AUTO_PROBE_SAMPLE_CROPS - (len(selected_headers) + len(selected_body))
+            selected_headers.extend(
+                header_pool[
+                    _AUTO_PROBE_MAX_HEADER_CROPS : _AUTO_PROBE_MAX_HEADER_CROPS + extra_slots
+                ]
+            )
+        probe_indices = [idx for idx, _w in selected_headers] + [idx for idx, _w in selected_body]
+        probing_all = len(probe_indices) == len(crops)
+        probe_crops = list(crops) if probing_all else [crops[idx] for idx in probe_indices]
+        if probing_all:
+            probe_indices = list(range(len(crops)))
+
+        # Step 1: Run default PP-OCRv6 (covers EN + 48 Latin + ZH + ZH_TW + JA in one model).
+        v6_txts, v6_scores = self._recognize_crops_with_lang(
+            probe_crops, config, accelerator, default_resolved, det_ocr=default_ocr
+        )
+        if len(v6_txts) < len(probe_crops):
+            v6_txts = [*v6_txts, *([""] * (len(probe_crops) - len(v6_txts)))]
+        if len(v6_scores) < len(probe_crops):
+            v6_scores = [*v6_scores, *([0.0] * (len(probe_crops) - len(v6_scores)))]
+        v6_alpha_scores = [
+            float(sc)
+            for t, sc in zip(v6_txts, v6_scores, strict=True)
+            if math.isfinite(float(sc)) and sum(ch.isalpha() for ch in t) >= 2
+        ]
+        v6_all_scores = [
+            float(sc) if (t.strip() and math.isfinite(float(sc))) else 0.0
+            for t, sc in zip(v6_txts, v6_scores, strict=True)
+        ]
+        v6_med_alpha = statistics.median(v6_alpha_scores) if v6_alpha_scores else 0.0
+        v6_med_all = statistics.median(v6_all_scores) if v6_all_scores else 0.0
+        v6_low_count = sum(1 for sc in v6_all_scores if sc < _AUTO_LOW_CONF_THRESHOLD)
+        v6_low_ratio = v6_low_count / float(max(1, len(v6_all_scores)))
+        v6_sample_text = " ".join(v6_txts)
+        v6_greek_chars = count_script_chars(v6_sample_text, "el")
+
+        def _finish_with_v6(*, lock: bool) -> tuple[list[str], list[float]]:
+            if lock:
+                auto_state.resolved = default_resolved
+                auto_state.detected_code = canonical_detected_lang_code(
+                    "en",
+                    hint=config.ocr_lang_hint,
+                    sample_text=v6_sample_text,
+                    lang_dir=config.lang_dir,
+                )
+                auto_state.locked = True
+            if probing_all:
+                return v6_txts, v6_scores
+            return _stitch_precomputed_crops(
+                crops,
+                probe_indices,
+                v6_txts,
+                v6_scores,
+                lambda rem: self._recognize_crops_with_lang(
+                    rem, config, accelerator, default_resolved, det_ocr=default_ocr
+                ),
+            )
+
+        # Case A: Pure numeric/date page where v6 cleanly recognized almost every crop — don't
+        # waste probes, and defer locking so a later page with headers can still detect scripts.
+        if (
+            len(v6_alpha_scores) < 2
+            and v6_med_all >= _AUTO_NUMERIC_PAGE_MIN_CONF
+            and v6_low_count <= 1
+        ):
+            return _finish_with_v6(lock=False)
+
+        # Case B: Clear PP-OCRv6 fast path (EN / Latin / ZH / JA) -> 0 ms extra overhead!
+        # Requiring low unrecognized-crop ratio prevents bilingual invoices (e.g. "USB-C" + Hebrew
+        # or Korean) from falsely locking English while dropping non-Latin cells.
+        if (
+            len(v6_alpha_scores) >= 2
+            and v6_med_alpha >= _AUTO_FAST_PATH_MIN_CONF
+            and v6_greek_chars < 3
+            and v6_low_ratio < _AUTO_MAX_FAST_PATH_LOW_RATIO
+        ):
+            return _finish_with_v6(lock=True)
+
+        # Case C: Probe installed non-v6 script models on the crops where v6 scored lowest
+        # (focuses candidate Rec on unrecognized non-Latin text instead of numeric columns!).
+        if not core_cands and not extra_cands:
+            return _finish_with_v6(lock=True)
+
+        ranked_for_cand = sorted(
+            range(len(probe_crops)),
+            key=lambda i: (
+                v6_all_scores[i],
+                -(probe_crops[i].shape[1] if probe_crops[i].ndim >= 2 else 0),
+            ),
+        )
+        cand_indices = ranked_for_cand[:_AUTO_PROBE_CAND_CROPS]
+        cand_orig_indices = [probe_indices[i] for i in cand_indices]
+        cand_probe_crops = [probe_crops[i] for i in cand_indices]
+        v6_cand_scores = [v6_all_scores[i] for i in cand_indices]
+        v6_cand_baseline = statistics.median(v6_cand_scores) if v6_cand_scores else 0.0
+
+        best_code: str | None = None
+        best_score = 0.0
+        best_margin = float("-inf")
+        best_baseline = v6_cand_baseline
+        best_chars = 0
+        best_cfg: ResolvedRapidOCRLanguage | None = None
+        best_text = ""
+        best_txts: list[str] = []
+        best_scores: list[float] = []
+        best_loaded_rec: Any = None
+        short_circuited = False
+
+        def _matched_v6_baseline(native_indices: Sequence[int]) -> float:
+            if not native_indices:
+                return v6_cand_baseline
+            matched = [v6_cand_scores[i] for i in native_indices if 0 <= i < len(v6_cand_scores)]
+            return statistics.median(matched) if matched else v6_cand_baseline
+
+        def _consider_candidate(cand_code: str) -> bool:
+            nonlocal best_code, best_score, best_margin, best_baseline
+            nonlocal best_chars, best_cfg, best_text, best_txts, best_scores, best_loaded_rec
+            score, n_chars, cand_cfg, sample_txt, c_txts, c_scores, loaded_rec, nat_idx = (
+                self._probe_candidate_rec(cand_probe_crops, cand_code, config, accelerator)
+            )
+            cand_baseline = _matched_v6_baseline(nat_idx)
+            margin = score - cand_baseline
+            qualifies = (
+                n_chars >= _AUTO_MIN_NATIVE_CHARS
+                and score >= _AUTO_WINNER_MIN_CONF
+                and margin >= _AUTO_WINNER_MIN_MARGIN
+            )
+            if qualifies and (score, margin) > (best_score, best_margin):
+                best_code = cand_code
+                best_score = score
+                best_margin = margin
+                best_baseline = cand_baseline
+                best_chars = n_chars
+                best_cfg = cand_cfg
+                best_text = sample_txt
+                best_txts = c_txts
+                best_scores = c_scores
+                best_loaded_rec = loaded_rec
+            return (
+                score >= _AUTO_SHORT_CIRCUIT_CONF
+                and n_chars >= 6
+                and margin >= _AUTO_SHORT_CIRCUIT_MARGIN
+            )
+
+        for cand_code in core_cands:
+            if _consider_candidate(cand_code):
+                short_circuited = True
+                break
+
+        if not short_circuited:
+            for cand_code in extra_cands:
+                if _consider_candidate(cand_code):
+                    break
+
+        if (
+            best_code is not None
+            and best_cfg is not None
+            and best_chars >= _AUTO_MIN_NATIVE_CHARS
+            and best_score >= _AUTO_WINNER_MIN_CONF
+            and best_score >= best_baseline + _AUTO_WINNER_MIN_MARGIN
+        ):
+            auto_state.resolved = best_cfg
+            auto_state.detected_code = canonical_detected_lang_code(
+                best_code,
+                hint=config.ocr_lang_hint,
+                sample_text=best_text,
+                lang_dir=config.lang_dir,
+            )
+            auto_state.locked = True
+
+            # Cache winning white-padded recognizer (e.g. Hebrew SVTRv2) so Page 1 & subsequent
+            # pages never pay a second ONNX session load, and stitch precomputed probe crops.
+            if (
+                best_cfg.rec_pad_mode == "white"
+                and isinstance(best_loaded_rec, _WhitePaddedCtcRecognizer)
+                and best_cfg.model_path is not None
+                and best_cfg.keys_path is not None
+            ):
+                eff_threads = self._effective_ort_threads(accelerator)
+                white_key = (
+                    str(best_cfg.model_path),
+                    str(best_cfg.keys_path),
+                    accelerator.resolved_device,
+                    accelerator.gpu_id,
+                    accelerator.onnx_primary_provider,
+                    eff_threads,
+                )
+                self._white_ctc = best_loaded_rec
+                self._white_ctc_key = white_key
+                return _stitch_precomputed_crops(
+                    crops,
+                    cand_orig_indices,
+                    best_txts,
+                    best_scores,
+                    best_loaded_rec.recognize_crops,
+                )
+
+            win_cfg = best_cfg
+            win_rec = best_loaded_rec
+            return _stitch_precomputed_crops(
+                crops,
+                cand_orig_indices,
+                best_txts,
+                best_scores,
+                lambda rem: self._recognize_crops_with_lang(
+                    rem,
+                    config,
+                    accelerator,
+                    win_cfg,
+                    det_ocr=win_rec,
+                ),
+            )
+
+        return _finish_with_v6(lock=True)
+
     def _run_page_ocr(
         self,
         page: PageImage,
@@ -691,26 +1361,47 @@ class OpenCVBackend:
         # callers sharing one OpenCVBackend instance never race inside RapidOCR.__call__.
         with self._lock:
             ocr = self._get_ocr(config, accelerator, resolved)
-            try:
-                res = ocr(rgb_img)
-            except ModuleNotFoundError as exc:
-                if "bidi" in str(exc).lower():
-                    raise ModuleNotFoundError(
-                        "RTL OCR requires the optional dependency 'python-bidi'. "
-                        "Install it with: pip install 'pdf-to-csv-table-extractor[rtl]'"
-                    ) from exc
-                raise
+            if resolved.rec_pad_mode == "white":
+                prev_use_rec = getattr(ocr, "use_rec", True)
+                try:
+                    det_res = ocr(rgb_img, use_det=True, use_cls=False, use_rec=False)
+                finally:
+                    if hasattr(ocr, "use_rec"):
+                        ocr.use_rec = prev_use_rec
+                raw_boxes = getattr(det_res, "boxes", None)
+                if raw_boxes is None or len(raw_boxes) == 0:
+                    return []
+                bgr = cv2.cvtColor(np.asarray(rgb_img), cv2.COLOR_RGB2BGR)
+                boxes_arr = np.asarray(raw_boxes, dtype=np.float32)
+                crops = ocr.crop_text_regions(bgr, boxes_arr)
+                txts, scores = self._recognize_crops_with_lang(crops, config, accelerator, resolved)
+                boxes = raw_boxes
+            else:
+                try:
+                    res = ocr(rgb_img)
+                except ModuleNotFoundError as exc:
+                    if "bidi" in str(exc).lower():
+                        raise ModuleNotFoundError(
+                            "RTL OCR requires the optional dependency 'python-bidi'. "
+                            "Install it with: pip install 'pdf-to-csv-table-extractor[rtl]'"
+                        ) from exc
+                    raise
+                raw_txts = getattr(res, "txts", None)
+                boxes = getattr(res, "boxes", None)
+                raw_scores = getattr(res, "scores", None)
+                if res is None or raw_txts is None or boxes is None or raw_scores is None:
+                    return []
+                txts = [str(t) for t in raw_txts]
+                scores = [float(s) for s in raw_scores]
 
-        txts = getattr(res, "txts", None)
-        boxes = getattr(res, "boxes", None)
-        scores = getattr(res, "scores", None)
-        if res is None or txts is None or boxes is None or scores is None:
+        if not txts or boxes is None or not scores:
             return []
 
+        min_conf = max(0.0, min(1.0, config.min_confidence / 100.0))
         tokens: list[OcrToken] = []
         for text, score, box in zip(txts, scores, boxes, strict=True):
             conf = float(score)
-            if not math.isfinite(conf):
+            if not math.isfinite(conf) or conf < min_conf:
                 continue
             cleaned = clean_cell_text(str(text))
             if not cleaned:
@@ -739,6 +1430,7 @@ class OpenCVBackend:
         bordered_grids: Sequence[DetectedGrid],
         detect_borderless: bool,
         crop_box: tuple[int, int, int, int] | None = None,
+        auto_state: AutoLangState | None = None,
     ) -> list[OcrToken]:
         """Run Adaptive Det + Selective Rec so only table cells are recognized at full resolution.
 
@@ -874,27 +1566,63 @@ class OpenCVBackend:
             if not kept_pairs:
                 return []
 
-            from rapidocr.main import RapidOCRError
-
             bgr = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2BGR)
             crops = ocr.crop_text_regions(
                 bgr, np.array([pair[0] for pair in kept_pairs], dtype=np.float32)
             )
-            try:
-                rec_res = ocr.recognize_txt(crops)
-            except RapidOCRError:
-                return []
-            except ModuleNotFoundError as exc:
-                if "bidi" in str(exc).lower():
-                    raise ModuleNotFoundError(
-                        "RTL OCR requires the optional dependency 'python-bidi'. "
-                        "Install it with: pip install 'pdf-to-csv-table-extractor[rtl]'"
-                    ) from exc
-                raise
+            run_with_lang: ResolvedRapidOCRLanguage | None = None
+            if auto_state is not None and not auto_state.locked:
+                with auto_state.lock:
+                    if not auto_state.locked:
+                        native_hint = " ".join(t.text for t in (page.native_tokens or ()) if t.text)
+                        header_indices = [
+                            idx
+                            for idx, (_wbx, tok) in enumerate(kept_pairs)
+                            if any(
+                                (g.x1 - 6.0) <= tok.cx <= (g.x2 + 6.0)
+                                and g.row_bounds
+                                and (g.row_bounds[0] - 6.0)
+                                <= tok.cy
+                                <= (g.row_bounds[min(2, g.num_rows)] + 6.0)
+                                for g in target_grids
+                            )
+                        ]
+                        txts, scores = self._auto_detect_and_recognize(
+                            crops,
+                            config,
+                            accelerator,
+                            resolved,
+                            ocr,
+                            auto_state,
+                            native_text_hint=native_hint,
+                            header_crop_indices=header_indices,
+                        )
+                    else:
+                        run_with_lang = auto_state.resolved or resolved
+            else:
+                run_with_lang = (
+                    auto_state.resolved
+                    if (auto_state is not None and auto_state.locked and auto_state.resolved)
+                    else resolved
+                )
 
-        txts = getattr(rec_res, "txts", None)
-        scores = getattr(rec_res, "scores", None)
-        if txts is None or scores is None:
+            if run_with_lang is not None:
+                # Only reuse `ocr` as det_ocr when it actually matches `run_with_lang`;
+                # after concurrent auto-detect locks a non-v6 script, `ocr` is still PP-OCRv6 EN.
+                reuse_det_ocr = (
+                    ocr
+                    if (run_with_lang == resolved and run_with_lang.rec_pad_mode != "white")
+                    else None
+                )
+                txts, scores = self._recognize_crops_with_lang(
+                    crops,
+                    config,
+                    accelerator,
+                    run_with_lang,
+                    det_ocr=reuse_det_ocr,
+                )
+
+        if not txts or not scores:
             return []
 
         min_conf = max(0.0, min(1.0, config.min_confidence / 100.0))
@@ -925,6 +1653,8 @@ class OpenCVBackend:
         accelerator: ResolvedAccelerator,
         resolved: ResolvedRapidOCRLanguage | None,
         bordered_grids: list[DetectedGrid],
+        *,
+        auto_state: AutoLangState | None = None,
     ) -> tuple[list[OcrToken], bool]:
         """Acquire page text tokens via native PDF text layer or RapidOCR.
 
@@ -937,6 +1667,13 @@ class OpenCVBackend:
             "_run_page_ocr" in self.__dict__
             or getattr(type(self), "_run_page_ocr", None) is not _DEFAULT_RUN_PAGE_OCR
         )
+
+        def _effective_lang_cfg() -> ResolvedRapidOCRLanguage:
+            if auto_state is not None and auto_state.locked and auto_state.resolved is not None:
+                return auto_state.resolved
+            if resolved is not None:
+                return resolved
+            return resolve_rapidocr_config(config.ocr_lang, lang_dir=config.lang_dir)
 
         def _dispatch_ocr(
             lang_cfg: ResolvedRapidOCRLanguage,
@@ -955,6 +1692,7 @@ class OpenCVBackend:
                 bordered_grids=target_grids,
                 detect_borderless=detect_borderless,
                 crop_box=crop_box,
+                auto_state=auto_state,
             )
 
         if _page_uses_native_text(page, config):
@@ -964,11 +1702,7 @@ class OpenCVBackend:
                     g for g in bordered_grids if _count_populated_grid_cells(g, native_tokens) < 2
                 ]
                 if unpopulated:
-                    lang_cfg = (
-                        resolved
-                        if resolved is not None
-                        else resolve_rapidocr_config(config.ocr_lang, lang_dir=config.lang_dir)
-                    )
+                    lang_cfg = _effective_lang_cfg()
                     if len(unpopulated) < len(bordered_grids):
                         # Mixed page with both populated native table(s) and raster table(s):
                         # OCR strictly the unpopulated raster grid region and preserve native text.
@@ -1002,11 +1736,7 @@ class OpenCVBackend:
                     return ocr_tokens, False
             return native_tokens, True
 
-        lang_cfg = (
-            resolved
-            if resolved is not None
-            else resolve_rapidocr_config(config.ocr_lang, lang_dir=config.lang_dir)
-        )
+        lang_cfg = _effective_lang_cfg()
         crop_box = None
         if not config.borderless_tables and bordered_grids:
             crop_box = _compute_table_union_crop(bordered_grids, page.width, page.height)
@@ -1027,6 +1757,7 @@ class OpenCVBackend:
         *,
         resolved_lang: ResolvedRapidOCRLanguage | None = None,
         is_rtl: bool | None = None,
+        auto_state: AutoLangState | None = None,
     ) -> tuple[list[ExtractedTable], bool]:
         """Extract tables from one page reusing optional pre-resolved language metadata."""
         bordered_grids = detect_bordered_tables(page)
@@ -1034,8 +1765,13 @@ class OpenCVBackend:
         if not bordered_grids and not config.borderless_tables:
             return [], use_native
 
+        effective_auto = (
+            auto_state
+            if auto_state is not None
+            else (AutoLangState() if is_auto_language(config.ocr_lang) else None)
+        )
         tokens, used_native = self._get_page_tokens(
-            page, config, accelerator, resolved_lang, bordered_grids
+            page, config, accelerator, resolved_lang, bordered_grids, auto_state=effective_auto
         )
         if not tokens:
             return [], used_native
@@ -1046,7 +1782,9 @@ class OpenCVBackend:
 
         all_grids.sort(key=lambda g: (g.y1, g.x1))
         min_conf = max(0.0, min(1.0, config.min_confidence / 100.0))
-        if is_rtl is not None:
+        if effective_auto is not None and effective_auto.resolved is not None:
+            rtl_flag = bool(effective_auto.resolved.pack and effective_auto.resolved.pack.rtl)
+        elif is_rtl is not None:
             rtl_flag = is_rtl
         elif resolved_lang is not None:
             rtl_flag = bool(resolved_lang.pack and resolved_lang.pack.rtl)
@@ -1077,6 +1815,7 @@ class OpenCVBackend:
         *,
         resolved_lang: ResolvedRapidOCRLanguage | None = None,
         is_rtl: bool | None = None,
+        auto_state: AutoLangState | None = None,
     ) -> tuple[list[ExtractedTable], bool]:
         """Extract tables from one page and report whether native PDF text was used."""
         return self._extract_with_context(
@@ -1085,6 +1824,7 @@ class OpenCVBackend:
             accelerator,
             resolved_lang=resolved_lang,
             is_rtl=is_rtl,
+            auto_state=auto_state,
         )
 
     def extract(
@@ -1148,6 +1888,7 @@ class OpenCVBackend:
         preprocess: bool = False,
         keep_debug_images: bool = False,
         resolved_lang: ResolvedRapidOCRLanguage | None = None,
+        auto_state: AutoLangState | None = None,
     ) -> list[tuple[int, int, list[ExtractedTable], bool, PageImage | None]]:
         """Stream pages through a bounded multi-threaded worker window in exact input order.
 
@@ -1208,10 +1949,16 @@ class OpenCVBackend:
             if lang_cfg is not None
             else is_rtl_language(config.ocr_lang, lang_dir=config.lang_dir)
         )
+        effective_auto = (
+            auto_state
+            if auto_state is not None
+            else (AutoLangState() if is_auto_language(config.ocr_lang) else None)
+        )
         use_direct_context = (
             "extract_with_metadata" not in self.__dict__
             and getattr(type(self), "extract_with_metadata", None) is _DEFAULT_EXTRACT_WITH_METADATA
         )
+        ctx_accepts_auto = _accepts_kwarg(self._extract_with_context, "auto_state")
 
         if num_workers <= 1:
             results: list[tuple[int, int, list[ExtractedTable], bool, PageImage | None]] = []
@@ -1228,9 +1975,23 @@ class OpenCVBackend:
                     else page
                 )
                 if use_direct_context:
-                    tables, used_native = self._extract_with_context(
-                        work_page, config, accelerator, resolved_lang=lang_cfg, is_rtl=rtl_flag
-                    )
+                    if ctx_accepts_auto:
+                        tables, used_native = self._extract_with_context(
+                            work_page,
+                            config,
+                            accelerator,
+                            resolved_lang=lang_cfg,
+                            is_rtl=rtl_flag,
+                            auto_state=effective_auto,
+                        )
+                    else:
+                        tables, used_native = self._extract_with_context(
+                            work_page,
+                            config,
+                            accelerator,
+                            resolved_lang=lang_cfg,
+                            is_rtl=rtl_flag,
+                        )
                 else:
                     tables, used_native = self.extract_with_metadata(work_page, config, accelerator)
                 results.append(
@@ -1270,9 +2031,23 @@ class OpenCVBackend:
                     else page
                 )
                 if use_direct_context:
-                    tables, used_native = worker._extract_with_context(
-                        work_page, config, accelerator, resolved_lang=lang_cfg, is_rtl=rtl_flag
-                    )
+                    if ctx_accepts_auto:
+                        tables, used_native = worker._extract_with_context(
+                            work_page,
+                            config,
+                            accelerator,
+                            resolved_lang=lang_cfg,
+                            is_rtl=rtl_flag,
+                            auto_state=effective_auto,
+                        )
+                    else:
+                        tables, used_native = worker._extract_with_context(
+                            work_page,
+                            config,
+                            accelerator,
+                            resolved_lang=lang_cfg,
+                            is_rtl=rtl_flag,
+                        )
                 else:
                     tables, used_native = worker.extract_with_metadata(
                         work_page, config, accelerator

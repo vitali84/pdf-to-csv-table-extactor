@@ -133,7 +133,7 @@ def build_manifest(
 ) -> dict[str, Any]:
     """Create a JSON-serializable extraction manifest."""
     name_map = csv_filenames or {}
-    return {
+    payload: dict[str, Any] = {
         "source_pdf": str(result.source_pdf),
         "backend": result.backend,
         "resolved_device": result.resolved_device,
@@ -150,6 +150,9 @@ def build_manifest(
         "warnings": list(result.warnings),
         "debug_images": [str(p) for p in result.debug_images],
     }
+    if result.detected_ocr_lang is not None:
+        payload["detected_ocr_lang"] = result.detected_ocr_lang
+    return payload
 
 
 def export_result(
