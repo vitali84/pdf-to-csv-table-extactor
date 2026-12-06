@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from dataclasses import replace
+from itertools import islice
 from pathlib import Path
+
+from PIL import Image
 
 from pdf_table_extractor.backends import TableExtractionBackend, get_backend
 from pdf_table_extractor.backends.opencv_backend import (
@@ -12,7 +16,8 @@ from pdf_table_extractor.backends.opencv_backend import (
     _accepts_kwarg,
     _resolve_page_workers,
 )
-from pdf_table_extractor.debug_viz import save_debug_overlays
+from pdf_table_extractor.debug_viz import render_debug_overlay
+from pdf_table_extractor.exporter import _safe_export_stem
 from pdf_table_extractor.hardware import resolve_accelerator
 from pdf_table_extractor.languages import (
     ResolvedRapidOCRLanguage,
@@ -21,16 +26,58 @@ from pdf_table_extractor.languages import (
     resolve_rapidocr_config,
 )
 from pdf_table_extractor.models import (
+    DebugImageFormat,
     ExtractedTable,
     ExtractionConfig,
     ExtractionResult,
     PageImage,
+    TableGroup,
 )
 from pdf_table_extractor.pdf_loader import InputSource, open_input_pages
 from pdf_table_extractor.preprocess import preprocess_page
-from pdf_table_extractor.schema import group_tables
+from pdf_table_extractor.schema import _IncrementalTableGrouper, group_tables
 
 ProgressCallback = Callable[[int, int, str], None]
+
+_MAX_AUTO_DIGITAL_WORKERS = 4
+
+
+def _write_debug_overlay_page(
+    page: PageImage,
+    page_tables: list[ExtractedTable],
+    table_to_group: dict[tuple[int, int, int], int],
+    groups_by_id: dict[int, TableGroup],
+    debug_dir: Path,
+    stem: str,
+    *,
+    image_format: DebugImageFormat,
+    max_width: int | None,
+) -> Path:
+    """Render, optionally resize, and immediately write one page's debug overlay to disk."""
+    annotated = render_debug_overlay(page, page_tables, table_to_group, groups_by_id)
+    if max_width is not None and annotated.width > max_width:
+        scale = max_width / float(annotated.width)
+        new_h = max(1, round(annotated.height * scale))
+        annotated = annotated.resize((max_width, new_h), Image.Resampling.LANCZOS)
+    ext = "jpg" if image_format == "jpeg" else "png"
+    out_path = debug_dir / f"{stem}_page_{page.page_number:03d}_img_{page.image_index}.{ext}"
+    if image_format == "jpeg":
+        annotated.save(out_path, format="JPEG", quality=82, optimize=True)
+    else:
+        annotated.save(out_path, format="PNG")
+    return out_path
+
+
+def _sort_page_tables_for_grouping(tables: list[ExtractedTable]) -> list[ExtractedTable]:
+    if len(tables) <= 1:
+        return tables
+    return sorted(
+        tables,
+        key=lambda t: (
+            t.bbox.y1 if t.bbox else float(t.table_index_on_page),
+            t.table_index_on_page,
+        ),
+    )
 
 
 def extract_tables(
@@ -69,7 +116,30 @@ def extract_tables(
     active_backend = backend if backend is not None else get_backend(cfg.backend)
 
     keep_debug_images = cfg.debug_dir is not None
-    processed_images: list[PageImage] = []
+    debug_dir_path = Path(cfg.debug_dir) if cfg.debug_dir is not None else None
+    if debug_dir_path is not None:
+        debug_dir_path.mkdir(parents=True, exist_ok=True)
+
+    # Pure-digital 200-DPI grayscale + no_smoothpath fast path: strictly gated on OpenCVBackend,
+    # default 250 DPI, non-OCR text_source, and non-debug runs (each page is further verified for
+    # native text & no large raster image before rendering, with lazy 250-DPI RGB fallback if OCR
+    # ever triggers). Custom TableExtractionBackend implementations always receive 250-DPI RGB.
+    use_digital_fast_path = (
+        isinstance(active_backend, OpenCVBackend)
+        and cfg.text_source in ("auto", "native")
+        and cfg.debug_dir is None
+        and cfg.dpi == 250
+        and not cfg.denoise
+    )
+
+    stream_debug = keep_debug_images and cfg.merge in ("schema", "none")
+    stream_grouper: _IncrementalTableGrouper | None = (
+        _IncrementalTableGrouper(cfg) if stream_debug else None
+    )
+    deferred_debug_pages: list[tuple[PageImage, list[ExtractedTable]]] = []
+    debug_images: list[Path] = []
+    debug_pages_emitted = 0
+
     processed_page_set: set[int] = set()
     raw_tables: list[ExtractedTable] = []
     native_text_pages = 0
@@ -86,11 +156,13 @@ def extract_tables(
         max_pages=cfg.max_pages,
         max_page_pixels=cfg.max_page_pixels,
         max_total_pixels=cfg.max_total_pixels,
+        digital_fast_path=use_digital_fast_path,
     ) as opened:
         total_pages = opened.total_pages
         source_path = opened.source_path
         selected_count = opened.selected_count
         total_steps = max(1, selected_count)
+        debug_stem = _safe_export_stem(debug_stem_override, source_path)
 
         ocr_candidate_count = (
             0
@@ -117,17 +189,77 @@ def extract_tables(
                 else is_rtl_language(cfg.ocr_lang, lang_dir=cfg.lang_dir)
             )
 
-        use_parallel_batch = (
-            isinstance(active_backend, OpenCVBackend)
-            and _resolve_page_workers(
+        resolved_workers = (
+            _resolve_page_workers(
                 cfg,
                 accelerator,
                 selected_count,
                 ocr_candidate_count,
                 may_fallback_ocr=(cfg.text_source in ("auto", "ocr")),
             )
-            > 1
+            if isinstance(active_backend, OpenCVBackend)
+            else 1
         )
+        # On pure-digital multi-page PDFs, >4 auto workers saturate the serial PDFium producer
+        # while multiplying peak in-flight bitmap RAM; keep explicit user workers untouched.
+        if (
+            cfg.workers == 0
+            and ocr_candidate_count == 0
+            and resolved_workers > _MAX_AUTO_DIGITAL_WORKERS
+        ):
+            eff_workers = _MAX_AUTO_DIGITAL_WORKERS
+            stream_cfg = replace(cfg, workers=eff_workers)
+        else:
+            eff_workers = resolved_workers
+            stream_cfg = cfg
+
+        use_parallel_batch = isinstance(active_backend, OpenCVBackend) and eff_workers > 1
+
+        def _want_more_debug() -> bool:
+            if not keep_debug_images:
+                return False
+            if cfg.max_debug_pages is None:
+                return True
+            return debug_pages_emitted < cfg.max_debug_pages
+
+        def _record_page_result(
+            page_number: int,
+            image_index: int,
+            page_tables: list[ExtractedTable],
+            used_native: bool | None,
+            kept_page: PageImage | None,
+        ) -> None:
+            nonlocal native_text_pages, ocr_pages, ocr_tables_count, debug_pages_emitted
+            processed_page_set.add(page_number)
+            if used_native is True:
+                native_text_pages += 1
+            elif used_native is False:
+                ocr_pages += 1
+                ocr_tables_count += len(page_tables)
+            for tbl_idx, tbl in enumerate(page_tables, start=1):
+                tbl.page_number = page_number
+                tbl.image_index = image_index
+                tbl.table_index_on_page = tbl_idx
+                raw_tables.append(tbl)
+            if stream_grouper is not None:
+                for tbl in _sort_page_tables_for_grouping(page_tables):
+                    stream_grouper.add_table(tbl)
+            if kept_page is not None and debug_dir_path is not None and _want_more_debug():
+                debug_pages_emitted += 1
+                if stream_grouper is not None:
+                    out_p = _write_debug_overlay_page(
+                        kept_page,
+                        page_tables,
+                        stream_grouper.table_to_group,
+                        stream_grouper.groups_by_id,
+                        debug_dir_path,
+                        debug_stem,
+                        image_format=cfg.debug_image_format,
+                        max_width=cfg.debug_max_width,
+                    )
+                    debug_images.append(out_p)
+                else:
+                    deferred_debug_pages.append((kept_page, list(page_tables)))
 
         if use_parallel_batch and isinstance(active_backend, OpenCVBackend):
             pages_iter = iter(opened.pages)
@@ -155,9 +287,6 @@ def extract_tables(
                             f"Page {next_page.page_number} (image {next_page.image_index + 1})",
                         )
                     prepared = preprocess_page(next_page, deskew=cfg.deskew, denoise=cfg.denoise)
-                    processed_page_set.add(prepared.page_number)
-                    if keep_debug_images:
-                        processed_images.append(prepared)
                     if meta_accepts_auto:
                         page_tables, used_native = active_backend.extract_with_metadata(
                             prepared,
@@ -175,16 +304,13 @@ def extract_tables(
                             resolved_lang=resolved_lang,
                             is_rtl=is_rtl,
                         )
-                    if used_native:
-                        native_text_pages += 1
-                    else:
-                        ocr_pages += 1
-                        ocr_tables_count += len(page_tables)
-                    for tbl_idx, tbl in enumerate(page_tables, start=1):
-                        tbl.page_number = prepared.page_number
-                        tbl.image_index = prepared.image_index
-                        tbl.table_index_on_page = tbl_idx
-                        raw_tables.append(tbl)
+                    _record_page_result(
+                        prepared.page_number,
+                        prepared.image_index,
+                        page_tables,
+                        used_native,
+                        prepared if _want_more_debug() else None,
+                    )
                     del next_page, prepared
                 if auto_state.locked and auto_state.resolved is not None:
                     resolved_lang = auto_state.resolved
@@ -192,58 +318,137 @@ def extract_tables(
             remaining_total = max(0, selected_count - prefetched_count)
             if not prefetched_exhausted:
 
-                def _offset_progress(cur: int, tot: int, lbl: str) -> None:
-                    if on_progress is not None:
-                        on_progress(
-                            prefetched_count + cur,
-                            max(total_steps, prefetched_count + tot),
-                            lbl,
-                        )
+                def _run_stream_batch(
+                    batch_iter: Iterator[PageImage],
+                    *,
+                    batch_total: int | None,
+                    progress_offset: int,
+                    batch_keep_debug: bool,
+                ) -> list[tuple[int, int, list[ExtractedTable], bool, PageImage | None]]:
+                    def _offset_progress(cur: int, tot: int, lbl: str) -> None:
+                        if on_progress is not None:
+                            on_progress(
+                                progress_offset + cur,
+                                max(total_steps, progress_offset + tot),
+                                lbl,
+                            )
 
-                stream_total_pages: int | None = (
-                    None
-                    if cfg.pdf_mode == "embedded"
-                    else (remaining_total if prefetched_count > 0 else selected_count)
-                )
-                if auto_state is not None and stream_accepts_auto:
-                    batch_results = active_backend.extract_pages_streaming(
-                        pages_iter,
-                        cfg,
+                    if auto_state is not None and stream_accepts_auto:
+                        return active_backend.extract_pages_streaming(
+                            batch_iter,
+                            stream_cfg,
+                            accelerator,
+                            total_pages=batch_total,
+                            estimated_ocr_pages=max(0, ocr_candidate_count - ocr_pages),
+                            on_progress=_offset_progress if on_progress is not None else None,
+                            preprocess=True,
+                            keep_debug_images=batch_keep_debug,
+                            resolved_lang=resolved_lang,
+                            auto_state=auto_state,
+                        )
+                    return active_backend.extract_pages_streaming(
+                        batch_iter,
+                        stream_cfg,
                         accelerator,
-                        total_pages=stream_total_pages,
+                        total_pages=batch_total,
                         estimated_ocr_pages=max(0, ocr_candidate_count - ocr_pages),
                         on_progress=_offset_progress if on_progress is not None else None,
                         preprocess=True,
-                        keep_debug_images=keep_debug_images,
+                        keep_debug_images=batch_keep_debug,
                         resolved_lang=resolved_lang,
-                        auto_state=auto_state,
                     )
+
+                if not keep_debug_images or not _want_more_debug():
+                    stream_total_pages: int | None = (
+                        None
+                        if cfg.pdf_mode == "embedded"
+                        else (remaining_total if prefetched_count > 0 else selected_count)
+                    )
+                    batch_results = _run_stream_batch(
+                        pages_iter,
+                        batch_total=stream_total_pages,
+                        progress_offset=prefetched_count,
+                        batch_keep_debug=False,
+                    )
+                    for (
+                        page_number,
+                        image_index,
+                        page_tables,
+                        used_native,
+                        kept_page,
+                    ) in batch_results:
+                        _record_page_result(
+                            page_number, image_index, page_tables, used_native, kept_page
+                        )
                 else:
-                    batch_results = active_backend.extract_pages_streaming(
-                        pages_iter,
-                        cfg,
-                        accelerator,
-                        total_pages=stream_total_pages,
-                        estimated_ocr_pages=max(0, ocr_candidate_count - ocr_pages),
-                        on_progress=_offset_progress if on_progress is not None else None,
-                        preprocess=True,
-                        keep_debug_images=keep_debug_images,
-                        resolved_lang=resolved_lang,
-                    )
-                for page_number, image_index, page_tables, used_native, kept_page in batch_results:
-                    processed_page_set.add(page_number)
-                    if keep_debug_images and kept_page is not None:
-                        processed_images.append(kept_page)
-                    if used_native:
-                        native_text_pages += 1
-                    else:
-                        ocr_pages += 1
-                        ocr_tables_count += len(page_tables)
-                    for tbl_idx, tbl in enumerate(page_tables, start=1):
-                        tbl.page_number = page_number
-                        tbl.image_index = image_index
-                        tbl.table_index_on_page = tbl_idx
-                        raw_tables.append(tbl)
+                    # Stream debug overlays in bounded windows so at most `window` bitmaps are ever
+                    # retained simultaneously; once `max_debug_pages` is satisfied, process all
+                    # remaining pages in one pass with `keep_debug_images=False`.
+                    progress_cursor = prefetched_count
+                    debug_window = max(4, eff_workers)
+                    while _want_more_debug():
+                        rem_debug = (
+                            debug_window
+                            if cfg.max_debug_pages is None
+                            else min(debug_window, cfg.max_debug_pages - debug_pages_emitted)
+                        )
+                        if rem_debug <= 0:
+                            break
+                        chunk_total = (
+                            rem_debug
+                            if cfg.pdf_mode == "embedded"
+                            else min(rem_debug, max(0, selected_count - progress_cursor))
+                        )
+                        chunk_results = _run_stream_batch(
+                            islice(pages_iter, rem_debug),
+                            batch_total=chunk_total,
+                            progress_offset=progress_cursor,
+                            batch_keep_debug=True,
+                        )
+                        if not chunk_results:
+                            break
+                        progress_cursor += len(chunk_results)
+                        for (
+                            page_number,
+                            image_index,
+                            page_tables,
+                            used_native,
+                            kept_page,
+                        ) in chunk_results:
+                            _record_page_result(
+                                page_number, image_index, page_tables, used_native, kept_page
+                            )
+                        chunk_len = len(chunk_results)
+                        del chunk_results
+                        if chunk_len < rem_debug:
+                            break
+                        if len(processed_page_set) >= selected_count and cfg.pdf_mode != "embedded":
+                            break
+
+                    # Drain any remaining pages past `max_debug_pages` without keeping bitmaps.
+                    if not _want_more_debug():
+                        rem_tail = (
+                            None
+                            if cfg.pdf_mode == "embedded"
+                            else max(0, selected_count - progress_cursor)
+                        )
+                        if rem_tail is None or rem_tail > 0:
+                            tail_results = _run_stream_batch(
+                                pages_iter,
+                                batch_total=rem_tail,
+                                progress_offset=progress_cursor,
+                                batch_keep_debug=False,
+                            )
+                            for (
+                                page_number,
+                                image_index,
+                                page_tables,
+                                used_native,
+                                kept_page,
+                            ) in tail_results:
+                                _record_page_result(
+                                    page_number, image_index, page_tables, used_native, kept_page
+                                )
         else:
             seq_meta_accepts_auto = isinstance(active_backend, OpenCVBackend) and _accepts_kwarg(
                 active_backend.extract_with_metadata, "auto_state"
@@ -256,9 +461,6 @@ def extract_tables(
                         f"Page {page.page_number} (image {page.image_index + 1})",
                     )
                 prepared = preprocess_page(page, deskew=cfg.deskew, denoise=cfg.denoise)
-                processed_page_set.add(prepared.page_number)
-                if keep_debug_images:
-                    processed_images.append(prepared)
 
                 if isinstance(active_backend, OpenCVBackend):
                     eff_resolved = (
@@ -288,19 +490,26 @@ def extract_tables(
                             resolved_lang=eff_resolved,
                             is_rtl=eff_rtl,
                         )
-                    if used_native:
-                        native_text_pages += 1
-                    else:
-                        ocr_pages += 1
-                        ocr_tables_count += len(page_tables)
                 else:
                     page_tables = active_backend.extract(prepared, cfg, accelerator)
+                    used_native_flag: bool | None = None
+                    _record_page_result(
+                        prepared.page_number,
+                        prepared.image_index,
+                        page_tables,
+                        used_native_flag,
+                        prepared if _want_more_debug() else None,
+                    )
+                    del page, prepared
+                    continue
 
-                for tbl_idx, tbl in enumerate(page_tables, start=1):
-                    tbl.page_number = prepared.page_number
-                    tbl.image_index = prepared.image_index
-                    tbl.table_index_on_page = tbl_idx
-                    raw_tables.append(tbl)
+                _record_page_result(
+                    prepared.page_number,
+                    prepared.image_index,
+                    page_tables,
+                    used_native,
+                    prepared if _want_more_debug() else None,
+                )
                 del page, prepared
         warnings.extend(opened.warnings)
 
@@ -314,19 +523,27 @@ def extract_tables(
     if auto_state is not None and ocr_tables_count > 0:
         detected_ocr_lang = auto_state.detected_code or "en"
 
-    groups, table_to_group = group_tables(raw_tables, cfg)
-
-    debug_images: list[Path] = []
-    if cfg.debug_dir is not None:
-        debug_images = save_debug_overlays(
-            source_path,
-            processed_images,
-            raw_tables,
-            table_to_group,
-            groups,
-            Path(cfg.debug_dir),
-            stem_override=debug_stem_override,
-        )
+    if stream_grouper is not None:
+        groups = stream_grouper.groups
+        table_to_group = stream_grouper.table_to_group
+    else:
+        groups, table_to_group = group_tables(raw_tables, cfg)
+        if debug_dir_path is not None and deferred_debug_pages:
+            groups_by_id = {g.group_id: g for g in groups}
+            for kept_page, page_tables in deferred_debug_pages:
+                debug_images.append(
+                    _write_debug_overlay_page(
+                        kept_page,
+                        page_tables,
+                        table_to_group,
+                        groups_by_id,
+                        debug_dir_path,
+                        debug_stem,
+                        image_format=cfg.debug_image_format,
+                        max_width=cfg.debug_max_width,
+                    )
+                )
+            deferred_debug_pages.clear()
 
     processed_page_nums = sorted(processed_page_set)
     return ExtractionResult(

@@ -155,19 +155,26 @@ def normalize_header_text(value: str) -> str:
     """Normalize a column header (Unicode-safe) for robust fuzzy comparison."""
     folded = unicodedata.normalize("NFKC", value).casefold()
     cleaned = _NON_WORD_RE.sub(" ", folded).replace("_", " ").strip()
-    return re.sub(r"\s+", " ", cleaned)
+    return _WS_RUN_RE.sub(" ", cleaned)
 
 
-def infer_column_types(rows: list[list[str]], num_cols: int) -> tuple[ColumnType, ...]:
-    """Infer the dominant semantic type of each column across data rows."""
-    result: list[ColumnType] = []
-    for col_idx in range(num_cols):
-        counts: Counter[ColumnType] = Counter()
-        for row in rows:
-            cell = row[col_idx] if col_idx < len(row) else ""
+def _count_column_types(rows: list[list[str]], num_cols: int) -> list[Counter[ColumnType]]:
+    """Tally non-empty cell semantic types per column across `rows`."""
+    col_counts: list[Counter[ColumnType]] = [Counter() for _ in range(num_cols)]
+    for row in rows:
+        row_len = len(row)
+        for col_idx in range(num_cols):
+            cell = row[col_idx] if col_idx < row_len else ""
             ctype = classify_cell(cell)
             if ctype != "empty":
-                counts[ctype] += 1
+                col_counts[col_idx][ctype] += 1
+    return col_counts
+
+
+def _counts_to_column_types(col_counts: list[Counter[ColumnType]]) -> tuple[ColumnType, ...]:
+    """Resolve dominant column types from pre-tallied per-column Counters."""
+    result: list[ColumnType] = []
+    for counts in col_counts:
         if not counts:
             result.append("empty")
             continue
@@ -180,6 +187,30 @@ def infer_column_types(rows: list[list[str]], num_cols: int) -> tuple[ColumnType
         else:
             result.append("mixed")
     return tuple(result)
+
+
+def _add_row_to_column_counts(
+    col_counts: list[Counter[ColumnType]],
+    row: list[str],
+    row_types: list[ColumnType] | None = None,
+) -> None:
+    """Incrementally merge one row's cell classifications into `col_counts` in place."""
+    if row_types is not None:
+        for col_idx, ctype in enumerate(row_types):
+            if col_idx < len(col_counts) and ctype != "empty":
+                col_counts[col_idx][ctype] += 1
+        return
+    row_len = len(row)
+    for col_idx, counts in enumerate(col_counts):
+        cell = row[col_idx] if col_idx < row_len else ""
+        ctype = classify_cell(cell)
+        if ctype != "empty":
+            counts[ctype] += 1
+
+
+def infer_column_types(rows: list[list[str]], num_cols: int) -> tuple[ColumnType, ...]:
+    """Infer the dominant semantic type of each column across data rows."""
+    return _counts_to_column_types(_count_column_types(rows, num_cols))
 
 
 def normalize_table_grid(
@@ -246,10 +277,15 @@ def normalize_table_grid(
     return pruned_rows, pruned_spans, pruned_merges
 
 
-def _row_has_data_values(row: list[str], body_types: tuple[ColumnType, ...]) -> bool:
+def _row_has_data_values(
+    row: list[str],
+    body_types: tuple[ColumnType, ...],
+    *,
+    row_types: list[ColumnType] | None = None,
+) -> bool:
     """Return True if `row` contains concrete non-header data values (dates/currencies/numbers)."""
-    for cell, btype in zip(row, body_types, strict=False):
-        ftype = classify_cell(cell)
+    types = row_types if row_types is not None else [classify_cell(c) for c in row]
+    for cell, ftype, btype in zip(row, types, body_types, strict=False):
         if ftype in ("date", "currency"):
             return True
         if ftype == "numeric" and not (
@@ -344,6 +380,10 @@ def _has_stacked_header_structure(
 def flatten_stacked_headers(
     rows: list[list[str]],
     merges: list[tuple[int, int, int]],
+    *,
+    body_types: tuple[ColumnType, ...] | None = None,
+    r0_types: list[ColumnType] | None = None,
+    r1_types: list[ColumnType] | None = None,
 ) -> tuple[list[list[str]], bool]:
     """Combine a 2-row stacked / spanning header into a single clean header row when detected."""
     if len(rows) < 3 or len(rows[0]) < 2:
@@ -351,9 +391,11 @@ def flatten_stacked_headers(
 
     r0, r1, body = rows[0], rows[1], rows[2:]
     num_cols = len(r0)
-    body_types = infer_column_types(body, num_cols)
+    eff_body_types = body_types if body_types is not None else infer_column_types(body, num_cols)
 
-    if _row_has_data_values(r0, body_types) or _row_has_data_values(r1, body_types):
+    if _row_has_data_values(r0, eff_body_types, row_types=r0_types) or _row_has_data_values(
+        r1, eff_body_types, row_types=r1_types
+    ):
         return rows, False
 
     n0 = tuple(normalize_header_text(c) for c in r0)
@@ -365,7 +407,7 @@ def flatten_stacked_headers(
     if not has_row0_merges:
         if not has_gaps_or_units:
             return rows, False
-        if not any(t in ("numeric", "currency", "date") for t in body_types):
+        if not any(t in ("numeric", "currency", "date") for t in eff_body_types):
             return rows, False
 
     merged_header = _combine_two_header_rows(r0, r1, merges)
@@ -382,7 +424,12 @@ class HeaderAssessment:
     keyword_hits: int
 
 
-def score_header(rows: list[list[str]]) -> HeaderAssessment:
+def score_header(
+    rows: list[list[str]],
+    *,
+    body_types: tuple[ColumnType, ...] | None = None,
+    first_types: list[ColumnType] | None = None,
+) -> HeaderAssessment:
     """Heuristically score whether Row 0 is a column header row vs. a data row."""
     if len(rows) < 2:
         return HeaderAssessment(False, 0, 0, 0)
@@ -394,13 +441,17 @@ def score_header(rows: list[list[str]]) -> HeaderAssessment:
     if not non_empty_first:
         return HeaderAssessment(False, 0, 0, 0)
 
-    body_types = infer_column_types(body_rows, num_cols)
-    first_types = [classify_cell(c) for c in first_row]
+    eff_body_types = (
+        body_types if body_types is not None else infer_column_types(body_rows, num_cols)
+    )
+    eff_first_types = (
+        first_types if first_types is not None else [classify_cell(c) for c in first_row]
+    )
 
     # Check whether Row 0 contains clear non-header data (dates, currencies, non-year numbers).
     data_like_in_first = 0
     contrast_cols = 0
-    for cell, ftype, btype in zip(first_row, first_types, body_types, strict=False):
+    for cell, ftype, btype in zip(first_row, eff_first_types, eff_body_types, strict=False):
         if ftype == "empty":
             continue
         if ftype in ("date", "currency"):
@@ -481,24 +532,71 @@ def headers_match(
     min_col_threshold: float = 0.65,
 ) -> bool:
     """Fuzzy-compare two normalized header tuples (tolerating minor OCR typos)."""
-    if len(headers_a) != len(headers_b) or not headers_a:
+    n = len(headers_a)
+    if n != len(headers_b) or n == 0:
         return False
 
-    scores: list[float] = []
-    for col_a, col_b in zip(headers_a, headers_b, strict=True):
+    score_sum = 0.0
+    min_total = mean_threshold * n - 1e-12
+    for idx, (col_a, col_b) in enumerate(zip(headers_a, headers_b, strict=True)):
         if not col_a and not col_b:
-            scores.append(1.0)
+            sc = 1.0
         elif not col_a or not col_b:
-            scores.append(0.0)
+            sc = 0.0
         elif col_a == col_b:
-            scores.append(1.0)
+            sc = 1.0
         else:
             ratio = fuzz.ratio(col_a, col_b) / 100.0
-            token_ratio = fuzz.token_sort_ratio(col_a, col_b) / 100.0
-            scores.append(max(ratio, token_ratio))
+            if ratio >= 1.0:
+                sc = 1.0
+            else:
+                token_ratio = fuzz.token_sort_ratio(col_a, col_b) / 100.0
+                sc = ratio if ratio >= token_ratio else token_ratio
+        if sc < min_col_threshold:
+            return False
+        score_sum += sc
+        if (score_sum + (n - idx - 1)) < min_total:
+            return False
 
-    mean_score = sum(scores) / len(scores)
-    return min(scores) >= min_col_threshold and mean_score >= mean_threshold
+    return (score_sum / n) >= mean_threshold
+
+
+def _raw_row_matches_headers(
+    norm_headers: tuple[str, ...],
+    raw_row: list[str],
+    *,
+    mean_threshold: float = 0.85,
+    min_col_threshold: float = 0.65,
+) -> bool:
+    """Short-circuiting fuzzy header comparison with lazy per-column normalization."""
+    n = len(norm_headers)
+    if n != len(raw_row) or n == 0:
+        return False
+
+    score_sum = 0.0
+    min_total = mean_threshold * n - 1e-12
+    for idx, (col_a, raw_b) in enumerate(zip(norm_headers, raw_row, strict=True)):
+        col_b = normalize_header_text(raw_b)
+        if not col_a and not col_b:
+            sc = 1.0
+        elif not col_a or not col_b:
+            sc = 0.0
+        elif col_a == col_b:
+            sc = 1.0
+        else:
+            ratio = fuzz.ratio(col_a, col_b) / 100.0
+            if ratio >= 1.0:
+                sc = 1.0
+            else:
+                token_ratio = fuzz.token_sort_ratio(col_a, col_b) / 100.0
+                sc = ratio if ratio >= token_ratio else token_ratio
+        if sc < min_col_threshold:
+            return False
+        score_sum += sc
+        if (score_sum + (n - idx - 1)) < min_total:
+            return False
+
+    return (score_sum / n) >= mean_threshold
 
 
 def column_x_iou(
@@ -546,13 +644,14 @@ def _strip_repeated_interior_headers(
         return rows, False
     kept: list[list[str]] = []
     removed_any = False
+    mean_thr = config.header_similarity
+    min_col_thr = config.min_column_similarity
     for row in rows:
-        row_norm = tuple(normalize_header_text(c) for c in row)
-        if headers_match(
+        if _raw_row_matches_headers(
             norm_headers,
-            row_norm,
-            mean_threshold=config.header_similarity,
-            min_col_threshold=config.min_column_similarity,
+            row,
+            mean_threshold=mean_thr,
+            min_col_threshold=min_col_thr,
         ):
             removed_any = True
             continue
@@ -592,6 +691,8 @@ def _make_schema(
     x_spans: tuple[tuple[float, float], ...] | None,
     has_header: bool,
     title: str | None = None,
+    *,
+    column_types: tuple[ColumnType, ...] | None = None,
 ) -> TableSchema:
     num_cols = len(rows[0])
     if has_header:
@@ -603,7 +704,11 @@ def _make_schema(
         norm_headers = raw_headers
         body = rows
 
-    col_types = infer_column_types(body if body else rows, num_cols)
+    col_types = (
+        column_types
+        if column_types is not None
+        else infer_column_types(body if body else rows, num_cols)
+    )
     return TableSchema(
         has_header=has_header,
         headers=raw_headers,
@@ -669,10 +774,13 @@ def _find_continuation_group(
     config: ExtractionConfig,
     *,
     require_geometry: bool = False,
+    candidate_types: tuple[ColumnType, ...] | None = None,
 ) -> TableGroup | None:
     """Find the most recent open TableGroup that this headerless table continues."""
     num_cols = len(rows[0])
-    candidate_types = infer_column_types(rows, num_cols)
+    eff_candidate_types = (
+        candidate_types if candidate_types is not None else infer_column_types(rows, num_cols)
+    )
     best_group: TableGroup | None = None
     best_score = -1.0
     min_iou = (
@@ -688,7 +796,7 @@ def _find_continuation_group(
         if page_number < last_page or (page_number - last_page) > 1:
             continue
 
-        if not _column_types_compatible(group.schema.column_types, candidate_types):
+        if not _column_types_compatible(group.schema.column_types, eff_candidate_types):
             continue
 
         if group.schema.column_x_spans is not None and x_spans is not None:
@@ -754,6 +862,220 @@ def _match_repeated_header_group(
     return None
 
 
+class _IncrementalTableGrouper:
+    """Online page-ordered table grouper for `merge in ('schema', 'none')`.
+
+    Classifies each cell at most once per table (reusing column type tallies across stacked-header
+    flattening, header scoring, continuation matching, and schema creation) and supports streaming
+    debug-overlay rendering immediately after each page completes.
+    """
+
+    def __init__(self, config: ExtractionConfig) -> None:
+        self.config = config
+        self.groups: list[TableGroup] = []
+        self.groups_by_id: dict[int, TableGroup] = {}
+        self.used_slugs: set[str] = set()
+        self.table_to_group: dict[tuple[int, int, int], int] = {}
+
+    def add_table(self, table: ExtractedTable) -> int | None:
+        raw_rows, x_spans, raw_merges = normalize_table_grid(table)
+        if not raw_rows:
+            return None
+
+        stripped_rows, stripped_merges, table_title = strip_title_banner_rows(
+            raw_rows, raw_merges, table.title
+        )
+        banner_stripped = len(stripped_rows) < len(raw_rows)
+        num_cols = len(stripped_rows[0])
+
+        # Tally body column types once per table so flatten_stacked_headers, score_header,
+        # _find_continuation_group, and _make_schema share classifications with zero recomputation.
+        tail_counts: list[Counter[ColumnType]] | None = None
+        r0_types: list[ColumnType] | None = None
+        r1_types: list[ColumnType] | None = None
+        if len(stripped_rows) >= 3 and num_cols >= 2:
+            tail_counts = _count_column_types(stripped_rows[2:], num_cols)
+            tail_types = _counts_to_column_types(tail_counts)
+            r0_types = [classify_cell(c) for c in stripped_rows[0]]
+            r1_types = [classify_cell(c) for c in stripped_rows[1]]
+            rows, stacked_header = flatten_stacked_headers(
+                stripped_rows,
+                stripped_merges,
+                body_types=tail_types,
+                r0_types=r0_types,
+                r1_types=r1_types,
+            )
+            if stacked_header:
+                body_counts = tail_counts
+                body_types_for_score = tail_types
+                first_row_types: list[ColumnType] | None = None
+            else:
+                _add_row_to_column_counts(tail_counts, stripped_rows[1], r1_types)
+                body_counts = tail_counts
+                body_types_for_score = _counts_to_column_types(body_counts)
+                first_row_types = r0_types
+        else:
+            rows, stacked_header = flatten_stacked_headers(stripped_rows, stripped_merges)
+            if len(rows) >= 2:
+                body_counts = _count_column_types(rows[1:], num_cols)
+                body_types_for_score = _counts_to_column_types(body_counts)
+                first_row_types = [classify_cell(c) for c in rows[0]]
+            else:
+                body_counts = _count_column_types(rows, num_cols)
+                body_types_for_score = _counts_to_column_types(body_counts)
+                first_row_types = None
+
+        key = (table.page_number, table.image_index, table.table_index_on_page)
+        assessment = score_header(
+            rows,
+            body_types=body_types_for_score if len(rows) >= 2 else None,
+            first_types=first_row_types,
+        )
+        has_header = stacked_header or assessment.is_header
+
+        if self.config.merge == "schema":
+            # 1. Check if this table repeats an existing group's header (single-row,
+            #    2-row stacked, or banner + header), even on 1-row or short pages.
+            repeated_match = _match_repeated_header_group(
+                self.groups,
+                rows,
+                [] if stacked_header else stripped_merges,
+                self.config,
+                skip_stacked=stacked_header,
+            )
+            if repeated_match is not None:
+                matched_header_group, header_row_count = repeated_match
+                if self.config.deduplicate_headers:
+                    data_rows, _ = _strip_repeated_interior_headers(
+                        rows[header_row_count:],
+                        matched_header_group.schema.normalized_headers,
+                        self.config,
+                    )
+                    header_dedup = True
+                else:
+                    data_rows = rows
+                    header_dedup = False
+
+                matched_header_group.rows.extend(list(r) for r in data_rows)
+                matched_header_group.sources.append(
+                    TableSourceRef(
+                        page_number=table.page_number,
+                        table_index_on_page=table.table_index_on_page,
+                        bbox=table.bbox,
+                        row_count=len(data_rows),
+                        header_deduplicated=header_dedup,
+                        matched_as="header_match",
+                        image_index=table.image_index,
+                    )
+                )
+                self.table_to_group[key] = matched_header_group.group_id
+                return matched_header_group.group_id
+
+            # 2. Check whether this continues an open group from the same or preceding page
+            #    WITHOUT a repeated header. Also catches borderline all-text continuations
+            #    whose first data row contains an incidental keyword (e.g. "State", "Order")
+            #    when column geometry strongly matches the preceding table.
+            borderline_all_text = (
+                not stacked_header
+                and assessment.contrast_cols == 0
+                and assessment.keyword_hits <= 1
+                and assessment.score <= 4
+            )
+            all_rows_types: tuple[ColumnType, ...] | None = None
+            if not has_header or borderline_all_text:
+                if len(rows) >= 2:
+                    all_counts = [Counter(c) for c in body_counts]
+                    _add_row_to_column_counts(all_counts, rows[0], first_row_types)
+                    all_rows_types = _counts_to_column_types(all_counts)
+                else:
+                    all_rows_types = body_types_for_score
+                cont_group = _find_continuation_group(
+                    self.groups,
+                    table.page_number,
+                    rows,
+                    x_spans,
+                    self.config,
+                    require_geometry=has_header,
+                    candidate_types=all_rows_types,
+                )
+                if cont_group is not None:
+                    # Preserve leading 1-cell section divider rows on headerless continuations
+                    # instead of discarding them as page-level title banners.
+                    cont_rows = raw_rows if (banner_stripped and not stacked_header) else rows
+                    interior_dedup = False
+                    if cont_group.schema.has_header:
+                        cont_rows, interior_dedup = _strip_repeated_interior_headers(
+                            cont_rows,
+                            cont_group.schema.normalized_headers,
+                            self.config,
+                        )
+                    cont_group.rows.extend(list(r) for r in cont_rows)
+                    cont_group.sources.append(
+                        TableSourceRef(
+                            page_number=table.page_number,
+                            table_index_on_page=table.table_index_on_page,
+                            bbox=table.bbox,
+                            row_count=len(cont_rows),
+                            header_deduplicated=interior_dedup,
+                            matched_as="continuation",
+                            image_index=table.image_index,
+                        )
+                    )
+                    self.table_to_group[key] = cont_group.group_id
+                    return cont_group.group_id
+        else:
+            all_rows_types = None
+
+        # 3. Start a new logical TableGroup (both for `merge="none"` and new schemas).
+        group_id = len(self.groups) + 1
+        if has_header:
+            schema_col_types = body_types_for_score
+        elif all_rows_types is not None:
+            schema_col_types = all_rows_types
+        elif len(rows) >= 2:
+            all_counts = [Counter(c) for c in body_counts]
+            _add_row_to_column_counts(all_counts, rows[0], first_row_types)
+            schema_col_types = _counts_to_column_types(all_counts)
+        else:
+            schema_col_types = body_types_for_score
+
+        schema = _make_schema(
+            rows,
+            x_spans,
+            has_header,
+            title=table_title,
+            column_types=schema_col_types,
+        )
+        slug = make_table_slug(group_id, schema, self.used_slugs)
+        raw_body = rows[1:] if has_header else rows
+        interior_dedup = False
+        if has_header:
+            raw_body, interior_dedup = _strip_repeated_interior_headers(
+                raw_body, schema.normalized_headers, self.config
+            )
+        group = TableGroup(
+            group_id=group_id,
+            slug=slug,
+            schema=schema,
+            rows=[list(r) for r in raw_body],
+            sources=[
+                TableSourceRef(
+                    page_number=table.page_number,
+                    table_index_on_page=table.table_index_on_page,
+                    bbox=table.bbox,
+                    row_count=len(raw_body),
+                    header_deduplicated=interior_dedup,
+                    matched_as="initial",
+                    image_index=table.image_index,
+                )
+            ],
+        )
+        self.groups.append(group)
+        self.groups_by_id[group_id] = group
+        self.table_to_group[key] = group_id
+        return group_id
+
+
 def group_tables(
     tables: list[ExtractedTable],
     config: ExtractionConfig,
@@ -774,10 +1096,6 @@ def group_tables(
             f"Unsupported merge mode: {config.merge!r}. Expected 'schema', 'none', or 'all'."
         )
 
-    groups: list[TableGroup] = []
-    used_slugs: set[str] = set()
-    table_to_group: dict[tuple[int, int, int], int] = {}
-
     # Preserve document reading order: page -> image -> top-to-bottom table index.
     ordered = sorted(
         tables,
@@ -790,137 +1108,12 @@ def group_tables(
     )
 
     if config.merge == "all":
-        return _group_all(ordered, config, used_slugs)
+        return _group_all(ordered, config, set())
 
+    grouper = _IncrementalTableGrouper(config)
     for table in ordered:
-        raw_rows, x_spans, raw_merges = normalize_table_grid(table)
-        if not raw_rows:
-            continue
-
-        stripped_rows, stripped_merges, table_title = strip_title_banner_rows(
-            raw_rows, raw_merges, table.title
-        )
-        banner_stripped = len(stripped_rows) < len(raw_rows)
-        rows, stacked_header = flatten_stacked_headers(stripped_rows, stripped_merges)
-
-        key = (table.page_number, table.image_index, table.table_index_on_page)
-        assessment = score_header(rows)
-        has_header = stacked_header or assessment.is_header
-
-        if config.merge == "schema":
-            # 1. Check if this table repeats an existing group's header (single-row,
-            #    2-row stacked, or banner + header), even on 1-row or short pages.
-            repeated_match = _match_repeated_header_group(
-                groups,
-                rows,
-                [] if stacked_header else stripped_merges,
-                config,
-                skip_stacked=stacked_header,
-            )
-            if repeated_match is not None:
-                matched_header_group, header_row_count = repeated_match
-                if config.deduplicate_headers:
-                    data_rows, _ = _strip_repeated_interior_headers(
-                        rows[header_row_count:],
-                        matched_header_group.schema.normalized_headers,
-                        config,
-                    )
-                    header_dedup = True
-                else:
-                    data_rows = rows
-                    header_dedup = False
-
-                matched_header_group.rows.extend(list(r) for r in data_rows)
-                matched_header_group.sources.append(
-                    TableSourceRef(
-                        page_number=table.page_number,
-                        table_index_on_page=table.table_index_on_page,
-                        bbox=table.bbox,
-                        row_count=len(data_rows),
-                        header_deduplicated=header_dedup,
-                        matched_as="header_match",
-                        image_index=table.image_index,
-                    )
-                )
-                table_to_group[key] = matched_header_group.group_id
-                continue
-
-            # 2. Check whether this continues an open group from the same or preceding page
-            #    WITHOUT a repeated header. Also catches borderline all-text continuations
-            #    whose first data row contains an incidental keyword (e.g. "State", "Order")
-            #    when column geometry strongly matches the preceding table.
-            borderline_all_text = (
-                not stacked_header
-                and assessment.contrast_cols == 0
-                and assessment.keyword_hits <= 1
-                and assessment.score <= 4
-            )
-            if not has_header or borderline_all_text:
-                cont_group = _find_continuation_group(
-                    groups,
-                    table.page_number,
-                    rows,
-                    x_spans,
-                    config,
-                    require_geometry=has_header,
-                )
-                if cont_group is not None:
-                    # Preserve leading 1-cell section divider rows on headerless continuations
-                    # instead of discarding them as page-level title banners.
-                    cont_rows = raw_rows if (banner_stripped and not stacked_header) else rows
-                    interior_dedup = False
-                    if cont_group.schema.has_header:
-                        cont_rows, interior_dedup = _strip_repeated_interior_headers(
-                            cont_rows,
-                            cont_group.schema.normalized_headers,
-                            config,
-                        )
-                    cont_group.rows.extend(list(r) for r in cont_rows)
-                    cont_group.sources.append(
-                        TableSourceRef(
-                            page_number=table.page_number,
-                            table_index_on_page=table.table_index_on_page,
-                            bbox=table.bbox,
-                            row_count=len(cont_rows),
-                            header_deduplicated=interior_dedup,
-                            matched_as="continuation",
-                            image_index=table.image_index,
-                        )
-                    )
-                    table_to_group[key] = cont_group.group_id
-                    continue
-
-        # 3. Start a new logical TableGroup (both for `merge="none"` and new schemas).
-        group_id = len(groups) + 1
-        schema = _make_schema(rows, x_spans, has_header, title=table_title)
-        slug = make_table_slug(group_id, schema, used_slugs)
-        raw_body = rows[1:] if has_header else rows
-        interior_dedup = False
-        if has_header:
-            raw_body, interior_dedup = _strip_repeated_interior_headers(
-                raw_body, schema.normalized_headers, config
-            )
-        group = TableGroup(
-            group_id=group_id,
-            slug=slug,
-            schema=schema,
-            rows=[list(r) for r in raw_body],
-            sources=[
-                TableSourceRef(
-                    page_number=table.page_number,
-                    table_index_on_page=table.table_index_on_page,
-                    bbox=table.bbox,
-                    row_count=len(raw_body),
-                    header_deduplicated=interior_dedup,
-                    matched_as="initial",
-                    image_index=table.image_index,
-                )
-            ],
-        )
-        groups.append(group)
-        table_to_group[key] = group_id
-
-    return groups, table_to_group
+        grouper.add_table(table)
+    return grouper.groups, grouper.table_to_group
 
 
 def _group_all(

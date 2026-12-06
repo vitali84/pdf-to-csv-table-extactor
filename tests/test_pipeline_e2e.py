@@ -953,3 +953,222 @@ def test_auto_lang_pure_digital_pdf_runs_parallel_workers_and_preserves_order() 
         "Edge Gateway",
         "Audit Archive",
     ]
+
+
+def test_streaming_debug_overlay_cap_jpeg_resize_and_config_validation(tmp_path: Path) -> None:
+    """Verify streaming debug overlay output respects max_debug_pages, debug_image_format='jpeg',
+    and debug_max_width across sequential, parallel, and merge='all' runs without altering data.
+    """
+    warn_pdf = Path(__file__).resolve().parent.parent / "samples" / "warn_report.pdf"
+    assert warn_pdf.is_file()
+
+    # 1. ExtractionConfig validation rejects invalid debug options.
+    with pytest.raises(ValueError, match="max_debug_pages"):
+        ExtractionConfig(max_debug_pages=0)
+    with pytest.raises(ValueError, match="debug_max_width"):
+        ExtractionConfig(debug_max_width=0)
+    with pytest.raises(ValueError, match="debug_image_format"):
+        ExtractionConfig(debug_image_format="webp")  # type: ignore[arg-type]
+
+    # 2. Baseline non-debug 4-page extraction for exact data parity.
+    baseline = extract_tables(
+        warn_pdf,
+        ExtractionConfig(device="cpu", pages="1-4", workers=1, merge="schema"),
+    )
+    assert baseline.processed_pages == [1, 2, 3, 4]
+    assert len(baseline.groups) >= 1
+
+    # 3. Streaming capped JPEG + max_width across workers=1/2 and merge="schema"/"all".
+    from typing import Literal
+
+    debug_cases: tuple[tuple[str, int, Literal["schema", "all"]], ...] = (
+        ("seq_schema", 1, "schema"),
+        ("par_schema", 2, "schema"),
+        ("seq_all", 1, "all"),
+        ("par_all", 2, "all"),
+    )
+    for label, workers, merge_mode in debug_cases:
+        dbg_dir = tmp_path / f"dbg_{label}"
+        res = extract_tables(
+            warn_pdf,
+            ExtractionConfig(
+                device="cpu",
+                pages="1-4",
+                workers=workers,
+                merge=merge_mode,
+                debug_dir=dbg_dir,
+                max_debug_pages=2,
+                debug_image_format="jpeg",
+                debug_max_width=600,
+            ),
+        )
+        assert res.processed_pages == [1, 2, 3, 4]
+        assert len(res.debug_images) == 2
+        for img_path in res.debug_images:
+            assert img_path.is_file()
+            assert img_path.suffix == ".jpg"
+            with Image.open(img_path) as im:
+                assert im.format == "JPEG"
+                assert im.width <= 600
+        if merge_mode == "schema":
+            assert [g.rows for g in res.groups] == [g.rows for g in baseline.groups]
+        else:
+            assert len(res.groups) == 1
+            assert res.groups[0].page_numbers == [1, 2, 3, 4]
+
+    # 4. Default debug config still writes full-resolution PNGs for all selected pages.
+    dbg_png = tmp_path / "dbg_png_default"
+    res_png = extract_tables(
+        warn_pdf,
+        ExtractionConfig(device="cpu", pages="1-2", workers=1, debug_dir=dbg_png),
+    )
+    assert len(res_png.debug_images) == 2
+    for img_path in res_png.debug_images:
+        assert img_path.suffix == ".png"
+        with Image.open(img_path) as im:
+            assert im.format == "PNG"
+            assert im.width > 1000
+
+
+def test_preprocess_page_preserves_and_invalidates_gray_passthrough() -> None:
+    """preprocess_page preserves page.gray when pixels are untouched and clears it on denoise."""
+    import numpy as np
+
+    from pdf_table_extractor.preprocess import preprocess_page
+
+    gray = np.full((60, 80), 255, dtype=np.uint8)
+    ensure_cb = lambda: Image.new("RGB", (100, 75), (255, 255, 255))  # noqa: E731
+    page = PageImage(
+        page_number=1,
+        image_index=0,
+        image=Image.fromarray(gray, mode="L"),
+        width=80,
+        height=60,
+        source_mode="render",
+        gray=gray,
+        render_dpi=200,
+        ensure_full_rgb=ensure_cb,
+    )
+
+    same = preprocess_page(page, deskew=False, denoise=False)
+    assert same.gray is gray
+    assert same.render_dpi == 200
+    assert same.ensure_full_rgb is ensure_cb
+
+    denoised = preprocess_page(page, deskew=False, denoise=True)
+    assert denoised.gray is None
+    assert denoised.render_dpi == 200
+    assert denoised.ensure_full_rgb is ensure_cb
+
+    # Deskewing a tilted image clears BOTH gray and ensure_full_rgb (never keeps unrotated RGB).
+    from tests.conftest import render_table_page_image
+
+    straight = render_table_page_image(
+        [
+            {
+                "y_start": 180,
+                "col_widths": [320, 320, 320],
+                "rows": [["ColA", "ColB", "ColC"], ["1", "2", "3"], ["4", "5", "6"]],
+            }
+        ],
+        width=1200,
+        height=700,
+    )
+    tilted_img = straight.rotate(3.0, resample=Image.Resampling.BICUBIC, fillcolor=(255, 255, 255))
+    tilted_gray = np.asarray(tilted_img.convert("L"), dtype=np.uint8)
+    tilted_page = PageImage(
+        page_number=1,
+        image_index=0,
+        image=tilted_img,
+        width=tilted_img.width,
+        height=tilted_img.height,
+        source_mode="image",
+        gray=tilted_gray,
+        render_dpi=200,
+        ensure_full_rgb=ensure_cb,
+    )
+    deskewed = preprocess_page(tilted_page, deskew=True, denoise=False)
+    assert abs(deskewed.skew_angle) > 0.5
+    assert deskewed.gray is None
+    assert deskewed.ensure_full_rgb is None
+
+
+def test_custom_backend_always_receives_250dpi_rgb_never_digital_fast_path() -> None:
+    """Custom TableExtractionBackend implementations must always receive full 250-DPI RGB
+    PageImages even on pure-digital PDFs with default dpi=250.
+    """
+    from pdf_table_extractor.backends import TableExtractionBackend
+
+    foo_pdf = Path(__file__).resolve().parent.parent / "samples" / "foo.pdf"
+    assert foo_pdf.is_file()
+    seen_pages: list[PageImage] = []
+
+    class _RecordingBackend(TableExtractionBackend):
+        name = "recording-custom"
+
+        def extract(
+            self,
+            page: PageImage,
+            config: ExtractionConfig,
+            accelerator: ResolvedAccelerator,
+        ) -> list[ExtractedTable]:
+            _ = (config, accelerator)
+            seen_pages.append(page)
+            return [
+                ExtractedTable(
+                    page_number=page.page_number,
+                    table_index_on_page=1,
+                    rows=[["A", "B"], ["1", "2"]],
+                    backend=self.name,
+                )
+            ]
+
+    res = extract_tables(
+        foo_pdf,
+        ExtractionConfig(device="cpu", dpi=250, text_source="auto"),
+        backend=_RecordingBackend(),
+    )
+    assert len(seen_pages) == 1
+    p = seen_pages[0]
+    assert p.image.mode == "RGB"
+    assert p.render_dpi == 250
+    assert p.gray is None
+    assert p.ensure_full_rgb is None
+    assert res.native_text_pages == 0
+    assert res.ocr_pages == 0
+
+
+def test_denoise_true_disables_digital_fast_path() -> None:
+    """When denoise=True, OpenCVBackend must not use the 200-DPI grayscale digital fast path
+    so lazy ensure_full_rgb() fallback cannot bypass denoising.
+    """
+    from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
+
+    foo_pdf = Path(__file__).resolve().parent.parent / "samples" / "foo.pdf"
+    seen_pages: list[PageImage] = []
+
+    class _SpyOpenCVBackend(OpenCVBackend):
+        def extract_with_metadata(
+            self,
+            page: PageImage,
+            config: ExtractionConfig,
+            accelerator: ResolvedAccelerator,
+            *,
+            resolved_lang: object = None,
+            is_rtl: bool | None = None,
+            auto_state: object = None,
+        ) -> tuple[list[ExtractedTable], bool]:
+            _ = (config, accelerator, resolved_lang, is_rtl, auto_state)
+            seen_pages.append(page)
+            return ([], True)
+
+    extract_tables(
+        foo_pdf,
+        ExtractionConfig(device="cpu", dpi=250, text_source="auto", denoise=True, workers=1),
+        backend=_SpyOpenCVBackend(),
+    )
+    assert len(seen_pages) == 1
+    assert seen_pages[0].image.mode == "RGB"
+    assert seen_pages[0].render_dpi == 250
+    assert seen_pages[0].gray is None
+    assert seen_pages[0].ensure_full_rgb is None

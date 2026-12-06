@@ -622,3 +622,89 @@ def test_stacked_header_no_stale_merge_reuse_1col_banner_guard_and_group_all_spa
     assert len(all_groups) == 1
     assert all_groups[0].schema.num_columns == 3
     assert all_groups[0].schema.column_x_spans is None
+
+
+def test_incremental_grouper_parity_and_header_match_short_circuit() -> None:
+    """_IncrementalTableGrouper matches group_tables exactly for merge='schema' and 'none',
+    and headers_match short-circuiting preserves exact fuzzy match/reject boundaries.
+    """
+    from pdf_table_extractor.schema import _IncrementalTableGrouper
+
+    spans = [(0.05, 0.35), (0.35, 0.65), (0.65, 0.95)]
+    tables = [
+        ExtractedTable(
+            page_number=1,
+            table_index_on_page=1,
+            column_x_spans=spans,
+            rows=[
+                ["Region", "Q1", ""],
+                ["", "Sales", "Cost"],
+                ["North", "$100", "$60"],
+            ],
+            horizontal_merges=[(0, 1, 3)],
+        ),
+        ExtractedTable(
+            page_number=2,
+            table_index_on_page=1,
+            column_x_spans=spans,
+            rows=[
+                ["South", "$200", "$110"],
+                ["Region", "Q1 - Sales", "Q1 - Cost"],
+                ["West", "$150", "$80"],
+            ],
+        ),
+        ExtractedTable(
+            page_number=2,
+            table_index_on_page=2,
+            column_x_spans=[(0.1, 0.5), (0.5, 0.9)],
+            rows=[["Code", "Status"], ["A1", "OK"]],
+        ),
+        ExtractedTable(
+            page_number=3,
+            table_index_on_page=1,
+            column_x_spans=spans,
+            rows=[
+                ["Region", "Q1", ""],
+                ["", "Sales", "Cost"],
+                ["East", "$300", "$170"],
+            ],
+            horizontal_merges=[(0, 1, 3)],
+        ),
+    ]
+
+    from typing import Literal
+
+    merge_modes: tuple[Literal["schema", "none"], ...] = ("schema", "none")
+    for merge_mode in merge_modes:
+        cfg = ExtractionConfig(merge=merge_mode)
+        batch_groups, batch_map = group_tables(tables, cfg)
+        inc = _IncrementalTableGrouper(cfg)
+        for tbl in tables:
+            inc.add_table(tbl)
+        assert inc.table_to_group == batch_map
+        assert len(inc.groups) == len(batch_groups)
+        for g_inc, g_batch in zip(inc.groups, batch_groups, strict=True):
+            assert g_inc.group_id == g_batch.group_id
+            assert g_inc.schema == g_batch.schema
+            assert g_inc.rows == g_batch.rows
+            assert g_inc.sources == g_batch.sources
+
+    # Short-circuit boundary checks in headers_match.
+    assert (
+        headers_match(
+            ("date", "item", "amount", "notes"),
+            ("date", "item", "amount", "completely_different_header"),
+            mean_threshold=0.80,
+            min_col_threshold=0.55,
+        )
+        is False
+    )
+    assert (
+        headers_match(
+            ("date", "item", "amount"),
+            ("date", "itern", "am0unt"),
+            mean_threshold=0.75,
+            min_col_threshold=0.55,
+        )
+        is True
+    )

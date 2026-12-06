@@ -73,8 +73,13 @@ _EXTERNAL_DOWNLOAD_LOCK = threading.Lock()
 
 # Scripts not covered by default PP-OCRv6_rec_small (EN + 48 Latin + ZH + ZH_TW + JA),
 # probed on-demand during `ocr_lang="auto"` ONLY when already installed locally.
-AUTO_PROBE_CORE_SCRIPTS: tuple[str, ...] = ("cyrillic", "ar", "he", "ko", "hi", "th", "el")
+# Fast mobile models are ordered before heavyweight Hebrew SVTRv2 INT8 when unhinted.
+AUTO_PROBE_CORE_SCRIPTS: tuple[str, ...] = ("cyrillic", "ar", "ko", "hi", "th", "el", "he")
 AUTO_PROBE_EXTRA_SCRIPTS: tuple[str, ...] = ("ta", "te", "ka")
+
+_AUTO_PROBE_CACHE_LOCK = threading.Lock()
+_AUTO_PROBE_CACHE: dict[tuple[Any, ...], tuple[tuple[str, ...], tuple[str, ...]]] = {}
+_MAX_AUTO_PROBE_CACHE_ENTRIES = 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -708,6 +713,8 @@ def register_language(pack: LanguagePack) -> LanguagePack:
     )
     with _REGISTERED_PACKS_LOCK:
         _REGISTERED_PACKS[code] = normalized
+    with _AUTO_PROBE_CACHE_LOCK:
+        _AUTO_PROBE_CACHE.clear()
     return normalized
 
 
@@ -715,7 +722,11 @@ def unregister_language(code: str) -> bool:
     """Remove an in-process registered language pack."""
     key = code.strip().lower().replace("-", "_")
     with _REGISTERED_PACKS_LOCK:
-        return _REGISTERED_PACKS.pop(key, None) is not None
+        removed = _REGISTERED_PACKS.pop(key, None) is not None
+    if removed:
+        with _AUTO_PROBE_CACHE_LOCK:
+            _AUTO_PROBE_CACHE.clear()
+    return removed
 
 
 def discover_plugin_languages() -> list[LanguagePack]:
@@ -1181,6 +1192,42 @@ def _is_script_model_installed(
     return False
 
 
+_DEFAULT_IS_SCRIPT_MODEL_INSTALLED = _is_script_model_installed
+
+
+def _dir_mtime_signature(directory: Path) -> tuple[int, tuple[str, ...]] | None:
+    """Return `(st_mtime_ns, sorted_entry_names)` for `directory`, or `None` if absent."""
+    try:
+        st = directory.stat()
+        with os.scandir(directory) as it:
+            entries = tuple(sorted(e.name for e in it))
+    except OSError:
+        return None
+    return st.st_mtime_ns, entries
+
+
+def _packs_mtime_signature(
+    packs_dir: Path,
+) -> tuple[int, tuple[tuple[str, int | None, int | None], ...]] | None:
+    """Return mtime signature covering `<lang_dir>/packs`, pack dirs, and `language.json`."""
+    try:
+        st = packs_dir.stat()
+        children: list[tuple[str, int | None, int | None]] = []
+        with os.scandir(packs_dir) as it:
+            dir_entries = sorted(it, key=lambda e: e.name)
+        for entry in dir_entries:
+            entry_mtime: int | None = None
+            with contextlib.suppress(OSError):
+                entry_mtime = entry.stat().st_mtime_ns
+            manifest_mtime: int | None = None
+            with contextlib.suppress(OSError):
+                manifest_mtime = (Path(entry.path) / "language.json").stat().st_mtime_ns
+            children.append((entry.name, entry_mtime, manifest_mtime))
+    except OSError:
+        return None
+    return st.st_mtime_ns, tuple(children)
+
+
 def list_installed_auto_probe_candidates(
     *,
     lang_dir: Path | str | None = None,
@@ -1191,17 +1238,68 @@ def list_installed_auto_probe_candidates(
 
     Only locally installed models matching `engine` are returned so `ocr_lang='auto'` never
     triggers surprise downloads on CLI users' machines. Arabic is skipped when `python-bidi`
-    is absent.
+    is absent. Results are cached with directory-mtime invalidation.
     """
     has_bidi = importlib.util.find_spec("bidi") is not None
 
-    def _allowed(code: str) -> bool:
-        if code == "ar" and not has_bidi:
-            return False
-        return _is_script_model_installed(code, lang_dir=lang_dir, engine=engine)
+    use_cache = _is_script_model_installed is _DEFAULT_IS_SCRIPT_MODEL_INSTALLED
+    cache_key: tuple[Any, ...] | None = None
+    if use_cache:
+        base_dir = get_languages_dir(lang_dir)
+        rapid_sig = _dir_mtime_signature(base_dir / "rapidocr")
+        packs_sig = _packs_mtime_signature(base_dir / "packs")
+        try:
+            default_sig = _dir_mtime_signature(_rapidocr_default_models_dir())
+        except Exception:
+            default_sig = None
+        with _REGISTERED_PACKS_LOCK:
+            reg_sig = tuple(
+                sorted(
+                    (
+                        c,
+                        str(p.model_path or ""),
+                        p.model_path.is_file() if p.model_path is not None else False,
+                        str(p.rapidocr_lang or ""),
+                    )
+                    for c, p in _REGISTERED_PACKS.items()
+                )
+            )
+        cache_key = (
+            str(base_dir),
+            engine,
+            has_bidi,
+            rapid_sig,
+            default_sig,
+            packs_sig,
+            reg_sig,
+            id(importlib_metadata.entry_points),
+        )
+        with _AUTO_PROBE_CACHE_LOCK:
+            cached = _AUTO_PROBE_CACHE.get(cache_key)
+        if cached is not None:
+            core = list(cached[0])
+            extra = list(cached[1])
+        else:
+            cached = None
+    else:
+        cached = None
 
-    core = [c for c in AUTO_PROBE_CORE_SCRIPTS if _allowed(c)]
-    extra = [c for c in AUTO_PROBE_EXTRA_SCRIPTS if _allowed(c)]
+    if cached is None:
+
+        def _allowed(code: str) -> bool:
+            if code == "ar" and not has_bidi:
+                return False
+            return _is_script_model_installed(code, lang_dir=lang_dir, engine=engine)
+
+        core_t = tuple(c for c in AUTO_PROBE_CORE_SCRIPTS if _allowed(c))
+        extra_t = tuple(c for c in AUTO_PROBE_EXTRA_SCRIPTS if _allowed(c))
+        if cache_key is not None:
+            with _AUTO_PROBE_CACHE_LOCK:
+                if len(_AUTO_PROBE_CACHE) >= _MAX_AUTO_PROBE_CACHE_ENTRIES:
+                    _AUTO_PROBE_CACHE.clear()
+                _AUTO_PROBE_CACHE[cache_key] = (core_t, extra_t)
+        core = list(core_t)
+        extra = list(extra_t)
 
     hint_script = map_hint_to_probe_script(hint, lang_dir=lang_dir)
     if hint_script is not None:

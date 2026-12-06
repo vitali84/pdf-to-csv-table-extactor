@@ -264,3 +264,179 @@ def test_light_gray_borders_thin_cell_filter_and_monotonic_borderless_bounds() -
     assert len(b_grids) == 1
     rb = b_grids[0].row_bounds
     assert all(rb[i] < rb[i + 1] for i in range(len(rb) - 1))
+
+
+def test_detect_bordered_tables_gray_passthrough_bisect_and_subrow_shortcuts() -> None:
+    """Verify page.gray/explicit gray passthrough, bisect boundary tie-breaks, and RTL/ASCII
+    token joining shortcuts preserve exact grid and cell outputs.
+    """
+    import numpy as np
+
+    from pdf_table_extractor.cv_tables import (
+        _find_cell_index,
+        _join_cell_tokens,
+        _try_split_implicit_subrows,
+    )
+
+    # 1. detect_bordered_tables matches identically across RGB, page.gray, and explicit gray=.
+    img = render_table_page_image(
+        [
+            {
+                "y_start": 180,
+                "col_widths": [300, 260, 260],
+                "rows": [
+                    ["Item", "Qty", "Price"],
+                    ["Widget", "10", "$100"],
+                    ["Gadget", "5", "$250"],
+                ],
+            }
+        ],
+        title="Grayscale Passthrough",
+    )
+    gray_arr = np.asarray(img.convert("L"), dtype=np.uint8)
+    page_rgb = PageImage(
+        page_number=1,
+        image_index=0,
+        image=img,
+        width=img.width,
+        height=img.height,
+        source_mode="render",
+    )
+    page_gray = PageImage(
+        page_number=1,
+        image_index=0,
+        image=Image.fromarray(gray_arr, mode="L"),
+        width=img.width,
+        height=img.height,
+        source_mode="render",
+        gray=gray_arr,
+        render_dpi=200,
+    )
+    g_rgb = detect_bordered_tables(page_rgb)
+    g_auto = detect_bordered_tables(page_gray)
+    g_explicit = detect_bordered_tables(page_rgb, gray=gray_arr)
+    assert len(g_rgb) == 1
+    assert g_auto == g_rgb
+    assert g_explicit == g_rgb
+
+    # 2. _find_cell_index bisect preserves lower-cell tie-break and None out-of-bounds behavior.
+    bounds = (10, 50, 100, 200)
+    assert _find_cell_index(5.0, bounds) is None
+    assert _find_cell_index(10.0, bounds) == 0
+    assert _find_cell_index(50.0, bounds) == 0  # interior tie -> lower cell
+    assert _find_cell_index(50.1, bounds) == 1
+    assert _find_cell_index(100.0, bounds) == 1  # interior tie -> lower cell
+    assert _find_cell_index(200.0, bounds) == 2
+    assert _find_cell_index(250.0, bounds) is None
+
+    # 3. _try_split_implicit_subrows single-line early exit leaves single-line rows untouched.
+    single_line_cells = [
+        [OcrToken("2026-01-01", 10, 10, 90, 24, 0.99)],
+        [OcrToken("$100.00", 120, 10, 190, 24, 0.99)],
+    ]
+    assert _try_split_implicit_subrows(single_line_cells, 10, 30, (0, 100, 200), 200, 100) is None
+
+    # 4. _join_cell_tokens ASCII fast path vs mixed RTL+ASCII bidi preservation.
+    ascii_tokens = [
+        OcrToken("Hello", 10, 10, 60, 24, 0.99),
+        OcrToken("World", 70, 10, 120, 24, 0.99),
+    ]
+    assert _join_cell_tokens(ascii_tokens, rtl=False) == "Hello World"
+    assert _join_cell_tokens(ascii_tokens, rtl=True) == "Hello World"
+
+    mixed_rtl_tokens = [
+        OcrToken("100", 10, 10, 40, 24, 0.99),
+        OcrToken("שלום", 80, 10, 140, 24, 0.99),
+    ]
+    # Majority RTL characters -> right-to-left token ordering ("שלום 100").
+    assert _join_cell_tokens(mixed_rtl_tokens, rtl=True) == "שלום 100"
+
+    # 5. Slightly skewed (~0.40 deg) wide bordered table detects all horizontal rules cleanly.
+    wide_img = render_table_page_image(
+        [
+            {
+                "y_start": 180,
+                "col_widths": [420, 420, 420, 360],
+                "rows": [
+                    ["Product", "Category", "Qty", "Total"],
+                    ["Laptop", "Electronics", "4", "3200"],
+                    ["Keyboard", "Peripherals", "10", "1800"],
+                    ["Support", "Services", "1", "2500"],
+                ],
+            }
+        ],
+        width=1850,
+        height=900,
+    )
+    tilted = wide_img.rotate(0.40, resample=Image.Resampling.BICUBIC, fillcolor=(255, 255, 255))
+    tilted_page = PageImage(
+        page_number=1,
+        image_index=0,
+        image=tilted,
+        width=tilted.width,
+        height=tilted.height,
+        source_mode="render",
+    )
+    tilted_grids = detect_bordered_tables(tilted_page)
+    assert len(tilted_grids) == 1
+    assert len(tilted_grids[0].row_bounds) - 1 == 4
+    assert len(tilted_grids[0].col_bounds) - 1 == 4
+
+
+def test_detect_bordered_tables_cv16u_overflow_falls_back_to_cv32s(
+    monkeypatch: object,
+) -> None:
+    """When cv2.getNumThreads() <= 2 and grid_mask has > 65,535 connected components,
+    CV_16U raises cv2.error; detect_bordered_tables must fall back cleanly to CV_32S.
+    """
+    import cv2
+    import numpy as np
+    import pytest
+
+    from pdf_table_extractor import cv_tables
+
+    assert isinstance(monkeypatch, pytest.MonkeyPatch)
+
+    # Build a synthetic line mask with 260x260 = 67,600 disconnected 3x3 components (after
+    # _KERNEL_3X3 dilation) plus a clean 3x3 bordered table on the right side.
+    h, w = 1060, 1340
+    h_mask = np.zeros((h, w), dtype=np.uint8)
+    v_mask = np.zeros((h, w), dtype=np.uint8)
+    h_mask[1:1041:4, 1:1041:4] = 255
+
+    # Draw a 3x3 grid in x=[1080..1300], y=[100..310]
+    ys = (100, 170, 240, 310)
+    xs = (1080, 1150, 1220, 1300)
+    for y in ys:
+        h_mask[y : y + 2, xs[0] : xs[-1] + 1] = 255
+    for x in xs:
+        v_mask[ys[0] : ys[-1] + 1, x : x + 2] = 255
+
+    # Sanity-check that CV_16U actually overflows on this mask on OpenCV 4.x/5.x.
+    k3 = np.ones((3, 3), dtype=np.uint8)
+    grid_mask = cv2.bitwise_or(cv2.dilate(h_mask, k3), cv2.dilate(v_mask, k3))
+    with pytest.raises(cv2.error):
+        cv2.connectedComponentsWithStats(grid_mask, connectivity=8, ltype=cv2.CV_16U)
+
+    monkeypatch.setattr(cv_tables, "_build_line_masks", lambda _gray: (h_mask, v_mask))
+    blank_gray = np.full((h, w), 255, dtype=np.uint8)
+    page = PageImage(
+        page_number=1,
+        image_index=0,
+        image=Image.fromarray(blank_gray, mode="L"),
+        width=w,
+        height=h,
+        source_mode="render",
+        gray=blank_gray,
+    )
+
+    orig_threads = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    try:
+        grids = detect_bordered_tables(page)
+    finally:
+        cv2.setNumThreads(orig_threads)
+
+    assert len(grids) == 1
+    assert len(grids[0].row_bounds) - 1 == 3
+    assert len(grids[0].col_bounds) - 1 == 3

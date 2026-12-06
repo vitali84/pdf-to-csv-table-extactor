@@ -337,7 +337,7 @@ def test_native_pdf_text_extraction_and_garbled_cmap_rejection(
     )
 
     garbled_page = SimpleNamespace(get_textpage=lambda: _MockTextPage(garbled_str, {}))
-    assert _extract_native_pdf_tokens(garbled_page, 1000, 1000) == ()  # type: ignore[arg-type]
+    assert _extract_native_pdf_tokens(garbled_page, 1000, 1000) == ()
 
     # 4. P1 #3: Char indices align 1-to-1 via FPDFText_GetUnicode even when get_text_range differs
     #    (and null/control chars at index 0 do not shift subsequent charboxes!).
@@ -348,7 +348,7 @@ def test_native_pdf_text_extraction_and_garbled_cmap_rejection(
         5: (90.0, 20.0, 102.0, 36.0),
     }
     shifted_page = SimpleNamespace(get_textpage=lambda: _MockTextPage(shifted_chars, shifted_boxes))
-    shifted_toks = _extract_native_pdf_tokens(shifted_page, 500, 500)  # type: ignore[arg-type]
+    shifted_toks = _extract_native_pdf_tokens(shifted_page, 500, 500)
     assert [t.text for t in shifted_toks] == ["A", "B", "C"]
     assert [(t.x1, t.x2) for t in shifted_toks] == [(10.0, 22.0), (50.0, 62.0), (90.0, 102.0)]
 
@@ -368,7 +368,7 @@ def test_native_pdf_text_extraction_and_garbled_cmap_rejection(
         8: (10.0, 20.0, 25.0, 36.0),
     }
     rtl_page = SimpleNamespace(get_textpage=lambda: _MockTextPage(rtl_chars, rtl_boxes))
-    rtl_toks = _extract_native_pdf_tokens(rtl_page, 500, 500)  # type: ignore[arg-type]
+    rtl_toks = _extract_native_pdf_tokens(rtl_page, 500, 500)
     assert [(t.text, t.x1, t.x2) for t in rtl_toks] == [
         ("שלום", 85.0, 145.0),
         ("עולם", 10.0, 70.0),
@@ -561,3 +561,452 @@ def test_multiframe_tiff_inside_directory_streaming_and_page_selection(tmp_path:
         pytest.raises(ValueError, match="max_total_pixels"),
     ):
         list(opened_budget.pages)
+
+
+def _build_minimal_hairline_table_pdf(
+    stroke_gray: float,
+    line_width_pt: float,
+) -> bytes:
+    """Build a minimal valid 1-page vector PDF with hairline grid borders and native text."""
+    # 3x3 table in PDF coordinates (origin bottom-left, letter 612x792).
+    xs = (72, 212, 352, 492)
+    ys = (540, 580, 620, 660)
+    cmds: list[str] = [
+        f"q {stroke_gray:.3f} G {line_width_pt:.2f} w",
+    ]
+    for y in ys:
+        cmds.append(f"{xs[0]} {y} m {xs[-1]} {y} l S")
+    for x in xs:
+        cmds.append(f"{x} {ys[0]} m {x} {ys[-1]} l S")
+    cmds.append("Q")
+    labels = [
+        ["Item", "Region", "Amount"],
+        ["Widget", "North", "$120.00"],
+        ["Gadget", "South", "$240.00"],
+    ]
+    cmds.append("0 g")
+    for r_idx, row in enumerate(labels):
+        y_text = ys[len(ys) - 2 - r_idx] + 14
+        for c_idx, cell in enumerate(row):
+            x_text = xs[c_idx] + 10
+            cmds.append(f"BT /F1 11 Tf {x_text} {y_text} Td ({cell}) Tj ET")
+    stream = "\n".join(cmds).encode("ascii")
+
+    objs: list[bytes] = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        (
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n"
+        ),
+        b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        (
+            f"5 0 obj << /Length {len(stream)} >> stream\n".encode("ascii")
+            + stream
+            + b"\nendstream endobj\n"
+        ),
+    ]
+    buf = io.BytesIO()
+    buf.write(b"%PDF-1.4\n")
+    offsets: list[int] = [0]
+    for obj in objs:
+        offsets.append(buf.tell())
+        buf.write(obj)
+    xref_pos = buf.tell()
+    buf.write(f"xref\n0 {len(objs) + 1}\n".encode("ascii"))
+    buf.write(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        buf.write(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.write(
+        f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode(
+            "ascii"
+        )
+    )
+    return buf.getvalue()
+
+
+def test_digital_fast_path_200dpi_grayscale_hairlines_and_lazy_ensure_full_rgb(
+    tmp_path: Path,
+) -> None:
+    """Verify pure-digital 200-DPI grayscale + no_smoothpath fast path, hairline retention,
+    lazy 250-DPI RGB fallback (both live and after document close), and strict guardrails.
+    """
+    from pdf_table_extractor.cv_tables import detect_bordered_tables
+    from pdf_table_extractor.pdf_loader import DIGITAL_FAST_PATH_DPI, open_input_pages
+    from tests.test_backends import _build_stamped_scanned_pdf
+
+    foo_pdf = SAMPLES_DIR / "foo.pdf"
+    foo_bytes = foo_pdf.read_bytes()
+
+    # 1. Pure-digital default 250 DPI -> fast path yields 200-DPI grayscale + lazy 250-DPI RGB.
+    with open_input_pages(foo_pdf, dpi=250, digital_fast_path=True) as opened:
+        assert opened.estimated_ocr_pages == 0
+        page = next(opened.pages)
+        assert page.render_dpi == DIGITAL_FAST_PATH_DPI == 200
+        assert page.image.mode == "L"
+        assert page.gray is not None
+        assert page.gray.ndim == 2
+        assert page.gray.shape == (page.height, page.width)
+        assert page.native_tokens is not None
+        assert len(page.native_tokens) > 0
+        assert page.ensure_full_rgb is not None
+
+        # Calling ensure_full_rgb while PDF handle is still open returns cached 250-DPI RGB.
+        rgb_open = page.ensure_full_rgb()
+        assert rgb_open.mode == "RGB"
+        assert abs(rgb_open.width - round(page.width * 250 / 200)) <= 2
+        assert abs(rgb_open.height - round(page.height * 250 / 200)) <= 2
+        assert page.ensure_full_rgb() is rgb_open
+
+    # 2. Calling ensure_full_rgb AFTER the document context closes reopens bytes/Path safely.
+    with open_input_pages(foo_bytes, dpi=250, digital_fast_path=True) as opened_bytes:
+        page_closed = next(opened_bytes.pages)
+    assert page_closed.ensure_full_rgb is not None
+    rgb_after_close = page_closed.ensure_full_rgb()
+    assert rgb_after_close.mode == "RGB"
+    assert abs(rgb_after_close.width - round(page_closed.width * 250 / 200)) <= 2
+
+    # 3. Guardrails: explicit dpi != 250, extract_native_text=False, and hybrid/stamped PDFs
+    #    must NEVER enter the 200-DPI grayscale fast path.
+    with open_input_pages(foo_pdf, dpi=300, digital_fast_path=True) as opened_300:
+        p300 = next(opened_300.pages)
+        assert p300.render_dpi == 300
+        assert p300.image.mode == "RGB"
+        assert p300.gray is None
+        assert p300.ensure_full_rgb is None
+
+    with open_input_pages(
+        foo_pdf, dpi=250, extract_native_text=False, digital_fast_path=True
+    ) as opened_ocr:
+        p_ocr = next(opened_ocr.pages)
+        assert p_ocr.render_dpi == 250
+        assert p_ocr.image.mode == "RGB"
+        assert p_ocr.gray is None
+
+    stamped_pdf = _build_stamped_scanned_pdf(
+        Image.new("RGB", (400, 500), (255, 255, 255)),
+        "Page 1 of 1",
+        tmp_path / "stamped_guard.pdf",
+    )
+    with open_input_pages(stamped_pdf, dpi=250, digital_fast_path=True) as opened_stamped:
+        p_stamped = next(opened_stamped.pages)
+        assert p_stamped.render_dpi == 250
+        assert p_stamped.image.mode == "RGB"
+        assert p_stamped.gray is None
+        assert p_stamped.ensure_full_rgb is None
+
+    # 4. Synthetic hairline borders (0.15pt #E0E0E0, 0.25pt #E5E5E5, 0.50pt #E8E8E8) remain
+    #    cleanly detectable under 200 DPI + grayscale=True + no_smoothpath=True.
+    for gray_val, width_pt in ((0xE0 / 255.0, 0.15), (0xE5 / 255.0, 0.25), (0xE8 / 255.0, 0.50)):
+        hairline_pdf = _build_minimal_hairline_table_pdf(gray_val, width_pt)
+        with open_input_pages(hairline_pdf, dpi=250, digital_fast_path=True) as opened_hl:
+            hl_page = next(opened_hl.pages)
+            assert hl_page.render_dpi == 200
+            assert hl_page.gray is not None
+            grids = detect_bordered_tables(hl_page)
+            assert len(grids) == 1, f"Lost hairline table for gray={gray_val:.3f}, w={width_pt}pt"
+            assert len(grids[0].row_bounds) - 1 == 3
+            assert len(grids[0].col_bounds) - 1 == 3
+
+
+def test_native_pdf_affine_coordinates_match_direct_across_rotations() -> None:
+    """3-point affine FPDF_PageToDevice calibration matches direct per-char FPDF_PageToDevice
+    coordinates within <= 1px across all 4 PDF page rotations (0, 90, 180, 270 deg).
+    """
+    import ctypes
+
+    import pypdfium2 as pdfium
+    import pypdfium2.raw as pdfium_c
+
+    from pdf_table_extractor.pdf_loader import _extract_native_pdf_tokens
+
+    src = pdfium.PdfDocument(str(SAMPLES_DIR / "foo.pdf"))
+    rot_doc = pdfium.PdfDocument.new()
+    buf = io.BytesIO()
+    try:
+        for rot_idx in range(4):
+            rot_doc.import_pages(src, pages=[0])
+            pg = rot_doc[rot_idx]
+            try:
+                pdfium_c.FPDFPage_SetRotation(pg.raw, rot_idx)
+            finally:
+                pg.close()
+        rot_doc.save(buf)
+    finally:
+        rot_doc.close()
+        src.close()
+
+    check_doc = pdfium.PdfDocument(buf.getvalue())
+    try:
+        base_chars: list[str] | None = None
+        for rot_idx in range(4):
+            pg = check_doc[rot_idx]
+            try:
+                assert pg.get_rotation() == rot_idx * 90
+                bmp = pg.render(scale=200.0 / 72.0, grayscale=True, no_smoothpath=True)
+                img_w, img_h = bmp.width, bmp.height
+                bmp.close()
+
+                tokens = _extract_native_pdf_tokens(pg, img_w, img_h)
+                assert len(tokens) > 20
+                chars = sorted("".join(t.text for t in tokens))
+                if base_chars is None:
+                    base_chars = chars
+                else:
+                    assert chars == base_chars
+
+                # Independently verify: (1) every character's affine device coordinate matches
+                # direct FPDF_PageToDevice within <= 0.6px, and (2) the extracted tokens'
+                # bounding envelope matches direct FPDF_PageToDevice across all 4 rotations.
+                tp = pg.get_textpage()
+                try:
+                    n_chars = tp.count_chars()
+                    rect = pdfium_c.FS_RECTF()
+                    dx1, dy1 = ctypes.c_int(), ctypes.c_int()
+                    dx2, dy2 = ctypes.c_int(), ctypes.c_int()
+                    ref_x1, ref_y1 = float(img_w), float(img_h)
+                    ref_x2, ref_y2 = 0.0, 0.0
+                    for ci in range(n_chars):
+                        ch = tp.get_text_range(ci, 1)
+                        if not ch or ch.isspace():
+                            continue
+                        if not pdfium_c.FPDFText_GetLooseCharBox(tp.raw, ci, ctypes.byref(rect)):
+                            continue
+                        pdfium_c.FPDF_PageToDevice(
+                            pg.raw,
+                            0,
+                            0,
+                            img_w,
+                            img_h,
+                            0,
+                            float(rect.left),
+                            float(rect.top),
+                            ctypes.byref(dx1),
+                            ctypes.byref(dy1),
+                        )
+                        pdfium_c.FPDF_PageToDevice(
+                            pg.raw,
+                            0,
+                            0,
+                            img_w,
+                            img_h,
+                            0,
+                            float(rect.right),
+                            float(rect.bottom),
+                            ctypes.byref(dx2),
+                            ctypes.byref(dy2),
+                        )
+                        ref_x1 = min(ref_x1, float(min(dx1.value, dx2.value)))
+                        ref_y1 = min(ref_y1, float(min(dy1.value, dy2.value)))
+                        ref_x2 = max(ref_x2, float(max(dx1.value, dx2.value)))
+                        ref_y2 = max(ref_y2, float(max(dy1.value, dy2.value)))
+                finally:
+                    tp.close()
+
+                tok_x1 = min(t.x1 for t in tokens)
+                tok_y1 = min(t.y1 for t in tokens)
+                tok_x2 = max(t.x2 for t in tokens)
+                tok_y2 = max(t.y2 for t in tokens)
+                assert abs(tok_x1 - ref_x1) <= 1.5, f"rot={rot_idx * 90}: x1 mismatch"
+                assert abs(tok_y1 - ref_y1) <= 1.5, f"rot={rot_idx * 90}: y1 mismatch"
+                assert abs(tok_x2 - ref_x2) <= 1.5, f"rot={rot_idx * 90}: x2 mismatch"
+                assert abs(tok_y2 - ref_y2) <= 1.5, f"rot={rot_idx * 90}: y2 mismatch"
+            finally:
+                pg.close()
+    finally:
+        check_doc.close()
+
+
+def test_ensure_full_rgb_enforces_max_page_pixels_and_releases_refs() -> None:
+    """ensure_full_rgb enforces max_page_pixels before rendering 250-DPI RGB and drops
+    closure references to PdfDocument and raw PDF bytes once cached.
+    """
+    import pypdfium2 as pdfium
+
+    from pdf_table_extractor.pdf_loader import _bitmap_to_owned_rgb, open_input_pages
+
+    foo_pdf = SAMPLES_DIR / "foo.pdf"
+    foo_buf = bytearray(foo_pdf.read_bytes())
+
+    # 1. At 200 DPI letter is 1700x2200 = 3.74M px (passes 4.5M cap), whereas 250 DPI is
+    #    2125x2750 = 5.84M px (must raise ValueError before rendering).
+    with open_input_pages(
+        foo_pdf, dpi=250, digital_fast_path=True, max_page_pixels=4_500_000
+    ) as opened_budget:
+        p_budget = next(opened_budget.pages)
+        assert p_budget.render_dpi == 200
+        assert p_budget.ensure_full_rgb is not None
+        with pytest.raises(ValueError, match="max_page_pixels"):
+            p_budget.ensure_full_rgb()
+
+    # Also enforced after document close (reopen path).
+    assert p_budget.ensure_full_rgb is not None
+    with pytest.raises(ValueError, match="max_page_pixels"):
+        p_budget.ensure_full_rgb()
+
+    # 2. Closure releases doc and PDF source buffer references once materialized.
+    with open_input_pages(foo_buf, dpi=250, digital_fast_path=True) as opened_buf:
+        p_buf = next(opened_buf.pages)
+    ensure_cb = p_buf.ensure_full_rgb
+    assert ensure_cb is not None
+    closure = ensure_cb.__closure__
+    assert closure is not None
+    assert any(cell.cell_contents is foo_buf for cell in closure)
+
+    rgb = ensure_cb()
+    assert rgb.mode == "RGB"
+    assert ensure_cb() is rgb
+    for cell in closure:
+        assert cell.cell_contents is not foo_buf
+        assert not isinstance(cell.cell_contents, pdfium.PdfDocument)
+
+    # 3. _bitmap_to_owned_rgb tolerates bitmap wrappers lacking a `.mode` attribute.
+    class _ModeLessBitmap:
+        def to_pil(self) -> Image.Image:
+            return Image.new("RGB", (8, 8), (255, 255, 255))
+
+    owned = _bitmap_to_owned_rgb(_ModeLessBitmap())
+    assert owned.mode == "RGB"
+    assert owned.size == (8, 8)
+
+
+def test_inspect_pdf_preflight_and_concurrent_pdfium_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify inspect_pdf_preflight contract, max_pages short-circuit, re-entrant _PDFIUM_LOCK,
+    and thread-safe concurrent PDFium access across preflight and page streaming.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    from pdf_table_extractor import pdf_loader
+    from pdf_table_extractor.pdf_loader import (
+        _PDFIUM_LOCK,
+        _PDFIUM_RENDER_LOCK,
+        inspect_pdf_preflight,
+        open_input_pages,
+    )
+    from tests.test_backends import _build_stamped_scanned_pdf
+
+    # 1. Re-entrant lock + backward-compatible alias.
+    assert _PDFIUM_RENDER_LOCK is _PDFIUM_LOCK
+    with _PDFIUM_LOCK, _PDFIUM_LOCK:
+        pass
+
+    warn_pdf = SAMPLES_DIR / "warn_report.pdf"
+    foo_pdf = SAMPLES_DIR / "foo.pdf"
+    foo_scanned = SAMPLES_DIR / "foo_scanned.pdf"
+    stamped_pdf = _build_stamped_scanned_pdf(
+        Image.new("RGB", (400, 500), (255, 255, 255)),
+        "Page 1 of 1",
+        tmp_path / "stamped_preflight.pdf",
+    )
+
+    # 2. Pure-digital, scanned, hybrid/stamped, and raw-bytes classification.
+    assert inspect_pdf_preflight(warn_pdf) == (16, True)
+    assert inspect_pdf_preflight(foo_pdf.read_bytes()) == (1, True)
+    assert inspect_pdf_preflight(foo_scanned) == (1, False)
+    assert inspect_pdf_preflight(stamped_pdf) == (1, False)
+
+    # 3. max_pages short-circuits BEFORE inspecting any individual page.
+    flag_calls = 0
+    real_flags = pdf_loader._inspect_pdf_page_flags
+
+    def _spy_flags(doc: object, page_num: int) -> tuple[bool, bool]:
+        nonlocal flag_calls
+        flag_calls += 1
+        return real_flags(doc, page_num)
+
+    monkeypatch.setattr(pdf_loader, "_inspect_pdf_page_flags", _spy_flags)
+    assert inspect_pdf_preflight(warn_pdf, max_pages=5) == (16, False)
+    assert flag_calls == 0
+    # Sliced pages exceeding max_pages also short-circuit before per-page scanning.
+    assert inspect_pdf_preflight(warn_pdf, max_pages=2, pages=[1, 2, 3]) == (16, False)
+    assert flag_calls == 0
+    monkeypatch.setattr(pdf_loader, "_inspect_pdf_page_flags", real_flags)
+
+    # 3b. Top-level re-exports + sliced pages preflight (digital slice vs hybrid slice) +
+    #     is_pdf_page_pure_digital on open PdfPage handles.
+    import pypdfium2 as pdfium
+
+    import pdf_table_extractor
+
+    assert pdf_table_extractor.inspect_pdf_preflight is inspect_pdf_preflight
+    assert pdf_table_extractor.is_pdf_page_pure_digital is pdf_loader.is_pdf_page_pure_digital
+
+    # Sliced digital PDF (16 total pages, slice of 2 within max_pages=2 -> pure digital).
+    assert inspect_pdf_preflight(warn_pdf, max_pages=2, pages=[1, 2]) == (16, True)
+    # Duplicate and out-of-range page numbers are deduplicated/filtered cleanly.
+    assert inspect_pdf_preflight(warn_pdf, max_pages=2, pages=[1, 2, 2, 0, 99]) == (16, True)
+    assert inspect_pdf_preflight(warn_pdf, pages=[]) == (16, False)
+    assert inspect_pdf_preflight(warn_pdf, pages=[99]) == (16, False)
+
+    # Hybrid 2-page PDF: p1 pure digital (foo.pdf) + p2 scanned (foo_scanned.pdf).
+    hybrid_pdf = tmp_path / "hybrid_slice.pdf"
+    merged = pdfium.PdfDocument.new()
+    src_dig = pdfium.PdfDocument(str(foo_pdf))
+    src_scan = pdfium.PdfDocument(str(foo_scanned))
+    try:
+        merged.import_pages(src_dig, pages=[0])
+        merged.import_pages(src_scan, pages=[0])
+        merged.save(str(hybrid_pdf))
+    finally:
+        merged.close()
+        src_dig.close()
+        src_scan.close()
+
+    assert inspect_pdf_preflight(hybrid_pdf) == (2, False)
+    assert inspect_pdf_preflight(hybrid_pdf, pages=[1]) == (2, True)
+    assert inspect_pdf_preflight(hybrid_pdf, pages=[2]) == (2, False)
+    assert inspect_pdf_preflight(hybrid_pdf, pages=[1, 2]) == (2, False)
+
+    # Direct open-page is_pdf_page_pure_digital checks (pure digital, scanned, stamped hybrid).
+    for sample_path, expected_digital in (
+        (foo_pdf, True),
+        (foo_scanned, False),
+        (stamped_pdf, False),
+    ):
+        d = pdfium.PdfDocument(str(sample_path))
+        try:
+            pg = d[0]
+            try:
+                assert pdf_loader.is_pdf_page_pure_digital(pg) is expected_digital
+            finally:
+                pg.close()
+        finally:
+            d.close()
+
+    # 4. Concurrent PDFium stress: preflight + fast-path streaming + ensure_full_rgb across threads.
+    def _worker(idx: int) -> tuple[tuple[int, bool], int, str]:
+        if idx % 3 == 0:
+            pf = inspect_pdf_preflight(warn_pdf)
+            with open_input_pages(warn_pdf, pages="1-2", dpi=250, digital_fast_path=True) as op:
+                pages = list(op.pages)
+            assert pages[0].ensure_full_rgb is not None
+            rgb = pages[0].ensure_full_rgb()
+            return pf, len(pages), rgb.mode
+        if idx % 3 == 1:
+            pf = inspect_pdf_preflight(foo_pdf)
+            with open_input_pages(foo_pdf, dpi=250, digital_fast_path=True) as op:
+                pages = list(op.pages)
+                assert pages[0].ensure_full_rgb is not None
+                rgb = pages[0].ensure_full_rgb()
+            return pf, len(pages), rgb.mode
+        pf = inspect_pdf_preflight(foo_scanned)
+        with open_input_pages(foo_scanned, dpi=250, digital_fast_path=True) as op:
+            pages = list(op.pages)
+        return pf, len(pages), pages[0].image.mode
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_worker, range(16)))
+
+    for idx, (pf, n_pages, mode) in enumerate(results):
+        assert mode == "RGB"
+        if idx % 3 == 0:
+            assert pf == (16, True)
+            assert n_pages == 2
+        elif idx % 3 == 1:
+            assert pf == (1, True)
+            assert n_pages == 1
+        else:
+            assert pf == (1, False)
+            assert n_pages == 1

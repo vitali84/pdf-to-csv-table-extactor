@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import ctypes
 import io
 import re
+import threading
 import unicodedata
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 from PIL import Image, ImageOps, ImageSequence, UnidentifiedImageError
@@ -20,6 +23,10 @@ from pdf_table_extractor.preprocess import clean_cell_text
 MIN_EMBEDDED_IMAGE_PX = 64
 MIN_EMBEDDED_PAGE_COVERAGE = 0.08  # Ignore tiny logos/icons (< 8% of page area) on vector pages.
 DEFAULT_MAX_PAGE_PIXELS = 85_000_000
+DIGITAL_FAST_PATH_DPI = 200
+_PDFIUM_LOCK = threading.RLock()
+_PDFIUM_RENDER_LOCK = _PDFIUM_LOCK  # backward-compatible alias
+_UC_CATEGORY = unicodedata.category
 
 SUPPORTED_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"}
@@ -84,15 +91,27 @@ def _file_is_pdf(path: Path) -> bool:
     return path.suffix.lower() == ".pdf"
 
 
-def _open_pdf_document(pdf_source: str | Path | bytes | bytearray) -> pdfium.PdfDocument:
+def _open_pdf_document(
+    pdf_source: str | Path | bytes | bytearray,
+    *,
+    password: str | None = None,
+) -> pdfium.PdfDocument:
     """Open a PDF document via PDFium, raising clean ValueError on corrupt/encrypted files."""
     try:
         if isinstance(pdf_source, (bytes, bytearray)):
-            return pdfium.PdfDocument(bytes(pdf_source))
+            raw_bytes = bytes(pdf_source)
+            with _PDFIUM_LOCK:
+                if password is None:
+                    return pdfium.PdfDocument(raw_bytes)
+                return pdfium.PdfDocument(raw_bytes, password=password)
         path = Path(pdf_source)
         if not path.is_file():
             raise FileNotFoundError(f"PDF file not found: {path}")
-        return pdfium.PdfDocument(str(path))
+        path_str = str(path)
+        with _PDFIUM_LOCK:
+            if password is None:
+                return pdfium.PdfDocument(path_str)
+            return pdfium.PdfDocument(path_str, password=password)
     except FileNotFoundError:
         raise
     except pdfium.PdfiumError as exc:
@@ -126,11 +145,23 @@ def _check_pixel_budget(
 
 def _to_opaque_rgb(img: Image.Image) -> Image.Image:
     """Convert any PIL image to opaque RGB, compositing transparency onto white."""
+    if img.mode == "RGB":
+        return img
     if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
         rgba = img.convert("RGBA")
         background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
         return Image.alpha_composite(background, rgba).convert("RGB")
     return img.convert("RGB")
+
+
+def _bitmap_to_owned_rgb(bitmap: pdfium.PdfBitmap) -> Image.Image:
+    """Extract an independent opaque RGB PIL image from a PDFium bitmap with minimal copies."""
+    raw_pil: Image.Image = bitmap.to_pil()
+    if raw_pil.mode == "RGB":
+        # Pillow's raw BGR decoder already copies pixels into a fresh PIL buffer; only modes
+        # that may share PDFium's raw buffer need an explicit .copy() before bitmap.close().
+        return raw_pil.copy() if getattr(bitmap, "mode", None) in ("RGB", "RGBX") else raw_pil
+    return _to_opaque_rgb(raw_pil)
 
 
 def _count_image_frames(source: Path | bytes | bytearray | Image.Image) -> int:
@@ -302,6 +333,15 @@ def _extract_native_pdf_tokens(
     with the rendered bitmap. Returns an empty tuple for scanned/image-only pages or pages
     whose font ToUnicode CMap produces garbled replacement/private-use glyphs.
     """
+    with _PDFIUM_LOCK:
+        return _extract_native_pdf_tokens_locked(page, img_w, img_h)
+
+
+def _extract_native_pdf_tokens_locked(
+    page: pdfium.PdfPage,
+    img_w: int,
+    img_h: int,
+) -> tuple[OcrToken, ...]:
     textpage = None
     try:
         textpage = page.get_textpage()
@@ -312,63 +352,96 @@ def _extract_native_pdf_tokens(
         # Read each character directly by its PDFium char index via FPDFText_GetUnicode so
         # indices stay strictly 1-to-1 with textpage.get_charbox(idx, loose=True) (unlike
         # get_text_range(), whose string length can diverge from count_chars()).
+        tp_raw = getattr(textpage, "raw", textpage)
+        get_unicode = pdfium_c.FPDFText_GetUnicode
         indexed_chars: list[tuple[int, str]] = []
+        non_ws_count = 0
+        garbled = 0
         raw_idx = 0
         while raw_idx < n_chars:
-            cp = int(pdfium_c.FPDFText_GetUnicode(textpage, raw_idx))
+            cp = int(get_unicode(tp_raw, raw_idx))
             if cp == 0 or cp > 0x10FFFF:
                 indexed_chars.append((raw_idx, "\x00"))
                 raw_idx += 1
                 continue
             if 0xD800 <= cp <= 0xDBFF and raw_idx + 1 < n_chars:
-                cp2 = int(pdfium_c.FPDFText_GetUnicode(textpage, raw_idx + 1))
+                cp2 = int(get_unicode(tp_raw, raw_idx + 1))
                 if 0xDC00 <= cp2 <= 0xDFFF:
                     combined = 0x10000 + ((cp - 0xD800) << 10) + (cp2 - 0xDC00)
-                    indexed_chars.append((raw_idx, chr(combined)))
+                    ch = chr(combined)
+                    indexed_chars.append((raw_idx, ch))
+                    if not ch.isspace():
+                        non_ws_count += 1
                     raw_idx += 2
                     continue
             if 0xD800 <= cp <= 0xDFFF:
                 raw_idx += 1
                 continue
-            indexed_chars.append((raw_idx, chr(cp)))
+            ch = chr(cp)
+            indexed_chars.append((raw_idx, ch))
+            if not ch.isspace():
+                non_ws_count += 1
+                if cp == 0xFFFD or 0xE000 <= cp <= 0xF8FF:
+                    garbled += 1
             raw_idx += 1
 
-        non_ws = [ch for _, ch in indexed_chars if not ch.isspace() and ch != "\x00"]
-        if len(non_ws) < 3:
+        if non_ws_count < 3:
             return ()
 
         # Reject broken/garbled ToUnicode font maps so `text_source="auto"` falls back to OCR.
-        garbled = sum(1 for ch in non_ws if ch == "\ufffd" or 0xE000 <= ord(ch) <= 0xF8FF)
-        if (garbled / len(non_ws)) > 0.15:
+        if (garbled / non_ws_count) > 0.15:
             return ()
 
+        # Calibrate the exact page->device 2D affine transform using 3 FPDF_PageToDevice probes
+        # (handles 0/90/180/270 rotations, non-zero CropBoxes, and test mocks while avoiding
+        # 2*N ctypes round-trips per page).
+        span = 100000.0
         c_x = pdfium_c.c_int()
         c_y = pdfium_c.c_int()
+        cx_ref = ctypes.byref(c_x)
+        cy_ref = ctypes.byref(c_y)
+        page_to_dev = pdfium_c.FPDF_PageToDevice
+        page_raw = getattr(page, "raw", page)
 
-        def _to_device(px: float, py: float) -> tuple[float, float]:
-            pdfium_c.FPDF_PageToDevice(
-                page,
-                0,
-                0,
-                img_w,
-                img_h,
-                0,
-                px,
-                py,
-                pdfium_c.byref(c_x),
-                pdfium_c.byref(c_y),
-            )
-            return float(c_x.value), float(c_y.value)
+        page_to_dev(page_raw, 0, 0, img_w, img_h, 0, 0.0, 0.0, cx_ref, cy_ref)
+        x0, y0 = float(c_x.value), float(c_y.value)
+        page_to_dev(page_raw, 0, 0, img_w, img_h, 0, span, 0.0, cx_ref, cy_ref)
+        ax = (float(c_x.value) - x0) / span
+        ay = (float(c_y.value) - y0) / span
+        page_to_dev(page_raw, 0, 0, img_w, img_h, 0, 0.0, span, cx_ref, cy_ref)
+        bx = (float(c_x.value) - x0) / span
+        by = (float(c_y.value) - y0) / span
+
+        use_raw_charbox = hasattr(textpage, "raw") and hasattr(pdfium_c, "FPDFText_GetLooseCharBox")
+        if use_raw_charbox:
+            get_loose = pdfium_c.FPDFText_GetLooseCharBox
+            get_charbox_raw = pdfium_c.FPDFText_GetCharBox
+            rect = pdfium_c.FS_RECTF()
+            rect_ref = ctypes.byref(rect)
+            c_left = ctypes.c_double()
+            c_right = ctypes.c_double()
+            c_bottom = ctypes.c_double()
+            c_top = ctypes.c_double()
+            l_ref = ctypes.byref(c_left)
+            r_ref = ctypes.byref(c_right)
+            b_ref = ctypes.byref(c_bottom)
+            t_ref = ctypes.byref(c_top)
 
         words: list[OcrToken] = []
         cur_chars: list[str] = []
         cur_box: list[float] | None = None
         cur_dir = 0  # 0 = undecided, +1 = LTR, -1 = RTL
+        f_img_w = float(img_w)
+        f_img_h = float(img_h)
 
         def _flush() -> None:
             nonlocal cur_chars, cur_box, cur_dir
             if cur_chars and cur_box is not None:
-                txt = clean_cell_text("".join(cur_chars), strip_pipes=False)
+                raw_s = "".join(cur_chars)
+                if raw_s.isascii() and raw_s.isprintable() and " " not in raw_s:
+                    txt = raw_s
+                else:
+                    txt = clean_cell_text(raw_s, strip_pipes=False)
                 if (
                     txt
                     and cur_box[2] > 0
@@ -379,10 +452,10 @@ def _extract_native_pdf_tokens(
                     words.append(
                         OcrToken(
                             text=txt,
-                            x1=max(0.0, cur_box[0]),
-                            y1=max(0.0, cur_box[1]),
-                            x2=min(float(img_w), cur_box[2]),
-                            y2=min(float(img_h), cur_box[3]),
+                            x1=0.0 if cur_box[0] < 0.0 else cur_box[0],
+                            y1=0.0 if cur_box[1] < 0.0 else cur_box[1],
+                            x2=f_img_w if cur_box[2] > f_img_w else cur_box[2],
+                            y2=f_img_h if cur_box[3] > f_img_h else cur_box[3],
                             confidence=1.0,
                         )
                     )
@@ -391,31 +464,50 @@ def _extract_native_pdf_tokens(
             cur_dir = 0
 
         for idx, ch in indexed_chars:
-            if ch.isspace() or ch in ("\r", "\n", "\x00"):
+            if ch == "\x00" or ch == " " or ch == "\r" or ch == "\n" or ch.isspace():
                 _flush()
                 continue
-            try:
-                left, bottom, right, top = textpage.get_charbox(idx, loose=True)
-            except Exception:
-                continue
+            if use_raw_charbox:
+                if get_loose(tp_raw, idx, rect_ref):
+                    left = float(rect.left)
+                    bottom = float(rect.bottom)
+                    right = float(rect.right)
+                    top = float(rect.top)
+                elif get_charbox_raw(tp_raw, idx, l_ref, r_ref, b_ref, t_ref):
+                    left = float(c_left.value)
+                    bottom = float(c_bottom.value)
+                    right = float(c_right.value)
+                    top = float(c_top.value)
+                else:
+                    continue
+            else:
+                try:
+                    left, bottom, right, top = textpage.get_charbox(idx, loose=True)
+                except Exception:
+                    continue
             if right <= left and top <= bottom:
                 continue
 
-            dx1, dy1 = _to_device(left, top)
-            dx2, dy2 = _to_device(right, bottom)
+            dx1 = float(round(x0 + ax * left + bx * top))
+            dy1 = float(round(y0 + ay * left + by * top))
+            dx2 = float(round(x0 + ax * right + bx * bottom))
+            dy2 = float(round(y0 + ay * right + by * bottom))
             x1, x2 = (dx1, dx2) if dx1 <= dx2 else (dx2, dx1)
             y1, y2 = (dy1, dy2) if dy1 <= dy2 else (dy2, dy1)
-            ch_h = max(2.0, y2 - y1)
+            ch_h = 2.0 if (y2 - y1) < 2.0 else (y2 - y1)
 
             if cur_box is not None:
-                prev_h = max(2.0, cur_box[3] - cur_box[1])
-                max_h = max(prev_h, ch_h)
+                prev_h = cur_box[3] - cur_box[1]
+                if prev_h < 2.0:
+                    prev_h = 2.0
+                max_h = prev_h if prev_h >= ch_h else ch_h
                 same_line = abs(0.5 * (y1 + y2) - 0.5 * (cur_box[1] + cur_box[3])) <= 0.5 * max_h
-                is_combining = unicodedata.category(ch).startswith("M")
                 if not same_line:
                     _flush()
-                elif is_combining and (
-                    x1 >= cur_box[0] - 0.35 * max_h and x2 <= cur_box[2] + 0.35 * max_h
+                elif (
+                    ord(ch) >= 0x300
+                    and _UC_CATEGORY(ch).startswith("M")
+                    and (x1 >= cur_box[0] - 0.35 * max_h and x2 <= cur_box[2] + 0.35 * max_h)
                 ):
                     pass
                 else:
@@ -457,10 +549,14 @@ def _extract_native_pdf_tokens(
                 cur_dir = 0
             else:
                 cur_chars.append(ch)
-                cur_box[0] = min(cur_box[0], x1)
-                cur_box[1] = min(cur_box[1], y1)
-                cur_box[2] = max(cur_box[2], x2)
-                cur_box[3] = max(cur_box[3], y2)
+                if x1 < cur_box[0]:
+                    cur_box[0] = x1
+                if y1 < cur_box[1]:
+                    cur_box[1] = y1
+                if x2 > cur_box[2]:
+                    cur_box[2] = x2
+                if y2 > cur_box[3]:
+                    cur_box[3] = y2
 
         _flush()
         return tuple(words)
@@ -477,20 +573,21 @@ def _page_has_large_raster_image(page: pdfium.PdfPage) -> bool:
     Uses PDFium page-object bounding boxes only (no bitmap decoding), so pure vector digital
     PDFs pay negligible overhead while stamped/hybrid scanned PDFs are detected for deskewing.
     """
-    try:
-        page_w, page_h = page.get_size()
-        page_area = max(1.0, float(page_w) * float(page_h))
-        for obj in page.get_objects(filter=[pdfium_c.FPDF_PAGEOBJ_IMAGE]):
-            try:
-                left, bottom, right, top = obj.get_bounds()
-                obj_area = max(0.0, float(right - left)) * max(0.0, float(top - bottom))
-                if (obj_area / page_area) >= MIN_EMBEDDED_PAGE_COVERAGE:
-                    return True
-            except Exception:
-                continue
-    except Exception:
+    with _PDFIUM_LOCK:
+        try:
+            page_w, page_h = page.get_size()
+            page_area = max(1.0, float(page_w) * float(page_h))
+            for obj in page.get_objects(filter=[pdfium_c.FPDF_PAGEOBJ_IMAGE]):
+                try:
+                    left, bottom, right, top = obj.get_bounds()
+                    obj_area = max(0.0, float(right - left)) * max(0.0, float(top - bottom))
+                    if (obj_area / page_area) >= MIN_EMBEDDED_PAGE_COVERAGE:
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            return False
         return False
-    return False
 
 
 def _render_page(
@@ -502,9 +599,115 @@ def _render_page(
     max_page_pixels: int | None = DEFAULT_MAX_PAGE_PIXELS,
     accumulated_pixels: int = 0,
     max_total_pixels: int | None = None,
+    digital_fast_path: bool = False,
+    preflight_flags: tuple[bool, bool] | None = None,
+    ensure_full_rgb_factory: Callable[[int, int], Callable[[], Image.Image]] | None = None,
 ) -> tuple[PageImage, int]:
-    scale = max(72, min(600, dpi)) / 72.0
+    with _PDFIUM_LOCK:
+        return _render_page_locked(
+            page,
+            page_number,
+            dpi,
+            extract_native_text=extract_native_text,
+            max_page_pixels=max_page_pixels,
+            accumulated_pixels=accumulated_pixels,
+            max_total_pixels=max_total_pixels,
+            digital_fast_path=digital_fast_path,
+            preflight_flags=preflight_flags,
+            ensure_full_rgb_factory=ensure_full_rgb_factory,
+        )
+
+
+def _render_page_locked(
+    page: pdfium.PdfPage,
+    page_number: int,
+    dpi: int,
+    *,
+    extract_native_text: bool = True,
+    max_page_pixels: int | None = DEFAULT_MAX_PAGE_PIXELS,
+    accumulated_pixels: int = 0,
+    max_total_pixels: int | None = None,
+    digital_fast_path: bool = False,
+    preflight_flags: tuple[bool, bool] | None = None,
+    ensure_full_rgb_factory: Callable[[int, int], Callable[[], Image.Image]] | None = None,
+) -> tuple[PageImage, int]:
+    clamped_dpi = max(72, min(600, dpi))
     page_w_pt, page_h_pt = page.get_size()
+
+    if preflight_flags is not None:
+        has_usable_text, has_raster_scan = preflight_flags
+    else:
+        has_raster_scan = _page_has_large_raster_image(page)
+        has_usable_text = False
+        if digital_fast_path and extract_native_text and clamped_dpi == 250 and not has_raster_scan:
+            tp_probe = None
+            try:
+                tp_probe = page.get_textpage()
+                has_usable_text = _textpage_has_usable_native_text(tp_probe)
+            except Exception:
+                has_usable_text = False
+            finally:
+                if tp_probe is not None:
+                    tp_probe.close()
+
+    use_digital_fast = (
+        digital_fast_path
+        and extract_native_text
+        and clamped_dpi == 250
+        and has_usable_text
+        and not has_raster_scan
+    )
+
+    if use_digital_fast:
+        fast_dpi = DIGITAL_FAST_PATH_DPI
+        fast_scale = fast_dpi / 72.0
+        est_w = max(1, round(float(page_w_pt) * fast_scale))
+        est_h = max(1, round(float(page_h_pt) * fast_scale))
+        new_total = _check_pixel_budget(
+            est_w,
+            est_h,
+            page_number=page_number,
+            max_page_pixels=max_page_pixels,
+            accumulated_pixels=accumulated_pixels,
+            max_total_pixels=max_total_pixels,
+        )
+        bitmap = page.render(scale=fast_scale, grayscale=True, no_smoothpath=True)
+        try:
+            raw_gray = np.asarray(bitmap.to_numpy(), dtype=np.uint8)
+            if raw_gray.ndim == 3:
+                raw_gray = raw_gray[:, :, 0]
+            gray = np.ascontiguousarray(raw_gray.copy())
+        finally:
+            bitmap.close()
+
+        img_h, img_w = int(gray.shape[0]), int(gray.shape[1])
+        native_tokens = _extract_native_pdf_tokens(page, img_w, img_h)
+        if native_tokens:
+            pil_gray = Image.fromarray(gray, mode="L")
+            ensure_cb = (
+                ensure_full_rgb_factory(page_number, clamped_dpi)
+                if ensure_full_rgb_factory is not None
+                else None
+            )
+            return (
+                PageImage(
+                    page_number=page_number,
+                    image_index=0,
+                    image=pil_gray,
+                    width=img_w,
+                    height=img_h,
+                    source_mode="render",
+                    native_tokens=native_tokens,
+                    has_native_text=True,
+                    has_raster_scan=False,
+                    gray=gray,
+                    render_dpi=fast_dpi,
+                    ensure_full_rgb=ensure_cb,
+                ),
+                new_total,
+            )
+
+    scale = clamped_dpi / 72.0
     est_w = max(1, round(float(page_w_pt) * scale))
     est_h = max(1, round(float(page_h_pt) * scale))
     new_total = _check_pixel_budget(
@@ -517,14 +720,13 @@ def _render_page(
     )
     bitmap = page.render(scale=scale)
     try:
-        pil_image = _to_opaque_rgb(bitmap.to_pil()).copy()
+        pil_image = _bitmap_to_owned_rgb(bitmap)
     finally:
         bitmap.close()
 
-    native_tokens: tuple[OcrToken, ...] = ()
+    native_tokens = ()
     if extract_native_text:
         native_tokens = _extract_native_pdf_tokens(page, pil_image.width, pil_image.height)
-    has_raster_scan = _page_has_large_raster_image(page)
 
     return (
         PageImage(
@@ -537,6 +739,9 @@ def _render_page(
             native_tokens=native_tokens if native_tokens else None,
             has_native_text=bool(native_tokens),
             has_raster_scan=has_raster_scan,
+            gray=None,
+            render_dpi=clamped_dpi,
+            ensure_full_rgb=None,
         ),
         new_total,
     )
@@ -551,6 +756,24 @@ def _extract_embedded_images(
     max_total_pixels: int | None = None,
 ) -> tuple[list[PageImage], int]:
     """Extract substantial embedded raster images from a PDF page via PDFium page objects."""
+    with _PDFIUM_LOCK:
+        return _extract_embedded_images_locked(
+            page,
+            page_number,
+            max_page_pixels=max_page_pixels,
+            accumulated_pixels=accumulated_pixels,
+            max_total_pixels=max_total_pixels,
+        )
+
+
+def _extract_embedded_images_locked(
+    page: pdfium.PdfPage,
+    page_number: int,
+    *,
+    max_page_pixels: int | None = DEFAULT_MAX_PAGE_PIXELS,
+    accumulated_pixels: int = 0,
+    max_total_pixels: int | None = None,
+) -> tuple[list[PageImage], int]:
     extracted: list[PageImage] = []
     small_fallback: list[PageImage] = []
     img_idx = 0
@@ -584,7 +807,7 @@ def _extract_embedded_images(
             except Exception:
                 bitmap = obj.get_bitmap(render=False)
             # Copy pixels into an independent PIL buffer before releasing the PDFium bitmap.
-            pil_image = _to_opaque_rgb(bitmap.to_pil()).copy()
+            pil_image = _bitmap_to_owned_rgb(bitmap)
         except Exception:
             continue
         finally:
@@ -674,35 +897,36 @@ class OpenedInputPages:
 
 def _textpage_has_usable_native_text(textpage: Any) -> bool:
     """Return True if a PDF textpage has >= 3 non-whitespace chars and a non-garbled CMap."""
-    n_chars = int(textpage.count_chars())
-    if n_chars < 3:
-        return False
+    with _PDFIUM_LOCK:
+        n_chars = int(textpage.count_chars())
+        if n_chars < 3:
+            return False
 
-    get_bounded = getattr(textpage, "get_text_bounded", None)
-    if callable(get_bounded):
-        text = str(get_bounded())
-    else:
-        chars: list[str] = []
-        raw_idx = 0
-        while raw_idx < n_chars:
-            cp = int(pdfium_c.FPDFText_GetUnicode(textpage, raw_idx))
-            if cp == 0 or cp > 0x10FFFF:
-                chars.append("\x00")
-                raw_idx += 1
-                continue
-            if 0xD800 <= cp <= 0xDBFF and raw_idx + 1 < n_chars:
-                cp2 = int(pdfium_c.FPDFText_GetUnicode(textpage, raw_idx + 1))
-                if 0xDC00 <= cp2 <= 0xDFFF:
-                    combined = 0x10000 + ((cp - 0xD800) << 10) + (cp2 - 0xDC00)
-                    chars.append(chr(combined))
-                    raw_idx += 2
+        get_bounded = getattr(textpage, "get_text_bounded", None)
+        if callable(get_bounded):
+            text = str(get_bounded())
+        else:
+            chars: list[str] = []
+            raw_idx = 0
+            while raw_idx < n_chars:
+                cp = int(pdfium_c.FPDFText_GetUnicode(textpage, raw_idx))
+                if cp == 0 or cp > 0x10FFFF:
+                    chars.append("\x00")
+                    raw_idx += 1
                     continue
-            if 0xD800 <= cp <= 0xDFFF:
+                if 0xD800 <= cp <= 0xDBFF and raw_idx + 1 < n_chars:
+                    cp2 = int(pdfium_c.FPDFText_GetUnicode(textpage, raw_idx + 1))
+                    if 0xDC00 <= cp2 <= 0xDFFF:
+                        combined = 0x10000 + ((cp - 0xD800) << 10) + (cp2 - 0xDC00)
+                        chars.append(chr(combined))
+                        raw_idx += 2
+                        continue
+                if 0xD800 <= cp <= 0xDFFF:
+                    raw_idx += 1
+                    continue
+                chars.append(chr(cp))
                 raw_idx += 1
-                continue
-            chars.append(chr(cp))
-            raw_idx += 1
-        text = "".join(chars)
+            text = "".join(chars)
 
     non_ws = [ch for ch in text if not ch.isspace() and ch != "\x00"]
     if len(non_ws) < 3:
@@ -711,20 +935,91 @@ def _textpage_has_usable_native_text(textpage: Any) -> bool:
     return (garbled / len(non_ws)) <= 0.15
 
 
+def is_pdf_page_pure_digital(page: Any) -> bool:
+    """Thread-safely return True if an open `pypdfium2.PdfPage` has usable native text and
+    no large embedded raster image (>= 8% of page area).
+    """
+    with _PDFIUM_LOCK:
+        try:
+            textpage = page.get_textpage()
+            try:
+                has_usable_text = _textpage_has_usable_native_text(textpage)
+            finally:
+                textpage.close()
+            if not has_usable_text:
+                return False
+            return not _page_has_large_raster_image(page)
+        except Exception:
+            return False
+
+
+def _inspect_pdf_page_flags(doc: pdfium.PdfDocument, page_num: int) -> tuple[bool, bool]:
+    """Return `(has_usable_native_text, has_large_raster_image)` for 1-indexed `page_num`."""
+    with _PDFIUM_LOCK:
+        page = doc[page_num - 1]
+        try:
+            textpage = page.get_textpage()
+            try:
+                has_usable_text = _textpage_has_usable_native_text(textpage)
+            finally:
+                textpage.close()
+            has_raster = _page_has_large_raster_image(page)
+            return has_usable_text, has_raster
+        except Exception:
+            return False, True
+        finally:
+            page.close()
+
+
+def inspect_pdf_preflight(
+    pdf_source: Path | str | bytes | bytearray,
+    *,
+    password: str | None = None,
+    max_pages: int | None = None,
+    pages: Sequence[int] | None = None,
+) -> tuple[int, bool]:
+    """Thread-safely inspect PDF `(page_count, is_pure_digital)` under `_PDFIUM_LOCK`.
+
+    When `pages` is provided, inspects only those unique valid 1-based page numbers and checks
+    `max_pages` against `len(target_pages)` rather than `page_count`. If the page count to
+    inspect exceeds `max_pages` (or no valid pages are selected), skips per-page inspection and
+    returns `(page_count, False)`.
+    """
+    with _PDFIUM_LOCK:
+        doc = _open_pdf_document(pdf_source, password=password)
+        try:
+            page_count = len(doc)
+            if page_count == 0:
+                return 0, False
+            target_pages: Sequence[int]
+            if pages is None:
+                target_pages = range(1, page_count + 1)
+            else:
+                seen: set[int] = set()
+                filtered: list[int] = []
+                for raw_p in pages:
+                    p = int(raw_p)
+                    if 1 <= p <= page_count and p not in seen:
+                        seen.add(p)
+                        filtered.append(p)
+                target_pages = filtered
+            if not target_pages:
+                return page_count, False
+            if max_pages is not None and len(target_pages) > max_pages:
+                return page_count, False
+            for page_num in target_pages:
+                has_usable_text, has_raster = _inspect_pdf_page_flags(doc, page_num)
+                if (not has_usable_text) or has_raster:
+                    return page_count, False
+            return page_count, True
+        finally:
+            doc.close()
+
+
 def _pdf_page_needs_ocr(doc: pdfium.PdfDocument, page_num: int) -> bool:
     """Return True if 1-indexed `page_num` in `doc` lacks usable native text or has a large scan."""
-    page = doc[page_num - 1]
-    try:
-        textpage = page.get_textpage()
-        try:
-            has_usable_text = _textpage_has_usable_native_text(textpage)
-        finally:
-            textpage.close()
-        return (not has_usable_text) or _page_has_large_raster_image(page)
-    except Exception:
-        return True
-    finally:
-        page.close()
+    has_usable_text, has_raster = _inspect_pdf_page_flags(doc, page_num)
+    return (not has_usable_text) or has_raster
 
 
 def _estimate_pdf_ocr_pages(
@@ -732,6 +1027,7 @@ def _estimate_pdf_ocr_pages(
     target_pages: Sequence[int],
     *,
     extract_native_text: bool,
+    page_flags: dict[int, tuple[bool, bool]] | None = None,
 ) -> int:
     """Cheaply estimate how many PDF pages will need OCR without rendering any bitmaps."""
     if not target_pages:
@@ -739,7 +1035,79 @@ def _estimate_pdf_ocr_pages(
     if not extract_native_text:
         return len(target_pages)
 
-    return sum(1 for page_num in target_pages if _pdf_page_needs_ocr(doc, page_num))
+    ocr_count = 0
+    for page_num in target_pages:
+        has_usable_text, has_raster = _inspect_pdf_page_flags(doc, page_num)
+        if page_flags is not None:
+            page_flags[page_num] = (has_usable_text, has_raster)
+        if (not has_usable_text) or has_raster:
+            ocr_count += 1
+    return ocr_count
+
+
+def _build_ensure_full_rgb(
+    page_num: int,
+    full_dpi: int,
+    doc: pdfium.PdfDocument,
+    pdf_source: str | Path | bytes | bytearray,
+    doc_closed_flag: list[bool],
+    max_page_pixels: int | None,
+) -> Callable[[], Image.Image]:
+    """Build a thread-safe lazy full-DPI RGB fallback closure that checks `max_page_pixels`
+    before rendering and releases `doc`/`pdf_source` references once materialized.
+    """
+    cached: Image.Image | None = None
+    doc_ref: pdfium.PdfDocument | None = doc
+    source_ref: str | Path | bytes | bytearray | None = pdf_source
+    closed_flag_ref: list[bool] | None = doc_closed_flag
+
+    def _ensure() -> Image.Image:
+        nonlocal cached, doc_ref, source_ref, closed_flag_ref
+        if cached is not None:
+            return cached
+        full_scale = max(72, min(600, full_dpi)) / 72.0
+        with _PDFIUM_LOCK:
+            if cached is not None:
+                return cached
+            temp_doc: pdfium.PdfDocument | None = None
+            if doc_ref is not None and closed_flag_ref is not None and not closed_flag_ref[0]:
+                active_doc = doc_ref
+            else:
+                if source_ref is None:
+                    raise RuntimeError("PDF source is no longer available for RGB fallback.")
+                temp_doc = _open_pdf_document(source_ref)
+                active_doc = temp_doc
+            try:
+                pg = active_doc[page_num - 1]
+                try:
+                    pg_w_pt, pg_h_pt = pg.get_size()
+                    est_w = max(1, round(float(pg_w_pt) * full_scale))
+                    est_h = max(1, round(float(pg_h_pt) * full_scale))
+                    _check_pixel_budget(
+                        est_w,
+                        est_h,
+                        page_number=page_num,
+                        max_page_pixels=max_page_pixels,
+                        accumulated_pixels=0,
+                        max_total_pixels=None,
+                    )
+                    bmp = pg.render(scale=full_scale)
+                    try:
+                        rendered = _bitmap_to_owned_rgb(bmp)
+                    finally:
+                        bmp.close()
+                finally:
+                    pg.close()
+            finally:
+                if temp_doc is not None:
+                    temp_doc.close()
+            cached = rendered
+            doc_ref = None
+            source_ref = None
+            closed_flag_ref = None
+            return cached
+
+    return _ensure
 
 
 def _open_pdf_pages(
@@ -755,6 +1123,7 @@ def _open_pdf_pages(
     accumulated_pixels: int = 0,
     max_total_pixels: int | None = None,
     skip_ocr_estimate: bool = False,
+    digital_fast_path: bool = False,
 ) -> tuple[Iterator[PageImage], int, int, int, list[str], Callable[[], None]]:
     """Open a PDF and stream one rendered/embedded `PageImage` at a time.
 
@@ -766,9 +1135,11 @@ def _open_pdf_pages(
 
     doc = _open_pdf_document(pdf_source)
     warnings: list[str] = []
+    page_flags: dict[int, tuple[bool, bool]] = {}
 
     try:
-        total_pages = len(doc)
+        with _PDFIUM_LOCK:
+            total_pages = len(doc)
         target_pages = parse_page_ranges(pages, total_pages)
         if max_pages is not None and len(target_pages) > max_pages:
             raise ValueError(
@@ -776,59 +1147,46 @@ def _open_pdf_pages(
             )
         if not target_pages:
             warnings.extend(_empty_selection_warning(pages, total_pages))
-        estimated_ocr_pages = (
-            0
-            if skip_ocr_estimate
-            else _estimate_pdf_ocr_pages(
+        if skip_ocr_estimate:
+            estimated_ocr_pages = 0
+        else:
+            estimated_ocr_pages = _estimate_pdf_ocr_pages(
                 doc,
                 target_pages,
-                extract_native_text=(extract_native_text and mode == "render"),
+                extract_native_text=extract_native_text and mode == "render",
+                page_flags=page_flags,
             )
-        )
     except Exception:
-        doc.close()
+        with _PDFIUM_LOCK:
+            doc.close()
         raise
 
-    doc_closed = False
+    doc_closed_flag = [False]
 
     def _close_doc() -> None:
-        nonlocal doc_closed
-        if not doc_closed:
-            doc_closed = True
-            doc.close()
+        with _PDFIUM_LOCK:
+            if not doc_closed_flag[0]:
+                doc_closed_flag[0] = True
+                doc.close()
+
+    def _make_ensure_full_rgb(page_num: int, full_dpi: int) -> Callable[[], Image.Image]:
+        return _build_ensure_full_rgb(
+            page_num,
+            full_dpi,
+            doc,
+            pdf_source,
+            doc_closed_flag,
+            max_page_pixels,
+        )
 
     def _iter_pages() -> Iterator[PageImage]:
         acc_pixels = accumulated_pixels
         try:
             for page_num in target_pages:
-                page = doc[page_num - 1]
-                try:
-                    if mode == "render":
-                        page_img, acc_pixels = _render_page(
-                            page,
-                            page_num,
-                            dpi,
-                            extract_native_text=extract_native_text,
-                            max_page_pixels=max_page_pixels,
-                            accumulated_pixels=acc_pixels,
-                            max_total_pixels=max_total_pixels,
-                        )
-                        yield page_img
-                    else:
-                        embedded, acc_pixels = _extract_embedded_images(
-                            page,
-                            page_num,
-                            max_page_pixels=max_page_pixels,
-                            accumulated_pixels=acc_pixels,
-                            max_total_pixels=max_total_pixels,
-                        )
-                        if embedded:
-                            yield from embedded
-                        elif fallback_render:
-                            warnings.append(
-                                f"Page {page_num}: no embedded raster images found; "
-                                "falling back to full-page rendering."
-                            )
+                if mode == "render":
+                    with _PDFIUM_LOCK:
+                        page = doc[page_num - 1]
+                        try:
                             page_img, acc_pixels = _render_page(
                                 page,
                                 page_num,
@@ -837,12 +1195,56 @@ def _open_pdf_pages(
                                 max_page_pixels=max_page_pixels,
                                 accumulated_pixels=acc_pixels,
                                 max_total_pixels=max_total_pixels,
+                                digital_fast_path=digital_fast_path,
+                                preflight_flags=page_flags.get(page_num),
+                                ensure_full_rgb_factory=(
+                                    _make_ensure_full_rgb if digital_fast_path else None
+                                ),
                             )
-                            yield page_img
-                        else:
-                            warnings.append(f"Page {page_num}: no embedded raster images found.")
-                finally:
-                    page.close()
+                        finally:
+                            page.close()
+                    yield page_img
+                else:
+                    with _PDFIUM_LOCK:
+                        page = doc[page_num - 1]
+                        try:
+                            embedded, acc_pixels = _extract_embedded_images(
+                                page,
+                                page_num,
+                                max_page_pixels=max_page_pixels,
+                                accumulated_pixels=acc_pixels,
+                                max_total_pixels=max_total_pixels,
+                            )
+                            fallback_page_img: PageImage | None = None
+                            if not embedded and fallback_render:
+                                warnings.append(
+                                    f"Page {page_num}: no embedded raster images found; "
+                                    "falling back to full-page rendering."
+                                )
+                                fallback_page_img, acc_pixels = _render_page(
+                                    page,
+                                    page_num,
+                                    dpi,
+                                    extract_native_text=extract_native_text,
+                                    max_page_pixels=max_page_pixels,
+                                    accumulated_pixels=acc_pixels,
+                                    max_total_pixels=max_total_pixels,
+                                    digital_fast_path=digital_fast_path,
+                                    preflight_flags=page_flags.get(page_num),
+                                    ensure_full_rgb_factory=(
+                                        _make_ensure_full_rgb if digital_fast_path else None
+                                    ),
+                                )
+                            elif not embedded:
+                                warnings.append(
+                                    f"Page {page_num}: no embedded raster images found."
+                                )
+                        finally:
+                            page.close()
+                    if embedded:
+                        yield from embedded
+                    elif fallback_page_img is not None:
+                        yield fallback_page_img
         finally:
             _close_doc()
 
@@ -1020,17 +1422,18 @@ def _inspect_sequence_item(
         return 1, False, None
     if isinstance(item, (bytes, bytearray)):
         if _is_pdf_bytes(item):
-            doc = _open_pdf_document(item)
-            try:
-                n = len(doc)
-                ocr_flags = (
-                    [_pdf_page_needs_ocr(doc, p) for p in range(1, n + 1)]
-                    if inspect_pdf_ocr
-                    else None
-                )
-                return n, True, ocr_flags
-            finally:
-                doc.close()
+            with _PDFIUM_LOCK:
+                doc = _open_pdf_document(item)
+                try:
+                    n = len(doc)
+                    ocr_flags = (
+                        [_pdf_page_needs_ocr(doc, p) for p in range(1, n + 1)]
+                        if inspect_pdf_ocr
+                        else None
+                    )
+                    return n, True, ocr_flags
+                finally:
+                    doc.close()
         return _count_image_frames(item), False, None
     if isinstance(item, (str, Path)):
         path = Path(item)
@@ -1043,17 +1446,18 @@ def _inspect_sequence_item(
                 raise ValueError(f"No supported image files ({exts}) found in directory: {path}")
             return sum(_count_image_frames(p) for p in img_files), False, None
         if _file_is_pdf(path):
-            doc = _open_pdf_document(path)
-            try:
-                n = len(doc)
-                ocr_flags = (
-                    [_pdf_page_needs_ocr(doc, p) for p in range(1, n + 1)]
-                    if inspect_pdf_ocr
-                    else None
-                )
-                return n, True, ocr_flags
-            finally:
-                doc.close()
+            with _PDFIUM_LOCK:
+                doc = _open_pdf_document(path)
+                try:
+                    n = len(doc)
+                    ocr_flags = (
+                        [_pdf_page_needs_ocr(doc, p) for p in range(1, n + 1)]
+                        if inspect_pdf_ocr
+                        else None
+                    )
+                    return n, True, ocr_flags
+                finally:
+                    doc.close()
         return _count_image_frames(path), False, None
     raise TypeError(
         f"Unsupported input type {type(item).__name__!r}. Expected a PDF/image path, "
@@ -1074,6 +1478,7 @@ def _open_input_pages(
     accumulated_pixels: int = 0,
     max_total_pixels: int | None = None,
     skip_pdf_ocr_estimate: bool = False,
+    digital_fast_path: bool = False,
 ) -> OpenedInputPages:
     # 1. Single PIL Image object
     if isinstance(source, Image.Image):
@@ -1110,6 +1515,7 @@ def _open_input_pages(
                 accumulated_pixels=accumulated_pixels,
                 max_total_pixels=max_total_pixels,
                 skip_ocr_estimate=skip_pdf_ocr_estimate,
+                digital_fast_path=digital_fast_path,
             )
             return OpenedInputPages(
                 total_pages=total,
@@ -1239,6 +1645,7 @@ def _open_input_pages(
                 accumulated_pixels=accumulated_pixels,
                 max_total_pixels=max_total_pixels,
                 skip_ocr_estimate=skip_pdf_ocr_estimate,
+                digital_fast_path=digital_fast_path,
             )
             return OpenedInputPages(
                 total_pages=total,
@@ -1339,6 +1746,7 @@ def _open_input_pages(
                         accumulated_pixels=acc_pixels,
                         max_total_pixels=max_total_pixels,
                         skip_pdf_ocr_estimate=True,
+                        digital_fast_path=digital_fast_path,
                     )
                     try:
                         for sp in sub_opened.pages:
@@ -1355,6 +1763,9 @@ def _open_input_pages(
                                 native_tokens=sp.native_tokens,
                                 has_native_text=sp.has_native_text,
                                 has_raster_scan=sp.has_raster_scan,
+                                gray=sp.gray,
+                                render_dpi=sp.render_dpi,
+                                ensure_full_rgb=sp.ensure_full_rgb,
                             )
                     finally:
                         sub_opened.close()
@@ -1387,6 +1798,7 @@ def open_input_pages(
     max_pages: int | None = None,
     max_page_pixels: int | None = DEFAULT_MAX_PAGE_PIXELS,
     max_total_pixels: int | None = None,
+    digital_fast_path: bool = False,
 ) -> OpenedInputPages:
     """Open any supported input and stream one `PageImage` at a time.
 
@@ -1409,6 +1821,7 @@ def open_input_pages(
         max_page_pixels=max_page_pixels,
         accumulated_pixels=0,
         max_total_pixels=max_total_pixels,
+        digital_fast_path=digital_fast_path,
     )
 
 

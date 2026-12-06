@@ -10,6 +10,7 @@ import os
 import queue
 import statistics
 import threading
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
@@ -53,15 +54,28 @@ _ROCM_PATCH_LOCK = threading.Lock()
 _RAPIDOCR_INIT_LOCK = threading.Lock()
 _DEFAULT_MAX_SIDE_LEN = 2560
 _MAX_HIGH_DPI_SIDE_LEN = 4096
+_DEFAULT_REC_IMG_SHAPE: tuple[int, int, int] = (3, 48, 160)
+_MAX_REC_ORT_THREADS = 8
 _MAX_CACHED_WORKERS = 8
+_MAX_CACHED_DET_MODELS = 2
+_MAX_CACHED_REC_MODELS = 6
 _TABLE_ROI_CROP_AREA_RATIO = 0.65
 _TABLE_ROI_PAD_PX = 12
+_TABLE_ROI_MIN_SHORT_SIDE_TO_SCALE = 736
 _ADAPTIVE_DET_MIN_GLYPH_PX = 19.0
 _ADAPTIVE_DET_TARGET_GLYPH_PX = 15.0
 _ADAPTIVE_DET_COMPACT_TARGET_GLYPH_PX = 18.0
 _ADAPTIVE_DET_MIN_LONG_SIDE = 1152
 _ADAPTIVE_DET_MIN_SHORT_SIDE = 736
+_ADAPTIVE_DET_CPU_MIN_SHORT_SIDE = 512
 _ADAPTIVE_DET_MIN_SCALE_DELTA = 0.88
+_DENSE_RELAX_MIN_GLYPH_PX = 20.0
+_DENSE_RELAX_MIN_MED_ROW_H = 30.0
+_BLANK_PAGE_MIN_PIXEL = 170
+_BLANK_PAGE_MAX_STD = 8.0
+_BLANK_PAGE_MAX_GLYPH_COMPONENTS = 5
+_NARROW_BOX_ASPECT_RATIO = 1.6
+_NARROW_BOX_HPAD_PX = 2.0
 # Quantize adaptive Det long-side targets to coarse buckets so multi-page documents reuse identical
 # tensor shapes on GPU backends (avoids MIOpen / cuDNN kernel JIT churn across pages).
 _ADAPTIVE_DET_BUCKETS: tuple[int, ...] = (1280, 1600, 1920)
@@ -96,10 +110,24 @@ def _is_compact_bordered_grid(grids: Sequence[DetectedGrid]) -> bool:
     return False
 
 
-def _measure_roi_glyph_height(roi: np.ndarray, *, min_components: int = 15) -> float | None:
-    """Measure 70th-percentile ink glyph height (cap/digit height) in `roi`, or `None` if sparse."""
+def _min_grid_median_row_height(grids: Sequence[DetectedGrid]) -> float:
+    """Return the minimum median row height (px) across `grids`, or `999.0` if empty."""
+    if not grids:
+        return 999.0
+    meds: list[float] = []
+    for g in grids:
+        if g.num_rows > 0:
+            row_heights = [g.row_bounds[i + 1] - g.row_bounds[i] for i in range(g.num_rows)]
+            meds.append(float(np.median(row_heights)))
+    return min(meds) if meds else 999.0
+
+
+def _measure_roi_glyph_stats(
+    roi: np.ndarray, *, min_components: int = 15
+) -> tuple[float | None, int]:
+    """Measure `(p70_glyph_height_or_none, glyph_like_count)` in `roi`."""
     if roi.size == 0:
-        return None
+        return None, 0
     bw = cv2.adaptiveThreshold(roi, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 25, 12)
     # Strip horizontal/vertical table rules so border segments do not skew glyph heights.
     h_k = cv2.getStructuringElement(cv2.MORPH_RECT, (45, 1))
@@ -116,8 +144,114 @@ def _measure_roi_glyph_height(roi: np.ndarray, *, min_components: int = 15) -> f
         if 6 <= ch <= 65 and 2 <= cw <= 80 and area >= 10:
             glyph_hs.append(ch)
     if len(glyph_hs) < min_components:
-        return None
-    return float(np.percentile(glyph_hs, 70))
+        return None, len(glyph_hs)
+    return float(np.percentile(glyph_hs, 70)), len(glyph_hs)
+
+
+def _measure_roi_glyph_height(roi: np.ndarray, *, min_components: int = 15) -> float | None:
+    """Measure 70th-percentile ink glyph height (cap/digit height) in `roi`, or `None` if sparse."""
+    est, _ = _measure_roi_glyph_stats(roi, min_components=min_components)
+    return est
+
+
+def _is_blank_page_gray(gray: np.ndarray) -> bool:
+    """Strict blank-page detector preserving faded scans while skipping empty separator pages."""
+    if gray.size == 0:
+        return True
+    if int(gray.min()) <= _BLANK_PAGE_MIN_PIXEL:
+        return False
+    if float(gray.std()) >= _BLANK_PAGE_MAX_STD:
+        return False
+    _, glyph_like = _measure_roi_glyph_stats(gray, min_components=_BLANK_PAGE_MAX_GLYPH_COMPONENTS)
+    return glyph_like < _BLANK_PAGE_MAX_GLYPH_COMPONENTS
+
+
+def _outside_has_borderless_candidate(
+    gray: np.ndarray,
+    grids: Sequence[DetectedGrid],
+) -> bool:
+    """Fast 0.5x CC gate checking if ink outside bordered grids may hold a borderless table.
+
+    Uses 2.5% horizontal dilation (tighter than `detect_borderless_tables`'s 3.0% column gap)
+    and conservatively returns True whenever >= 3 horizontal lines contain >= 2 separated segments.
+    """
+    h, w = gray.shape[:2]
+    if h < 64 or w < 64:
+        return True
+    sh, sw = max(32, h // 2), max(32, w // 2)
+    small = cv2.resize(gray, (sw, sh), interpolation=cv2.INTER_AREA)
+    for g in grids:
+        gx1 = max(0, (g.x1 - _TABLE_ROI_PAD_PX) // 2)
+        gy1 = max(0, (g.y1 - _TABLE_ROI_PAD_PX) // 2)
+        gx2 = min(sw, (g.x2 + _TABLE_ROI_PAD_PX + 1) // 2)
+        gy2 = min(sh, (g.y2 + _TABLE_ROI_PAD_PX + 1) // 2)
+        small[gy1:gy2, gx1:gx2] = 255
+
+    bw = cv2.adaptiveThreshold(
+        small, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 15, 10
+    )
+    h_k = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 1))
+    v_k = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 25))
+    bw = cv2.subtract(bw, cv2.morphologyEx(bw, cv2.MORPH_OPEN, h_k))
+    bw = cv2.subtract(bw, cv2.morphologyEx(bw, cv2.MORPH_OPEN, v_k))
+
+    dil_w = max(9, int(round(sw * 0.025)))
+    dil = cv2.dilate(bw, cv2.getStructuringElement(cv2.MORPH_RECT, (dil_w, 3)))
+    n_labels, _labels, stats, _ = cv2.connectedComponentsWithStats(dil, connectivity=8)
+
+    boxes: list[tuple[int, int, int, int]] = []
+    min_cw = max(6, dil_w // 2)
+    for i in range(1, n_labels):
+        cw = int(stats[i, cv2.CC_STAT_WIDTH])
+        ch = int(stats[i, cv2.CC_STAT_HEIGHT])
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        if 5 <= ch <= 80 and cw >= min_cw and area >= 30:
+            x = int(stats[i, cv2.CC_STAT_LEFT])
+            y = int(stats[i, cv2.CC_STAT_TOP])
+            boxes.append((y, y + ch, x, x + cw))
+    if len(boxes) < 6:
+        return False
+
+    boxes.sort(key=lambda b: (b[0] + b[1]) * 0.5)
+    lines: list[list[tuple[int, int, int, int]]] = []
+    for bx in boxes:
+        cy = (bx[0] + bx[1]) * 0.5
+        ch = bx[1] - bx[0]
+        placed = False
+        for ln in lines:
+            lcy = sum((it[0] + it[1]) * 0.5 for it in ln) / len(ln)
+            lh = sum((it[1] - it[0]) for it in ln) / len(ln)
+            if abs(cy - lcy) <= max(6.0, 0.7 * max(ch, lh)):
+                ln.append(bx)
+                placed = True
+                break
+        if not placed:
+            lines.append([bx])
+
+    multi_col_lines = sum(1 for ln in lines if len(ln) >= 2)
+    return multi_col_lines >= 3
+
+
+def _pad_narrow_det_box(
+    box: np.ndarray,
+    img_w: int,
+    img_h: int,
+    *,
+    pad_px: float = _NARROW_BOX_HPAD_PX,
+) -> np.ndarray:
+    """Expand narrow Det boxes (`bw < 1.6 * bh`) horizontally by `pad_px` to prevent digit drops."""
+    _ = img_h
+    if box.ndim != 2 or box.shape[0] < 4 or box.shape[1] < 2:
+        return box
+    bw = float(np.max(box[:, 0]) - np.min(box[:, 0]))
+    bh = float(np.max(box[:, 1]) - np.min(box[:, 1]))
+    if bh <= 0.0 or bw >= _NARROW_BOX_ASPECT_RATIO * bh:
+        return box
+    padded = box.astype(np.float32, copy=True)
+    order_x = np.argsort(padded[:, 0])
+    padded[order_x[:2], 0] = np.clip(padded[order_x[:2], 0] - pad_px, 0.0, float(img_w))
+    padded[order_x[2:], 0] = np.clip(padded[order_x[2:], 0] + pad_px, 0.0, float(img_w))
+    return padded
 
 
 def _estimate_glyph_height_px(
@@ -169,11 +303,13 @@ def _pick_adaptive_det_scale(
     is_dense_grid: bool,
     *,
     is_compact_grid: bool = False,
+    quantize_buckets: bool = True,
+    min_short_side: int = _ADAPTIVE_DET_MIN_SHORT_SIDE,
 ) -> float:
-    """Return safe Det downscale factor (<= 1.0) keeping glyphs crisp & short side >= 736."""
+    """Return safe Det downscale factor (<= 1.0) keeping glyphs crisp & short >= min_short_side."""
     long_side = max(work_w, work_h)
     short_side = min(work_w, work_h)
-    if long_side <= _ADAPTIVE_DET_MIN_LONG_SIDE or short_side <= _ADAPTIVE_DET_MIN_SHORT_SIDE:
+    if long_side <= _ADAPTIVE_DET_MIN_LONG_SIDE or short_side <= min_short_side:
         return 1.0
     target_glyph_px = (
         _ADAPTIVE_DET_COMPACT_TARGET_GLYPH_PX if is_compact_grid else _ADAPTIVE_DET_TARGET_GLYPH_PX
@@ -185,13 +321,12 @@ def _pick_adaptive_det_scale(
     effective_max = min(max_side_len, long_side)
     glyph_scale = target_glyph_px / glyph_h
     raw_side = round((long_side * glyph_scale) / 32.0) * 32
-    # Prevent downscaling short side below DBNet's Det.limit_side_len (736), which would cause
-    # RapidOCR to upscale the downscaled image back to 736 (blurrier and slower).
-    min_long_for_short = (
-        math.ceil((_ADAPTIVE_DET_MIN_SHORT_SIDE * long_side / short_side) / 32.0) * 32
-    )
+    min_long_for_short = math.ceil((min_short_side * long_side / short_side) / 32.0) * 32
     min_needed = max(raw_side, _ADAPTIVE_DET_MIN_LONG_SIDE, min_long_for_short)
-    target_long = next((b for b in _ADAPTIVE_DET_BUCKETS if b >= min_needed), effective_max)
+    if quantize_buckets:
+        target_long = next((b for b in _ADAPTIVE_DET_BUCKETS if b >= min_needed), effective_max)
+    else:
+        target_long = min(min_needed, effective_max)
     if target_long >= effective_max:
         return 1.0
     scale = target_long / float(long_side)
@@ -472,11 +607,16 @@ _AUTO_FAST_PATH_MIN_CONF = 0.88
 _AUTO_NUMERIC_PAGE_MIN_CONF = 0.90
 _AUTO_SHORT_CIRCUIT_CONF = 0.90
 _AUTO_SHORT_CIRCUIT_MARGIN = 0.08
+_AUTO_HE_SHORT_CIRCUIT_CONF = 0.80
+_AUTO_HE_SHORT_CIRCUIT_CHARS = 15
+_AUTO_HE_SHORT_CIRCUIT_MARGIN = 0.30
 _AUTO_WINNER_MIN_CONF = 0.72
 _AUTO_WINNER_MIN_MARGIN = 0.06
 _AUTO_MIN_NATIVE_CHARS = 4
 _AUTO_MIN_NATIVE_RATIO = 0.35
 _MAX_WHITE_REC_WIDTH = 2048
+_WHITE_REC_BATCH_SIZE = 4
+_WHITE_REC_MAX_WIDTH_RATIO = 3.0
 
 
 def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
@@ -569,13 +709,14 @@ class _WhitePaddedCtcRecognizer:
             providers = ["CPUExecutionProvider"]
 
         sess_opts = ort.SessionOptions()
+        sess_opts.enable_cpu_mem_arena = False
         if providers == ["CPUExecutionProvider"]:
             eff_threads = (
                 ort_intra_threads
                 if ort_intra_threads is not None
                 else _compute_ort_intra_threads(1)
             )
-            sess_opts.intra_op_num_threads = max(1, eff_threads)
+            sess_opts.intra_op_num_threads = max(1, min(_MAX_REC_ORT_THREADS, eff_threads))
             sess_opts.inter_op_num_threads = 1
         sess_opts.log_severity_level = 3
 
@@ -583,19 +724,20 @@ class _WhitePaddedCtcRecognizer:
             str(model_path), sess_options=sess_opts, providers=providers
         )
         self._input_name = self._session.get_inputs()[0].name
+        self._outputs_probs: bool | None = None
 
     def recognize_crops(self, crops: Sequence[np.ndarray]) -> tuple[list[str], list[float]]:
         if not crops:
             return [], []
 
-        prepared: list[tuple[int, int, np.ndarray]] = []
+        prepared: list[tuple[int, int, np.ndarray | None]] = []
         for idx, crop in enumerate(crops):
             if crop is None or crop.size == 0:
-                prepared.append((idx, 16, np.full((48, 16, 3), 255, dtype=np.uint8)))
+                prepared.append((idx, 16, None))
                 continue
             h, w = crop.shape[:2]
             if h <= 0 or w <= 0:
-                prepared.append((idx, 16, np.full((48, 16, 3), 255, dtype=np.uint8)))
+                prepared.append((idx, 16, None))
                 continue
             if crop.ndim == 2:
                 bgr_crop = cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR)
@@ -611,57 +753,306 @@ class _WhitePaddedCtcRecognizer:
             # Small white right margin prevents edge-clipped trailing characters (e.g. "USB-C").
             padded_w = new_w + 4
             pad_w = max(16, ((padded_w + 15) // 16) * 16)
-            canvas = np.full((48, pad_w, 3), 255, dtype=np.uint8)
-            canvas[:, :new_w, :] = resized
-            prepared.append((idx, pad_w, canvas))
+            prepared.append((idx, pad_w, resized))
 
-        # Sort by width and run compact batches (up to 8) padded with white so inference is fast
-        # without excessive padding waste on wide vs narrow cells.
+        # Sort by width and pack compact batches (<= 4 crops and <= 3x width ratio).
+        # Splitting when width ratio exceeds 3x avoids extreme white-padding blank collapse
+        # on narrow single-digit cells (e.g. "3" mixed with wide multi-word Hebrew phrases).
         prepared.sort(key=lambda item: item[1])
+        batches: list[list[tuple[int, int, np.ndarray | None]]] = []
+        cur_batch: list[tuple[int, int, np.ndarray | None]] = []
+        for item in prepared:
+            if cur_batch and (
+                len(cur_batch) >= _WHITE_REC_BATCH_SIZE
+                or item[1] > cur_batch[0][1] * _WHITE_REC_MAX_WIDTH_RATIO
+            ):
+                batches.append(cur_batch)
+                cur_batch = [item]
+            else:
+                cur_batch.append(item)
+        if cur_batch:
+            batches.append(cur_batch)
+
         txts: list[str] = [""] * len(crops)
         scores: list[float] = [0.0] * len(crops)
         chars = self.chars
         n_chars = len(chars)
-        batch_size = 8
 
-        for start in range(0, len(prepared), batch_size):
-            chunk = prepared[start : start + batch_size]
+        for chunk in batches:
             max_w = max(item[1] for item in chunk)
+            # Normalized white pixel: (255 / 255 - 0.5) / 0.5 == 1.0.
             batch_arr = np.ones((len(chunk), 3, 48, max_w), dtype=np.float32)
-            for b_idx, (_orig_idx, pw, canvas) in enumerate(chunk):
-                norm = (canvas.astype(np.float32) / 255.0 - 0.5) / 0.5
-                batch_arr[b_idx, :, :, :pw] = norm.transpose(2, 0, 1)
+            for b_idx, (_orig_idx, _pw, crop_img) in enumerate(chunk):
+                if crop_img is None:
+                    continue
+                nw = crop_img.shape[1]
+                blob = cv2.dnn.blobFromImage(
+                    crop_img,
+                    scalefactor=1.0 / 127.5,
+                    mean=(127.5, 127.5, 127.5),
+                    swapRB=False,
+                    crop=False,
+                )
+                batch_arr[b_idx, :, :, :nw] = blob[0]
 
             logits_batch = self._session.run(None, {self._input_name: batch_arr})[0]
-            for b_idx, (orig_idx, _pw, _canvas) in enumerate(chunk):
+            for b_idx, (orig_idx, _pw, _resized) in enumerate(chunk):
                 logits = logits_batch[b_idx]
+                if logits.size == 0:
+                    continue
+                if self._outputs_probs is None:
+                    self._outputs_probs = float(logits.min()) >= -1e-3 and bool(
+                        np.allclose(logits.sum(axis=-1), 1.0, atol=1e-2)
+                    )
                 indices = logits.argmax(axis=-1)
-                max_vals = logits.max(axis=-1)
-                already_probs = (
-                    logits.size > 0
-                    and float(logits.min()) >= -1e-3
-                    and bool(np.allclose(logits.sum(axis=-1), 1.0, atol=1e-2))
-                )
-                if max_vals.size > 0 and not already_probs:
-                    shifted = logits - max_vals[:, None]
-                    exp_v = np.exp(shifted)
-                    probs = (exp_v / exp_v.sum(axis=-1, keepdims=True)).max(axis=-1)
+                max_vals = np.take_along_axis(logits, indices[:, None], axis=-1).squeeze(-1)
+                if not self._outputs_probs:
+                    # Since max(logits - max_vals) == 0 -> exp(0) == 1.0, max softmax prob is
+                    # simply 1.0 / sum(exp(logits - max_vals)).
+                    denom = np.exp(logits - max_vals[:, None]).sum(axis=-1)
+                    probs = 1.0 / denom
                 else:
                     probs = max_vals
 
+                selection = indices != 0
+                if selection.size > 1:
+                    selection[1:] &= indices[1:] != indices[:-1]
+                valid_indices = indices[selection]
+                if valid_indices.size == 0:
+                    continue
+                valid_probs = probs[selection]
                 out_chars: list[str] = []
                 out_probs: list[float] = []
-                prev = -1
-                for ci_raw, pr_raw in zip(indices, probs, strict=True):
-                    ci = int(ci_raw)
-                    if ci != 0 and ci != prev and ci < n_chars:
-                        out_chars.append(chars[ci])
+                for ci_raw, pr_raw in zip(
+                    valid_indices.tolist(), valid_probs.tolist(), strict=True
+                ):
+                    if ci_raw < n_chars:
+                        out_chars.append(chars[ci_raw])
                         out_probs.append(float(pr_raw))
-                    prev = ci
                 txts[orig_idx] = "".join(out_chars).strip()
                 scores[orig_idx] = float(np.mean(out_probs)) if out_probs else 0.0
 
         return txts, scores
+
+
+class _FastCTCDecoder:
+    """Single-pass wrapper around RapidOCR's CTCLabelDecode avoiding double 18k-class scans."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def __call__(
+        self,
+        preds: np.ndarray,
+        return_word_box: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        if isinstance(preds, np.ndarray) and preds.ndim == 3:
+            preds_idx = preds.argmax(axis=2)
+            preds_prob = np.take_along_axis(preds, preds_idx[:, :, None], axis=2).squeeze(2)
+            wh_ratio_list = kwargs.get("wh_ratio_list", (1.0,))
+            max_wh_ratio = kwargs.get("max_wh_ratio", 1.0)
+            return self._inner.decode(
+                preds_idx,
+                preds_prob,
+                return_word_box,
+                wh_ratio_list,
+                max_wh_ratio,
+                remove_duplicate=True,
+            )
+        return self._inner(preds, return_word_box, **kwargs)
+
+
+def _install_fast_ctc_decode(ocr: Any) -> None:
+    """Wrap `ocr.text_rec.postprocess_op` with single-pass `np.take_along_axis` CTC decoding."""
+    text_rec = getattr(ocr, "text_rec", None)
+    if text_rec is None:
+        return
+    post = getattr(text_rec, "postprocess_op", None)
+    if (
+        post is not None
+        and not isinstance(post, _FastCTCDecoder)
+        and callable(getattr(post, "decode", None))
+    ):
+        text_rec.postprocess_op = _FastCTCDecoder(post)
+
+
+def _has_direct_text_det(ocr: Any) -> bool:
+    """Return True if `ocr` exposes a stateless RapidOCR `text_det` session & postprocessor."""
+    text_det = getattr(ocr, "text_det", None)
+    if text_det is None and callable(getattr(ocr, "_load_det_model", None)):
+        text_det = ocr._load_det_model()
+    return (
+        text_det is not None
+        and callable(getattr(text_det, "session", None))
+        and callable(getattr(text_det, "postprocess_op", None))
+        and callable(getattr(text_det, "sorted_boxes", None))
+    )
+
+
+def _run_direct_text_det(
+    det_ocr: Any,
+    bgr: np.ndarray,
+    *,
+    target_size: tuple[int, int] | None = None,
+    bypass_min_upscale: bool = False,
+    max_side_len: int = _DEFAULT_MAX_SIDE_LEN,
+) -> np.ndarray:
+    """Run stateless float32 DBNet Det directly via `det_ocr.text_det.session`.
+
+    Eliminates RapidOCR's float64 DetPreProcess promotion, redundant prose cropping, and
+    2-step resize blur while faithfully preserving `Global.max_side_len`, `min_side_len`,
+    vertical padding for ultra-wide strips, and custom Det mean/std normalization.
+    """
+    text_det = getattr(det_ocr, "text_det", None)
+    if text_det is None:
+        text_det = det_ocr._load_det_model()
+
+    h0, w0 = bgr.shape[:2]
+    if h0 <= 0 or w0 <= 0:
+        return np.empty((0, 4, 2), dtype=np.float32)
+
+    cfg_global = getattr(getattr(det_ocr, "cfg", None), "Global", None)
+    use_preprocess_img = bool(getattr(cfg_global, "use_preprocess_img", True))
+    min_side_len = int(getattr(det_ocr, "min_side_len", 30) or 30)
+    eff_max_side_len = int(getattr(det_ocr, "max_side_len", max_side_len) or max_side_len)
+    use_vpad = bool(getattr(cfg_global, "use_vertical_padding", True))
+    min_height = float(getattr(det_ocr, "min_height", 30) or 30)
+    wh_ratio = float(getattr(det_ocr, "width_height_ratio", 8))
+
+    work_bgr = bgr
+    pad_top = 0
+    if use_vpad and (h0 <= min_height or (wh_ratio != -1 and (w0 / float(h0)) > wh_ratio)):
+        new_h = max(int(w0 / wh_ratio) if wh_ratio > 0 else 0, int(min_height)) * 2
+        pad_top = int(abs(new_h - h0) / 2)
+        if pad_top > 0:
+            work_bgr = cv2.copyMakeBorder(
+                bgr, pad_top, pad_top, 0, 0, cv2.BORDER_CONSTANT, value=(0, 0, 0)
+            )
+
+    hp, wp = work_bgr.shape[:2]
+    if target_size is not None and pad_top == 0:
+        tw, th = target_size
+    elif target_size is not None and pad_top > 0:
+        scale_t = target_size[0] / float(max(1, w0))
+        tw = max(32, int(round(wp * scale_t)))
+        th = max(32, int(round(hp * scale_t)))
+    else:
+        tw, th = wp, hp
+
+    if use_preprocess_img and max(tw, th) > eff_max_side_len:
+        r = float(eff_max_side_len) / float(max(tw, th))
+        tw = int(tw * r)
+        th = int(th * r)
+    if use_preprocess_img and min(tw, th) < min_side_len:
+        r = float(min_side_len) / float(max(1, min(tw, th)))
+        tw = int(tw * r)
+        th = int(th * r)
+
+    if not bypass_min_upscale:
+        limit_type = getattr(text_det, "limit_type", "min")
+        limit_side_len = int(getattr(text_det, "limit_side_len", 736) or 736)
+        if limit_type == "max" and max(tw, th) > limit_side_len:
+            r = float(limit_side_len) / float(max(tw, th))
+            tw = int(tw * r)
+            th = int(th * r)
+        elif limit_type != "max" and min(tw, th) < limit_side_len:
+            r = float(limit_side_len) / float(max(1, min(tw, th)))
+            tw = int(tw * r)
+            th = int(th * r)
+
+    rw = max(32, int(round(tw / 32.0)) * 32)
+    rh = max(32, int(round(th / 32.0)) * 32)
+    if rw == wp and rh == hp:
+        resized = work_bgr if work_bgr.flags.c_contiguous else np.ascontiguousarray(work_bgr)
+    else:
+        resized = cv2.resize(work_bgr, (rw, rh), interpolation=cv2.INTER_LINEAR)
+
+    det_mean = getattr(text_det, "mean", None)
+    det_std = getattr(text_det, "std", None)
+    mean_vals = [0.5, 0.5, 0.5] if det_mean is None else [float(x) for x in det_mean]
+    std_vals = [0.5, 0.5, 0.5] if det_std is None else [float(x) for x in det_std]
+    is_default_norm = (
+        len(mean_vals) == 3
+        and len(std_vals) == 3
+        and all(abs(m - 0.5) < 1e-6 for m in mean_vals)
+        and all(abs(s - 0.5) < 1e-6 for s in std_vals)
+    )
+    if is_default_norm:
+        blob = cv2.dnn.blobFromImage(
+            resized,
+            scalefactor=1.0 / 127.5,
+            mean=(127.5, 127.5, 127.5),
+            swapRB=False,
+            crop=False,
+        )
+    else:
+        mean_arr = np.asarray(mean_vals, dtype=np.float32).reshape(1, 1, 3)
+        std_arr = np.asarray(std_vals, dtype=np.float32).reshape(1, 1, 3)
+        norm = (resized.astype(np.float32) * np.float32(1.0 / 255.0) - mean_arr) / std_arr
+        blob = np.ascontiguousarray(norm.transpose(2, 0, 1)[np.newaxis, :], dtype=np.float32)
+
+    preds = text_det.session(blob)
+    boxes, _scores = text_det.postprocess_op(preds, (hp, wp))
+    if len(boxes) < 1:
+        return np.empty((0, 4, 2), dtype=np.float32)
+    sorted_boxes: np.ndarray = text_det.sorted_boxes(boxes).astype(np.float32, copy=False)
+    if pad_top > 0:
+        sorted_boxes = sorted_boxes.copy()
+        sorted_boxes[:, :, 1] = np.clip(sorted_boxes[:, :, 1] - float(pad_top), 0.0, float(h0))
+        sorted_boxes[:, :, 0] = np.clip(sorted_boxes[:, :, 0], 0.0, float(w0))
+    return sorted_boxes
+
+
+class _SharedOcrModelCache:
+    """Thread-safe decoupled Det + bounded LRU Rec-only session cache shared across workers."""
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        # Serializes non-direct `det_ocr(...)` fallback calls across shared workers so they
+        # cannot race on mutable RapidOCR attributes (`use_rec`, `text_det.preprocess_op`).
+        self.det_fallback_lock = threading.Lock()
+        self.det_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+        self.rec_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+
+    def get_det(self, key: tuple[Any, ...]) -> Any | None:
+        with self.lock:
+            val = self.det_cache.get(key)
+            if val is not None:
+                self.det_cache.move_to_end(key)
+            return val
+
+    def put_det(self, key: tuple[Any, ...], val: Any) -> Any:
+        with self.lock:
+            existing = self.det_cache.get(key)
+            if existing is not None:
+                self.det_cache.move_to_end(key)
+                return existing
+            self.det_cache[key] = val
+            while len(self.det_cache) > _MAX_CACHED_DET_MODELS:
+                self.det_cache.popitem(last=False)
+            return val
+
+    def get_rec(self, key: tuple[Any, ...]) -> Any | None:
+        with self.lock:
+            val = self.rec_cache.get(key)
+            if val is not None:
+                self.rec_cache.move_to_end(key)
+            return val
+
+    def put_rec(self, key: tuple[Any, ...], val: Any) -> Any:
+        with self.lock:
+            existing = self.rec_cache.get(key)
+            if existing is not None:
+                self.rec_cache.move_to_end(key)
+                return existing
+            self.rec_cache[key] = val
+            while len(self.rec_cache) > _MAX_CACHED_REC_MODELS:
+                self.rec_cache.popitem(last=False)
+            return val
 
 
 def build_rapidocr_params(
@@ -671,9 +1062,10 @@ def build_rapidocr_params(
     resolved: ResolvedRapidOCRLanguage | None = None,
     ort_intra_threads: int | None = None,
     rec_only: bool = False,
+    det_only: bool = False,
 ) -> dict[str, Any]:
     """Build RapidOCR v3 parameter dictionary for the requested language and accelerator."""
-    from rapidocr import EngineType
+    from rapidocr import EngineType, LangRec
 
     lang_cfg = (
         resolved
@@ -682,6 +1074,7 @@ def build_rapidocr_params(
     )
     min_conf = max(0.0, min(1.0, config.min_confidence / 100.0))
     use_external_white_rec = lang_cfg.rec_pad_mode == "white" and not rec_only
+    skip_rec_params = det_only or use_external_white_rec
 
     params: dict[str, Any] = {
         "Global.log_level": "warning",
@@ -691,27 +1084,33 @@ def build_rapidocr_params(
         "Global.use_cls": False,
         "Global.text_score": min_conf,
         "Det.max_candidates": 5000,
-        "Rec.lang_type": lang_cfg.lang_rec,
+        "Rec.lang_type": LangRec.EN if det_only else lang_cfg.lang_rec,
     }
-    if rec_only:
+    if det_only:
+        params["Global.use_det"] = True
+        params["Global.use_rec"] = False
+    elif rec_only:
         params["Global.use_det"] = False
         params["Global.use_rec"] = True
     elif use_external_white_rec:
         params["Global.use_rec"] = False
     if lang_cfg.model_root_dir is not None:
         params["Global.model_root_dir"] = str(lang_cfg.model_root_dir)
-    if not use_external_white_rec:
+    if not skip_rec_params:
         if lang_cfg.keys_path is not None:
             params["Rec.rec_keys_path"] = str(lang_cfg.keys_path)
         if lang_cfg.rec_img_shape is not None:
-            params["Rec.rec_img_shape"] = list(lang_cfg.rec_img_shape)
-    if lang_cfg.det_model_path is not None:
+            rec_shape = lang_cfg.rec_img_shape
+        elif lang_cfg.lang_rec == LangRec.TH:
+            rec_shape = (3, 48, 320)
+        else:
+            rec_shape = _DEFAULT_REC_IMG_SHAPE
+        params["Rec.rec_img_shape"] = list(rec_shape)
+    if not rec_only and lang_cfg.det_model_path is not None:
         params["Det.model_path"] = str(lang_cfg.det_model_path)
 
     is_custom_rec_pack = (
-        not use_external_white_rec
-        and lang_cfg.pack is not None
-        and lang_cfg.pack.model_path is not None
+        not skip_rec_params and lang_cfg.pack is not None and lang_cfg.pack.model_path is not None
     )
     wants_torch = _wants_torch_gpu(accelerator)
 
@@ -731,7 +1130,7 @@ def build_rapidocr_params(
         # Recognition: honor custom `.onnx` packs via ONNXRUNTIME and route built-in scripts
         # using EngineType.TORCH-compatible (OCRVersion, ModelType) pairs (falling back to
         # ONNXRUNTIME for scripts that have no PyTorch weights such as ESLAV/TH/EL).
-        if not use_external_white_rec:
+        if not skip_rec_params:
             if is_custom_rec_pack and lang_cfg.model_path is not None:
                 params["Rec.model_path"] = str(lang_cfg.model_path)
                 if lang_cfg.model_path.suffix.lower() == ".onnx":
@@ -755,7 +1154,7 @@ def build_rapidocr_params(
                     if lang_cfg.model_path is not None:
                         params["Rec.model_path"] = str(lang_cfg.model_path)
     else:
-        if not use_external_white_rec:
+        if not skip_rec_params:
             if lang_cfg.ocr_version is not None and lang_cfg.model_type is not None:
                 params["Rec.ocr_version"] = lang_cfg.ocr_version
                 params["Rec.model_type"] = lang_cfg.model_type
@@ -766,6 +1165,8 @@ def build_rapidocr_params(
             threads = (
                 ort_intra_threads if ort_intra_threads is not None else _compute_ort_intra_threads()
             )
+            if rec_only:
+                threads = max(1, min(_MAX_REC_ORT_THREADS, threads))
             params["EngineConfig.onnxruntime.intra_op_num_threads"] = threads
             params["EngineConfig.onnxruntime.inter_op_num_threads"] = 1
         elif accelerator.resolved_device == "cuda" and accelerator.onnx_primary_provider == CUDA_EP:
@@ -821,6 +1222,102 @@ def _eager_load_rapidocr_sessions(ocr: Any) -> None:
             getattr(ocr, loader_attr)()
 
 
+def _valid_box_to_geom_token(
+    pts: np.ndarray, *, x_off: float = 0.0, y_off: float = 0.0
+) -> OcrToken | None:
+    """Validate a 4-point Det box (>= 2 px sides) and convert to a geometry-only `OcrToken`."""
+    bx_min_x = float(np.min(pts[:, 0]))
+    bx_max_x = float(np.max(pts[:, 0]))
+    bx_min_y = float(np.min(pts[:, 1]))
+    bx_max_y = float(np.max(pts[:, 1]))
+    # Skip degenerate/edge-clipped boxes (< 2 px): cv2.warpPerspective treats dsize=0
+    # as full image dimensions, which would feed full-page crops into recognize_txt().
+    if (bx_max_x - bx_min_x) < 2.0 or (bx_max_y - bx_min_y) < 2.0:
+        return None
+    if len(pts) >= 4:
+        edge_w = max(
+            float(np.linalg.norm(pts[0] - pts[1])),
+            float(np.linalg.norm(pts[2] - pts[3])),
+        )
+        edge_h = max(
+            float(np.linalg.norm(pts[0] - pts[3])),
+            float(np.linalg.norm(pts[1] - pts[2])),
+        )
+        if edge_w < 2.0 or edge_h < 2.0:
+            return None
+    return OcrToken(
+        text="x",
+        x1=bx_min_x + x_off,
+        y1=bx_min_y + y_off,
+        x2=bx_max_x + x_off,
+        y2=bx_max_y + y_off,
+        confidence=1.0,
+    )
+
+
+def _point_to_grid_dist_sq(cx: float, cy: float, grid: DetectedGrid) -> float:
+    """Return squared Euclidean distance from `(cx, cy)` to grid rectangle `[x1..x2, y1..y2]`."""
+    dx = 0.0
+    if cx < grid.x1:
+        dx = grid.x1 - cx
+    elif cx > grid.x2:
+        dx = cx - grid.x2
+    dy = 0.0
+    if cy < grid.y1:
+        dy = grid.y1 - cy
+    elif cy > grid.y2:
+        dy = cy - grid.y2
+    return dx * dx + dy * dy
+
+
+def _is_closest_matching_grid(
+    tok: OcrToken,
+    grid_idx: int,
+    grids: Sequence[DetectedGrid],
+    *,
+    margin: float = 6.0,
+) -> bool:
+    """Return True iff `grids[grid_idx]` matches `tok` within `margin` and is uniquely closest.
+
+    Uses minimum squared Euclidean distance to `[g.x1..g.x2, g.y1..g.y2]` with deterministic
+    tie-break by lowest grid index so adjacent tables `< 12px` apart never duplicate tokens.
+    """
+    target = grids[grid_idx]
+    if not _token_inside_grid(tok, target, margin=margin):
+        return False
+    if len(grids) <= 1:
+        return True
+    cx, cy = tok.cx, tok.cy
+    best_idx = grid_idx
+    best_dist = _point_to_grid_dist_sq(cx, cy, target)
+    for other_idx, other in enumerate(grids):
+        if other_idx == grid_idx:
+            continue
+        if not _token_inside_grid(tok, other, margin=margin):
+            continue
+        dist = _point_to_grid_dist_sq(cx, cy, other)
+        if dist < best_dist or (dist == best_dist and other_idx < best_idx):
+            best_dist = dist
+            best_idx = other_idx
+    return best_idx == grid_idx
+
+
+def _scale_detected_grid(
+    grid: DetectedGrid, sx: float, sy: float, max_w: int, max_h: int
+) -> DetectedGrid:
+    """Scale a `DetectedGrid` into a higher/lower-resolution coordinate space."""
+    return DetectedGrid(
+        x1=max(0, min(max_w, round(grid.x1 * sx))),
+        y1=max(0, min(max_h, round(grid.y1 * sy))),
+        x2=max(0, min(max_w, round(grid.x2 * sx))),
+        y2=max(0, min(max_h, round(grid.y2 * sy))),
+        row_bounds=tuple(max(0, min(max_h, round(y * sy))) for y in grid.row_bounds),
+        col_bounds=tuple(max(0, min(max_w, round(x * sx))) for x in grid.col_bounds),
+        is_borderless=grid.is_borderless,
+        horizontal_merges=grid.horizontal_merges,
+    )
+
+
 class OpenCVBackend:
     """Native OpenCV multi-table grid detector paired with native PDF text & RapidOCR."""
 
@@ -831,10 +1328,17 @@ class OpenCVBackend:
         self._ocr_key: tuple[Any, ...] | None = None
         self._white_ctc: _WhitePaddedCtcRecognizer | None = None
         self._white_ctc_key: tuple[Any, ...] | None = None
+        self._shared_models = _SharedOcrModelCache()
         self._ort_intra_threads = ort_intra_threads
         self._lock = threading.RLock()
         self._pool_lock = threading.Lock()
         self._pool_idle: list[OpenCVBackend] = []
+
+    def _has_custom_get_ocr(self) -> bool:
+        return (
+            "_get_ocr" in self.__dict__
+            or getattr(type(self), "_get_ocr", None) is not _DEFAULT_GET_OCR
+        )
 
     def _effective_ort_threads(self, accelerator: ResolvedAccelerator) -> int | None:
         return (
@@ -843,46 +1347,189 @@ class OpenCVBackend:
             else (_compute_ort_intra_threads(1) if accelerator.resolved_device == "cpu" else None)
         )
 
+    def _effective_rec_ort_threads(self, accelerator: ResolvedAccelerator) -> int | None:
+        eff = self._effective_ort_threads(accelerator)
+        if eff is None:
+            return None
+        return max(1, min(_MAX_REC_ORT_THREADS, eff))
+
+    def _get_det_ocr(
+        self,
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+        resolved: ResolvedRapidOCRLanguage,
+    ) -> Any:
+        """Return a shared Det-only RapidOCR session (language-agnostic, decoupled from Rec)."""
+        eff_threads = self._effective_ort_threads(accelerator)
+        max_side_len = _compute_max_side_len(config.dpi)
+        det_key = (
+            str(resolved.det_model_path or ""),
+            str(resolved.model_root_dir or ""),
+            max_side_len,
+            accelerator.resolved_device,
+            accelerator.gpu_id,
+            accelerator.onnx_primary_provider,
+            accelerator.torch_device,
+            eff_threads,
+        )
+        cached = self._shared_models.get_det(det_key)
+        if cached is not None:
+            return cached
+
+        from rapidocr import RapidOCR
+
+        params = build_rapidocr_params(
+            config,
+            accelerator,
+            resolved=resolved,
+            ort_intra_threads=eff_threads,
+            det_only=True,
+        )
+        with _RAPIDOCR_INIT_LOCK, _rocm_ort_provider_patch(accelerator):
+            cached = self._shared_models.get_det(det_key)
+            if cached is not None:
+                return cached
+            det_ocr = RapidOCR(params=params)
+            _eager_load_rapidocr_sessions(det_ocr)
+            return self._shared_models.put_det(det_key, det_ocr)
+
+    def _build_rec_cache_key(
+        self,
+        accelerator: ResolvedAccelerator,
+        resolved: ResolvedRapidOCRLanguage,
+        *,
+        model_path: Path | None,
+        keys_path: Path | None,
+        rec_threads: int | None,
+    ) -> tuple[Any, ...]:
+        from rapidocr import LangRec
+
+        is_rtl_postproc = resolved.lang_rec == LangRec.ARABIC
+        rec_shape = (
+            resolved.rec_img_shape
+            if resolved.rec_img_shape is not None
+            else (
+                None
+                if resolved.rec_pad_mode == "white"
+                else ((3, 48, 320) if resolved.lang_rec == LangRec.TH else _DEFAULT_REC_IMG_SHAPE)
+            )
+        )
+        # When loading a concrete ONNX model file (not Torch GPU weight routing by `lang_rec`),
+        # RapidOCR's `TextRecognizer` reads the charset from ONNX metadata / `keys_path` and only
+        # branches on `is_rtl_postproc` + `rec_img_shape`. Normalizing `lang_rec`/`ocr_version`/
+        # `model_type` lets `en`, `ja`, `zh`, and `zh_tw` share one `PP-OCRv6_rec_small.onnx`.
+        use_onnx_model_path = model_path is not None and (
+            not _wants_torch_gpu(accelerator) or model_path.suffix.lower() == ".onnx"
+        )
+        key_lang_rec = "" if use_onnx_model_path else str(resolved.lang_rec)
+        key_ocr_version = "" if use_onnx_model_path else str(resolved.ocr_version or "")
+        key_model_type = "" if use_onnx_model_path else str(resolved.model_type or "")
+        return (
+            str(model_path or ""),
+            str(keys_path or ""),
+            key_lang_rec,
+            key_ocr_version,
+            key_model_type,
+            is_rtl_postproc,
+            resolved.rec_pad_mode,
+            rec_shape,
+            str(resolved.external_model_code or ""),
+            accelerator.resolved_device,
+            accelerator.gpu_id,
+            accelerator.onnx_primary_provider,
+            accelerator.torch_device,
+            rec_threads,
+            str(resolved.model_root_dir or ""),
+        )
+
+    def _get_rec_ocr(
+        self,
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+        resolved: ResolvedRapidOCRLanguage,
+        *,
+        allow_download: bool = True,
+    ) -> Any:
+        """Return a cached Rec-only session (`RapidOCR` or `_WhitePaddedCtcRecognizer`)."""
+        rec_threads = self._effective_rec_ort_threads(accelerator)
+        if resolved.rec_pad_mode == "white":
+            model_path = resolved.model_path
+            keys_path = resolved.keys_path
+            if (
+                model_path is None
+                or keys_path is None
+                or not model_path.is_file()
+                or not keys_path.is_file()
+            ):
+                if not allow_download or resolved.external_model_code is None:
+                    return None
+                model_path, keys_path = ensure_external_builtin_model(
+                    resolved.external_model_code, lang_dir=config.lang_dir
+                )
+            rec_key = self._build_rec_cache_key(
+                accelerator,
+                resolved,
+                model_path=model_path,
+                keys_path=keys_path,
+                rec_threads=rec_threads,
+            )
+            cached = self._shared_models.get_rec(rec_key)
+            if cached is not None:
+                return cached
+            with _RAPIDOCR_INIT_LOCK:
+                cached = self._shared_models.get_rec(rec_key)
+                if cached is not None:
+                    return cached
+                rec = _WhitePaddedCtcRecognizer(
+                    model_path,
+                    keys_path,
+                    accelerator=accelerator,
+                    ort_intra_threads=rec_threads,
+                )
+                return self._shared_models.put_rec(rec_key, rec)
+
+        rec_key = self._build_rec_cache_key(
+            accelerator,
+            resolved,
+            model_path=resolved.model_path,
+            keys_path=resolved.keys_path,
+            rec_threads=rec_threads,
+        )
+        cached = self._shared_models.get_rec(rec_key)
+        if cached is not None:
+            return cached
+
+        _ensure_rtl_support(resolved)
+
+        from rapidocr import RapidOCR
+
+        params = build_rapidocr_params(
+            config,
+            accelerator,
+            resolved=resolved,
+            ort_intra_threads=rec_threads,
+            rec_only=True,
+        )
+        with _RAPIDOCR_INIT_LOCK, _rocm_ort_provider_patch(accelerator):
+            cached = self._shared_models.get_rec(rec_key)
+            if cached is not None:
+                return cached
+            rec_ocr = RapidOCR(params=params)
+            _eager_load_rapidocr_sessions(rec_ocr)
+            _install_fast_ctc_decode(rec_ocr)
+            return self._shared_models.put_rec(rec_key, rec_ocr)
+
     def _get_white_padded_rec(
         self,
         config: ExtractionConfig,
         accelerator: ResolvedAccelerator,
         resolved: ResolvedRapidOCRLanguage,
     ) -> _WhitePaddedCtcRecognizer:
-        model_path = resolved.model_path
-        keys_path = resolved.keys_path
-        if resolved.external_model_code is not None and (
-            model_path is None
-            or keys_path is None
-            or not model_path.is_file()
-            or not keys_path.is_file()
-        ):
-            model_path, keys_path = ensure_external_builtin_model(
-                resolved.external_model_code, lang_dir=config.lang_dir
-            )
-        if model_path is None or keys_path is None:
+        rec = self._get_rec_ocr(config, accelerator, resolved, allow_download=True)
+        if not isinstance(rec, _WhitePaddedCtcRecognizer):
             raise ValueError("White-padded CTC recognition requires both model_path and keys_path.")
-        eff_threads = self._effective_ort_threads(accelerator)
-        key = (
-            str(model_path),
-            str(keys_path),
-            accelerator.resolved_device,
-            accelerator.gpu_id,
-            accelerator.onnx_primary_provider,
-            eff_threads,
-        )
-        with self._lock:
-            if self._white_ctc is not None and self._white_ctc_key == key:
-                return self._white_ctc
-            rec = _WhitePaddedCtcRecognizer(
-                model_path,
-                keys_path,
-                accelerator=accelerator,
-                ort_intra_threads=eff_threads,
-            )
-            self._white_ctc = rec
-            self._white_ctc_key = key
-            return rec
+        self._white_ctc = rec
+        return rec
 
     def _get_ocr(
         self,
@@ -937,6 +1584,7 @@ class OpenCVBackend:
             with _RAPIDOCR_INIT_LOCK, _rocm_ort_provider_patch(accelerator):
                 ocr = RapidOCR(params=params)
                 _eager_load_rapidocr_sessions(ocr)
+                _install_fast_ctc_decode(ocr)
             self._ocr = ocr
             self._ocr_key = cache_key
             return self._ocr
@@ -954,12 +1602,21 @@ class OpenCVBackend:
         if not crops:
             return [], []
         if resolved.rec_pad_mode == "white":
-            rec = self._get_white_padded_rec(config, accelerator, resolved)
+            rec = (
+                det_ocr
+                if isinstance(det_ocr, _WhitePaddedCtcRecognizer)
+                else self._get_white_padded_rec(config, accelerator, resolved)
+            )
             return rec.recognize_crops(crops)
 
         from rapidocr.main import RapidOCRError
 
-        ocr = det_ocr if det_ocr is not None else self._get_ocr(config, accelerator, resolved)
+        if det_ocr is not None:
+            ocr = det_ocr
+        elif self._has_custom_get_ocr():
+            ocr = self._get_ocr(config, accelerator, resolved)
+        else:
+            ocr = self._get_rec_ocr(config, accelerator, resolved)
         try:
             rec_res = ocr.recognize_txt(list(crops))
         except RapidOCRError:
@@ -984,40 +1641,22 @@ class OpenCVBackend:
     ) -> tuple[float, int, ResolvedRapidOCRLanguage, str, list[str], list[float], Any, list[int]]:
         """Run lightweight Rec-only inference on `probe_crops` for one installed script."""
         cand_cfg = resolve_rapidocr_config(cand_code, lang_dir=config.lang_dir)
-        eff_threads = self._effective_ort_threads(accelerator)
         loaded_rec: Any = None
         if cand_cfg.rec_pad_mode == "white":
-            if (
-                cand_cfg.model_path is None
-                or cand_cfg.keys_path is None
-                or not cand_cfg.model_path.is_file()
-                or not cand_cfg.keys_path.is_file()
-            ):
+            rec = self._get_rec_ocr(config, accelerator, cand_cfg, allow_download=False)
+            if not isinstance(rec, _WhitePaddedCtcRecognizer):
                 return 0.0, 0, cand_cfg, "", [], [], None, []
-            rec = _WhitePaddedCtcRecognizer(
-                cand_cfg.model_path,
-                cand_cfg.keys_path,
-                accelerator=accelerator,
-                ort_intra_threads=eff_threads,
-            )
             loaded_rec = rec
             txts, scores = rec.recognize_crops(probe_crops)
         else:
-            from rapidocr import RapidOCR
             from rapidocr.main import RapidOCRError
 
-            params = build_rapidocr_params(
-                config,
-                accelerator,
-                resolved=cand_cfg,
-                ort_intra_threads=eff_threads,
-                rec_only=True,
-            )
-            with _RAPIDOCR_INIT_LOCK, _rocm_ort_provider_patch(accelerator):
-                rec_ocr = RapidOCR(params=params)
-                load_rec = getattr(rec_ocr, "_load_rec_model", None)
-                if callable(load_rec):
-                    load_rec()
+            try:
+                rec_ocr = self._get_rec_ocr(config, accelerator, cand_cfg, allow_download=False)
+            except ModuleNotFoundError:
+                return 0.0, 0, cand_cfg, "", [], [], None, []
+            if rec_ocr is None:
+                return 0.0, 0, cand_cfg, "", [], [], None, []
             loaded_rec = rec_ocr
             try:
                 rec_res = rec_ocr.recognize_txt(list(probe_crops))
@@ -1236,7 +1875,16 @@ class OpenCVBackend:
             matched = [v6_cand_scores[i] for i in native_indices if 0 <= i < len(v6_cand_scores)]
             return statistics.median(matched) if matched else v6_cand_baseline
 
-        def _consider_candidate(cand_code: str) -> bool:
+        # If PP-OCRv6 already emitted >= 3 Greek characters, promote "el" to core_cands[0]
+        # so Greek scans short-circuit immediately instead of probing wrong scripts first.
+        if v6_greek_chars >= 3:
+            if "el" in core_cands:
+                core_cands = ["el", *[c for c in core_cands if c != "el"]]
+            elif "el" in extra_cands:
+                extra_cands = [c for c in extra_cands if c != "el"]
+                core_cands = ["el", *core_cands]
+
+        def _consider_candidate(cand_code: str, *, is_core: bool) -> bool:
             nonlocal best_code, best_score, best_margin, best_baseline
             nonlocal best_chars, best_cfg, best_text, best_txts, best_scores, best_loaded_rec
             score, n_chars, cand_cfg, sample_txt, c_txts, c_scores, loaded_rec, nat_idx = (
@@ -1260,20 +1908,31 @@ class OpenCVBackend:
                 best_txts = c_txts
                 best_scores = c_scores
                 best_loaded_rec = loaded_rec
-            return (
+            if (
                 score >= _AUTO_SHORT_CIRCUIT_CONF
                 and n_chars >= 6
                 and margin >= _AUTO_SHORT_CIRCUIT_MARGIN
+            ):
+                return True
+            # Hebrew SVTRv2 INT8 scores lower (~0.80-0.88) than PP-OCR mobile models even on clean
+            # bilingual invoices; short-circuit ONLY for core `he` with strong char count & margin,
+            # NEVER for `extra_cands` (preserves Telugu vs Kannada disambiguation).
+            return bool(
+                is_core
+                and cand_code == "he"
+                and score >= _AUTO_HE_SHORT_CIRCUIT_CONF
+                and n_chars >= _AUTO_HE_SHORT_CIRCUIT_CHARS
+                and margin >= _AUTO_HE_SHORT_CIRCUIT_MARGIN
             )
 
         for cand_code in core_cands:
-            if _consider_candidate(cand_code):
+            if _consider_candidate(cand_code, is_core=True):
                 short_circuited = True
                 break
 
         if not short_circuited:
             for cand_code in extra_cands:
-                if _consider_candidate(cand_code):
+                if _consider_candidate(cand_code, is_core=False):
                     break
 
         if (
@@ -1292,25 +1951,10 @@ class OpenCVBackend:
             )
             auto_state.locked = True
 
-            # Cache winning white-padded recognizer (e.g. Hebrew SVTRv2) so Page 1 & subsequent
-            # pages never pay a second ONNX session load, and stitch precomputed probe crops.
-            if (
-                best_cfg.rec_pad_mode == "white"
-                and isinstance(best_loaded_rec, _WhitePaddedCtcRecognizer)
-                and best_cfg.model_path is not None
-                and best_cfg.keys_path is not None
+            if best_cfg.rec_pad_mode == "white" and isinstance(
+                best_loaded_rec, _WhitePaddedCtcRecognizer
             ):
-                eff_threads = self._effective_ort_threads(accelerator)
-                white_key = (
-                    str(best_cfg.model_path),
-                    str(best_cfg.keys_path),
-                    accelerator.resolved_device,
-                    accelerator.gpu_id,
-                    accelerator.onnx_primary_provider,
-                    eff_threads,
-                )
                 self._white_ctc = best_loaded_rec
-                self._white_ctc_key = white_key
                 return _stitch_precomputed_crops(
                     crops,
                     cand_orig_indices,
@@ -1432,22 +2076,19 @@ class OpenCVBackend:
         crop_box: tuple[int, int, int, int] | None = None,
         auto_state: AutoLangState | None = None,
     ) -> list[OcrToken]:
-        """Run Adaptive Det + Selective Rec so only table cells are recognized at full resolution.
+        """Run Adaptive/Table-ROI Det + Selective Rec so only table cells run full-res Rec.
 
-        1. Measure text glyph height (<10 ms) and bordered grid density; safely shrink large-glyph
-           pages for the Det pass only while keeping tiny/dense grids at untouched full resolution.
-        2. Run Det-only (`use_det=True, use_cls=False, use_rec=False`) to locate all text boxes.
-        3. Detect any borderless tables purely from box geometry, discard every box outside
-           bordered + borderless tables, and crop ONLY table boxes from the original full-res image
-           for Rec. Falls back seamlessly to `_run_page_ocr` for custom/mock OCR callables.
+        1. Skip strictly blank pages before running DBNet.
+        2. Use Smart Table-ROI Cropped Det when bordered tables cover < 65% of page area (gated
+           by a fast 0.5x outside-table CC check when `borderless_tables=True`), bypassing
+           RapidOCR's 736 min-side upscaler while keeping small ROIs (< 736px) unshrunk.
+        3. Otherwise run Adaptive Decoupled Det via single-step 32-aligned `INTER_LINEAR` resize
+           and direct float32 `text_det.session`.
+        4. Crop ONLY table boxes from full-res BGR (with `+2px` horizontal pad on narrow boxes)
+           and run decoupled LRU-cached Rec. Falls back cleanly for custom/mock OCR callables.
         """
         with self._lock:
-            ocr = self._get_ocr(config, accelerator, resolved)
-            supports_selective = callable(getattr(ocr, "crop_text_regions", None)) and callable(
-                getattr(ocr, "recognize_txt", None)
-            )
-            if not supports_selective:
-                return self._run_page_ocr(page, config, accelerator, resolved, crop_box=crop_box)
+            has_custom_get_ocr = self._has_custom_get_ocr()
 
             img = page.image
             x_off = 0.0
@@ -1460,116 +2101,278 @@ class OpenCVBackend:
             work_rgb = np.asarray(rgb_img)
             work_h, work_w = work_rgb.shape[:2]
 
-            max_side_len = _compute_max_side_len(config.dpi)
-            is_dense = _is_dense_bordered_grid(bordered_grids)
-            is_compact = _is_compact_bordered_grid(bordered_grids)
-            det_scale = 1.0
+            page_gray = getattr(page, "gray", None)
             if (
-                not is_dense
-                and max(work_w, work_h) > _ADAPTIVE_DET_MIN_LONG_SIDE
-                and min(work_w, work_h) > _ADAPTIVE_DET_MIN_SHORT_SIDE
+                crop_box is None
+                and isinstance(page_gray, np.ndarray)
+                and page_gray.ndim == 2
+                and page_gray.shape == (work_h, work_w)
             ):
-                work_gray = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2GRAY)
-                glyph_grids: Sequence[DetectedGrid] = () if crop_box is not None else bordered_grids
-                glyph_h = _estimate_glyph_height_px(
-                    work_gray,
-                    glyph_grids,
-                    include_outside=bool(detect_borderless and crop_box is None),
-                )
-                det_scale = _pick_adaptive_det_scale(
-                    work_w,
-                    work_h,
-                    max_side_len,
-                    glyph_h,
-                    is_dense,
-                    is_compact_grid=is_compact,
-                )
-
-            if det_scale < 1.0:
-                dw = max(32, round(work_w * det_scale))
-                dh = max(32, round(work_h * det_scale))
-                det_pil = Image.fromarray(
-                    cv2.resize(work_rgb, (dw, dh), interpolation=cv2.INTER_AREA)
-                )
-                sx = work_w / float(dw)
-                sy = work_h / float(dh)
+                work_gray: np.ndarray | None = page_gray
             else:
-                det_pil = rgb_img
-                sx = 1.0
-                sy = 1.0
+                work_gray = None
 
-            prev_use_rec = getattr(ocr, "use_rec", True)
-            try:
-                det_res = ocr(det_pil, use_det=True, use_cls=False, use_rec=False)
-            finally:
-                if hasattr(ocr, "use_rec"):
-                    ocr.use_rec = prev_use_rec
+            def _get_work_gray() -> np.ndarray:
+                nonlocal work_gray
+                if work_gray is None:
+                    work_gray = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2GRAY)
+                return work_gray
 
-            raw_boxes = getattr(det_res, "boxes", None)
-            if raw_boxes is None or len(raw_boxes) == 0:
+            # Strict blank-page early exit (skips DBNet on empty separator pages while preserving
+            # faint/faded photocopies). Bypassed when `_get_ocr` is monkeypatched in unit tests.
+            if (
+                not has_custom_get_ocr
+                and not bordered_grids
+                and crop_box is None
+                and _is_blank_page_gray(_get_work_gray())
+            ):
                 return []
 
-            work_boxes: list[np.ndarray] = []
-            geom_tokens: list[OcrToken] = []
-            for bx in raw_boxes:
-                pts = np.asarray(bx, dtype=np.float32)
-                if det_scale < 1.0:
-                    scaled = np.empty_like(pts)
-                    scaled[:, 0] = np.clip(pts[:, 0] * sx, 0.0, float(work_w))
-                    scaled[:, 1] = np.clip(pts[:, 1] * sy, 0.0, float(work_h))
-                else:
-                    scaled = pts
-                bx_min_x = float(np.min(scaled[:, 0]))
-                bx_max_x = float(np.max(scaled[:, 0]))
-                bx_min_y = float(np.min(scaled[:, 1]))
-                bx_max_y = float(np.max(scaled[:, 1]))
-                # Skip degenerate/edge-clipped boxes (< 2 px): cv2.warpPerspective treats dsize=0
-                # as full image dimensions, which would feed full-page crops into recognize_txt().
-                if (bx_max_x - bx_min_x) < 2.0 or (bx_max_y - bx_min_y) < 2.0:
-                    continue
-                if len(scaled) >= 4:
-                    edge_w = max(
-                        float(np.linalg.norm(scaled[0] - scaled[1])),
-                        float(np.linalg.norm(scaled[2] - scaled[3])),
+            if has_custom_get_ocr:
+                det_ocr = self._get_ocr(config, accelerator, resolved)
+                supports_selective = callable(
+                    getattr(det_ocr, "crop_text_regions", None)
+                ) and callable(getattr(det_ocr, "recognize_txt", None))
+                if not supports_selective:
+                    return self._run_page_ocr(
+                        page, config, accelerator, resolved, crop_box=crop_box
                     )
-                    edge_h = max(
-                        float(np.linalg.norm(scaled[0] - scaled[3])),
-                        float(np.linalg.norm(scaled[1] - scaled[2])),
+                can_direct_det = False
+            else:
+                det_ocr = self._get_det_ocr(config, accelerator, resolved)
+                if not callable(getattr(det_ocr, "crop_text_regions", None)):
+                    return self._run_page_ocr(
+                        page, config, accelerator, resolved, crop_box=crop_box
                     )
-                    if edge_w < 2.0 or edge_h < 2.0:
-                        continue
-                work_boxes.append(scaled)
-                geom_tokens.append(
-                    OcrToken(
-                        text="x",
-                        x1=bx_min_x + x_off,
-                        y1=bx_min_y + y_off,
-                        x2=bx_max_x + x_off,
-                        y2=bx_max_y + y_off,
-                        confidence=1.0,
-                    )
-                )
+                can_direct_det = _has_direct_text_det(det_ocr)
 
+            is_cpu = accelerator.resolved_device == "cpu"
+            max_side_len = _compute_max_side_len(config.dpi)
+            bgr: np.ndarray | None = None
             target_grids: list[DetectedGrid] = list(bordered_grids)
-            if detect_borderless and crop_box is None:
-                target_grids.extend(
-                    detect_borderless_tables(page, geom_tokens, list(bordered_grids))
-                )
-            if not target_grids:
-                return []
+            kept_pairs: list[tuple[np.ndarray, OcrToken]] = []
+            used_table_roi_det = False
 
-            kept_pairs = [
-                (wbx, tok)
-                for wbx, tok in zip(work_boxes, geom_tokens, strict=True)
-                if any(_token_inside_grid(tok, g, margin=6.0) for g in target_grids)
-            ]
+            if can_direct_det and crop_box is None and bordered_grids:
+                roi_specs: list[tuple[int, DetectedGrid, int, int, int, int]] = []
+                total_roi_area = 0
+                for g_idx, g in enumerate(bordered_grids):
+                    rx1 = max(0, g.x1 - _TABLE_ROI_PAD_PX)
+                    ry1 = max(0, g.y1 - _TABLE_ROI_PAD_PX)
+                    rx2 = min(work_w, g.x2 + _TABLE_ROI_PAD_PX)
+                    ry2 = min(work_h, g.y2 + _TABLE_ROI_PAD_PX)
+                    if rx2 > rx1 and ry2 > ry1:
+                        roi_specs.append((g_idx, g, rx1, ry1, rx2, ry2))
+                        total_roi_area += (rx2 - rx1) * (ry2 - ry1)
+                page_area = max(1, work_w * work_h)
+                if roi_specs and (total_roi_area / float(page_area)) < _TABLE_ROI_CROP_AREA_RATIO:
+                    allow_roi_det = not detect_borderless or not _outside_has_borderless_candidate(
+                        _get_work_gray(), bordered_grids
+                    )
+                    if allow_roi_det:
+                        used_table_roi_det = True
+                        bgr = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2BGR)
+                        gray_full = _get_work_gray()
+                        dedup_adjacent = len(roi_specs) > 1
+                        for g_idx, g, rx1, ry1, rx2, ry2 in roi_specs:
+                            roi_bgr = bgr[ry1:ry2, rx1:rx2]
+                            roi_h, roi_w = roi_bgr.shape[:2]
+                            roi_target_size: tuple[int, int] | None = None
+                            # Guardrail: never shrink table ROIs when min(roi_h, roi_w) < 736.
+                            if (
+                                min(roi_h, roi_w) >= _TABLE_ROI_MIN_SHORT_SIDE_TO_SCALE
+                                and max(roi_h, roi_w) > _ADAPTIVE_DET_MIN_LONG_SIDE
+                            ):
+                                roi_dense = _is_dense_bordered_grid([g])
+                                roi_compact = _is_compact_bordered_grid([g])
+                                roi_med_rh = _min_grid_median_row_height([g])
+                                roi_gh_est = _measure_roi_glyph_height(
+                                    gray_full[ry1:ry2, rx1:rx2], min_components=15
+                                )
+                                roi_gh = roi_gh_est if roi_gh_est is not None else 16.0
+                                relax_dense = (
+                                    roi_gh >= _DENSE_RELAX_MIN_GLYPH_PX
+                                    and roi_med_rh >= _DENSE_RELAX_MIN_MED_ROW_H
+                                )
+                                eff_dense = False if (roi_dense and relax_dense) else roi_dense
+                                roi_scale = _pick_adaptive_det_scale(
+                                    roi_w,
+                                    roi_h,
+                                    max_side_len,
+                                    roi_gh,
+                                    eff_dense,
+                                    is_compact_grid=roi_compact,
+                                    quantize_buckets=(not is_cpu),
+                                    min_short_side=(
+                                        _ADAPTIVE_DET_CPU_MIN_SHORT_SIDE
+                                        if is_cpu
+                                        else _ADAPTIVE_DET_MIN_SHORT_SIDE
+                                    ),
+                                )
+                                if roi_scale < 1.0:
+                                    roi_target_size = (
+                                        max(32, round(roi_w * roi_scale)),
+                                        max(32, round(roi_h * roi_scale)),
+                                    )
+                            raw_roi_boxes = _run_direct_text_det(
+                                det_ocr,
+                                roi_bgr,
+                                target_size=roi_target_size,
+                                bypass_min_upscale=True,
+                                max_side_len=max_side_len,
+                            )
+                            for bx in raw_roi_boxes:
+                                pts = np.asarray(bx, dtype=np.float32).copy()
+                                pts[:, 0] = np.clip(pts[:, 0] + float(rx1), 0.0, float(work_w))
+                                pts[:, 1] = np.clip(pts[:, 1] + float(ry1), 0.0, float(work_h))
+                                tok = _valid_box_to_geom_token(pts, x_off=x_off, y_off=y_off)
+                                if tok is None:
+                                    continue
+                                # Filter each ROI's boxes strictly to its originating grid (and
+                                # uniquely closest grid when adjacent grids are < 12px apart).
+                                owned = (
+                                    _is_closest_matching_grid(
+                                        tok, g_idx, bordered_grids, margin=6.0
+                                    )
+                                    if dedup_adjacent
+                                    else _token_inside_grid(tok, g, margin=6.0)
+                                )
+                                if owned:
+                                    kept_pairs.append((pts, tok))
+
+            if not used_table_roi_det:
+                is_dense = _is_dense_bordered_grid(bordered_grids)
+                is_compact = _is_compact_bordered_grid(bordered_grids)
+                min_med_rh = _min_grid_median_row_height(bordered_grids)
+                min_short_for_scale = (
+                    _ADAPTIVE_DET_CPU_MIN_SHORT_SIDE
+                    if (can_direct_det and is_cpu)
+                    else _ADAPTIVE_DET_MIN_SHORT_SIDE
+                )
+                can_try_scale = (
+                    max(work_w, work_h) > _ADAPTIVE_DET_MIN_LONG_SIDE
+                    and min(work_w, work_h) > min_short_for_scale
+                    and not (
+                        crop_box is not None
+                        and min(work_w, work_h) < _TABLE_ROI_MIN_SHORT_SIDE_TO_SCALE
+                    )
+                )
+                det_scale = 1.0
+                if can_try_scale and (not is_dense or min_med_rh >= _DENSE_RELAX_MIN_MED_ROW_H):
+                    glyph_grids: Sequence[DetectedGrid] = (
+                        () if crop_box is not None else bordered_grids
+                    )
+                    glyph_h = _estimate_glyph_height_px(
+                        _get_work_gray(),
+                        glyph_grids,
+                        include_outside=bool(detect_borderless and crop_box is None),
+                    )
+                    relax_dense = (
+                        glyph_h >= _DENSE_RELAX_MIN_GLYPH_PX
+                        and min_med_rh >= _DENSE_RELAX_MIN_MED_ROW_H
+                    )
+                    eff_dense = False if (is_dense and relax_dense) else is_dense
+                    det_scale = _pick_adaptive_det_scale(
+                        work_w,
+                        work_h,
+                        max_side_len,
+                        glyph_h,
+                        eff_dense,
+                        is_compact_grid=is_compact,
+                        quantize_buckets=(not is_cpu),
+                        min_short_side=min_short_for_scale,
+                    )
+
+                if can_direct_det:
+                    bgr = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2BGR)
+                    target_size = (
+                        (max(32, round(work_w * det_scale)), max(32, round(work_h * det_scale)))
+                        if det_scale < 1.0
+                        else None
+                    )
+                    raw_boxes: Any = _run_direct_text_det(
+                        det_ocr,
+                        bgr,
+                        target_size=target_size,
+                        bypass_min_upscale=bool(
+                            crop_box is not None or (is_cpu and det_scale < 1.0)
+                        ),
+                        max_side_len=max_side_len,
+                    )
+                    sx = 1.0
+                    sy = 1.0
+                    needs_box_rescale = False
+                else:
+                    if det_scale < 1.0:
+                        dw = max(32, round(work_w * det_scale))
+                        dh = max(32, round(work_h * det_scale))
+                        det_pil = Image.fromarray(
+                            cv2.resize(work_rgb, (dw, dh), interpolation=cv2.INTER_LINEAR)
+                        )
+                        sx = work_w / float(dw)
+                        sy = work_h / float(dh)
+                    else:
+                        det_pil = rgb_img
+                        sx = 1.0
+                        sy = 1.0
+
+                    fallback_ctx: contextlib.AbstractContextManager[Any] = (
+                        contextlib.nullcontext()
+                        if has_custom_get_ocr
+                        else self._shared_models.det_fallback_lock
+                    )
+                    with fallback_ctx:
+                        prev_use_rec = getattr(det_ocr, "use_rec", True)
+                        try:
+                            det_res = det_ocr(det_pil, use_det=True, use_cls=False, use_rec=False)
+                        finally:
+                            if hasattr(det_ocr, "use_rec"):
+                                det_ocr.use_rec = prev_use_rec
+                    raw_boxes = getattr(det_res, "boxes", None)
+                    needs_box_rescale = det_scale < 1.0
+
+                if raw_boxes is None or len(raw_boxes) == 0:
+                    return []
+
+                work_boxes: list[np.ndarray] = []
+                geom_tokens: list[OcrToken] = []
+                for bx in raw_boxes:
+                    pts = np.asarray(bx, dtype=np.float32)
+                    if needs_box_rescale:
+                        scaled = np.empty_like(pts)
+                        scaled[:, 0] = np.clip(pts[:, 0] * sx, 0.0, float(work_w))
+                        scaled[:, 1] = np.clip(pts[:, 1] * sy, 0.0, float(work_h))
+                    else:
+                        scaled = pts
+                    tok = _valid_box_to_geom_token(scaled, x_off=x_off, y_off=y_off)
+                    if tok is None:
+                        continue
+                    work_boxes.append(scaled)
+                    geom_tokens.append(tok)
+
+                if detect_borderless and crop_box is None:
+                    target_grids.extend(
+                        detect_borderless_tables(page, geom_tokens, list(bordered_grids))
+                    )
+                if not target_grids:
+                    return []
+
+                kept_pairs = [
+                    (wbx, tok)
+                    for wbx, tok in zip(work_boxes, geom_tokens, strict=True)
+                    if any(_token_inside_grid(tok, g, margin=6.0) for g in target_grids)
+                ]
+
             if not kept_pairs:
                 return []
 
-            bgr = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2BGR)
-            crops = ocr.crop_text_regions(
-                bgr, np.array([pair[0] for pair in kept_pairs], dtype=np.float32)
+            if bgr is None:
+                bgr = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2BGR)
+            crop_boxes = np.array(
+                [_pad_narrow_det_box(pair[0], work_w, work_h) for pair in kept_pairs],
+                dtype=np.float32,
             )
+            crops = det_ocr.crop_text_regions(bgr, crop_boxes)
             run_with_lang: ResolvedRapidOCRLanguage | None = None
             if auto_state is not None and not auto_state.locked:
                 with auto_state.lock:
@@ -1587,12 +2390,15 @@ class OpenCVBackend:
                                 for g in target_grids
                             )
                         ]
+                        # Defer loading default PP-OCRv6 Rec until after Signal-0 native_text_hint
+                        # in `_auto_detect_and_recognize` so hybrid non-v6 pages skip loading EN.
+                        default_rec_ocr = det_ocr if has_custom_get_ocr else None
                         txts, scores = self._auto_detect_and_recognize(
                             crops,
                             config,
                             accelerator,
                             resolved,
-                            ocr,
+                            default_rec_ocr,
                             auto_state,
                             native_text_hint=native_hint,
                             header_crop_indices=header_indices,
@@ -1607,11 +2413,15 @@ class OpenCVBackend:
                 )
 
             if run_with_lang is not None:
-                # Only reuse `ocr` as det_ocr when it actually matches `run_with_lang`;
-                # after concurrent auto-detect locks a non-v6 script, `ocr` is still PP-OCRv6 EN.
+                # Reuse monkeypatched `det_ocr` only when `_get_ocr` is overridden and language
+                # matches; otherwise `_recognize_crops_with_lang` uses the decoupled LRU Rec cache.
                 reuse_det_ocr = (
-                    ocr
-                    if (run_with_lang == resolved and run_with_lang.rec_pad_mode != "white")
+                    det_ocr
+                    if (
+                        has_custom_get_ocr
+                        and run_with_lang == resolved
+                        and run_with_lang.rec_pad_mode != "white"
+                    )
                     else None
                 )
                 txts, scores = self._recognize_crops_with_lang(
@@ -1682,18 +2492,103 @@ class OpenCVBackend:
             detect_borderless: bool,
             crop_box: tuple[int, int, int, int] | None,
         ) -> list[OcrToken]:
+            ocr_page = page
+            ocr_grids = target_grids
+            ocr_crop_box = crop_box
+            inv_sx = 1.0
+            inv_sy = 1.0
+
+            # If a pure-digital 200-DPI grayscale page unexpectedly falls back to OCR (e.g. a
+            # small pasted raster table), re-render full 250-DPI RGB via `ensure_full_rgb` and
+            # rescale grids/crop_box -> RGB space and resulting tokens back -> page space.
+            ensure_rgb = getattr(page, "ensure_full_rgb", None)
+            if callable(ensure_rgb):
+                full_rgb = ensure_rgb()
+                if isinstance(full_rgb, Image.Image):
+                    rw, rh = full_rgb.size
+                    if (
+                        rw > 0
+                        and rh > 0
+                        and page.width > 0
+                        and page.height > 0
+                        and (rw != page.width or rh != page.height)
+                    ):
+                        sx = rw / float(page.width)
+                        sy = rh / float(page.height)
+                        inv_sx = page.width / float(rw)
+                        inv_sy = page.height / float(rh)
+                        scaled_native_tokens = tuple(
+                            OcrToken(
+                                text=t.text,
+                                x1=t.x1 * sx,
+                                y1=t.y1 * sy,
+                                x2=t.x2 * sx,
+                                y2=t.y2 * sy,
+                                confidence=t.confidence,
+                            )
+                            for t in (page.native_tokens or ())
+                        )
+                        ocr_page = PageImage(
+                            page_number=page.page_number,
+                            image_index=page.image_index,
+                            image=full_rgb,
+                            width=rw,
+                            height=rh,
+                            source_mode=page.source_mode,
+                            native_tokens=scaled_native_tokens,
+                            has_native_text=page.has_native_text,
+                            has_raster_scan=page.has_raster_scan,
+                        )
+                        ocr_grids = [_scale_detected_grid(g, sx, sy, rw, rh) for g in target_grids]
+                        if crop_box is not None:
+                            ocr_crop_box = (
+                                max(0, min(rw, round(crop_box[0] * sx))),
+                                max(0, min(rh, round(crop_box[1] * sy))),
+                                max(0, min(rw, round(crop_box[2] * sx))),
+                                max(0, min(rh, round(crop_box[3] * sy))),
+                            )
+                    elif full_rgb is not page.image:
+                        ocr_page = PageImage(
+                            page_number=page.page_number,
+                            image_index=page.image_index,
+                            image=full_rgb,
+                            width=page.width,
+                            height=page.height,
+                            source_mode=page.source_mode,
+                            native_tokens=page.native_tokens,
+                            has_native_text=page.has_native_text,
+                            has_raster_scan=page.has_raster_scan,
+                        )
+
             if use_legacy_ocr:
-                return self._run_page_ocr(page, config, accelerator, lang_cfg, crop_box=crop_box)
-            return self._run_selective_page_ocr(
-                page,
-                config,
-                accelerator,
-                lang_cfg,
-                bordered_grids=target_grids,
-                detect_borderless=detect_borderless,
-                crop_box=crop_box,
-                auto_state=auto_state,
-            )
+                out_tokens = self._run_page_ocr(
+                    ocr_page, config, accelerator, lang_cfg, crop_box=ocr_crop_box
+                )
+            else:
+                out_tokens = self._run_selective_page_ocr(
+                    ocr_page,
+                    config,
+                    accelerator,
+                    lang_cfg,
+                    bordered_grids=ocr_grids,
+                    detect_borderless=detect_borderless,
+                    crop_box=ocr_crop_box,
+                    auto_state=auto_state,
+                )
+
+            if inv_sx != 1.0 or inv_sy != 1.0:
+                return [
+                    OcrToken(
+                        text=t.text,
+                        x1=t.x1 * inv_sx,
+                        y1=t.y1 * inv_sy,
+                        x2=t.x2 * inv_sx,
+                        y2=t.y2 * inv_sy,
+                        confidence=t.confidence,
+                    )
+                    for t in out_tokens
+                ]
+            return out_tokens
 
         if _page_uses_native_text(page, config):
             native_tokens = list(page.native_tokens or ())
@@ -1712,7 +2607,11 @@ class OpenCVBackend:
                         target_grids: Sequence[DetectedGrid] = unpopulated
                         detect_bl = False
                     elif not config.borderless_tables:
-                        crop_box = _compute_table_union_crop(unpopulated, page.width, page.height)
+                        crop_box = (
+                            _compute_table_union_crop(unpopulated, page.width, page.height)
+                            if (use_legacy_ocr or self._has_custom_get_ocr())
+                            else None
+                        )
                         target_grids = unpopulated
                         detect_bl = False
                     else:
@@ -1726,7 +2625,7 @@ class OpenCVBackend:
                         detect_borderless=detect_bl,
                         crop_box=crop_box,
                     )
-                    if crop_box is not None:
+                    if crop_box is not None or len(unpopulated) < len(bordered_grids):
                         kept_native = [
                             t
                             for t in native_tokens
@@ -1738,7 +2637,11 @@ class OpenCVBackend:
 
         lang_cfg = _effective_lang_cfg()
         crop_box = None
-        if not config.borderless_tables and bordered_grids:
+        if (
+            not config.borderless_tables
+            and bordered_grids
+            and (use_legacy_ocr or self._has_custom_get_ocr())
+        ):
             crop_box = _compute_table_union_crop(bordered_grids, page.width, page.height)
 
         tokens = _dispatch_ocr(
@@ -1862,12 +2765,17 @@ class OpenCVBackend:
                     or worker._ort_intra_threads > target_threads
                 ):
                     worker._ort_intra_threads = target_threads
+                if hasattr(worker, "_shared_models"):
+                    worker._shared_models = self._shared_models
                 checked_out.append(worker)
 
             missing = num_workers - len(checked_out)
             if missing > 0:
                 for _ in range(missing):
-                    checked_out.append(self._create_worker_backend(target_threads))
+                    new_worker = self._create_worker_backend(target_threads)
+                    if hasattr(new_worker, "_shared_models"):
+                        new_worker._shared_models = self._shared_models
+                    checked_out.append(new_worker)
             return checked_out
 
     def _return_worker_backends(self, workers: Sequence[OpenCVBackend]) -> None:
@@ -2144,3 +3052,4 @@ class OpenCVBackend:
 
 _DEFAULT_EXTRACT_WITH_METADATA = OpenCVBackend.extract_with_metadata
 _DEFAULT_RUN_PAGE_OCR = OpenCVBackend._run_page_ocr
+_DEFAULT_GET_OCR = OpenCVBackend._get_ocr

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import bisect
 import math
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any, cast
 
 import cv2
 import numpy as np
@@ -15,6 +17,11 @@ from pdf_table_extractor.models import BoundingBox, ExtractedTable, PageImage
 from pdf_table_extractor.models import OcrToken as OcrToken
 from pdf_table_extractor.preprocess import clean_cell_text
 from pdf_table_extractor.schema import classify_cell
+
+_KERNEL_3X3 = np.ones((3, 3), dtype=np.uint8)
+_KERNEL_H_CLOSE = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 1))
+_KERNEL_V_CLOSE = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 9))
+_KERNEL_H_PROJ_BAND = np.ones((5, 1), dtype=np.uint8)
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,16 +93,17 @@ def _build_line_masks(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     adaptive = cv2.adaptiveThreshold(
         gray,
         255,
-        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.ADAPTIVE_THRESH_MEAN_C,
         cv2.THRESH_BINARY_INV,
         blockSize=15,
         C=10,
     )
     _, otsu_bin = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
-    # Threshold at 238 preserves standard light-gray table borders (#D9D9D9/#E0E0E0)
-    # while still suppressing pure-white background noise.
-    dark_mask = (gray < 238).astype(np.uint8) * 255
-    binary = cv2.bitwise_and(cv2.bitwise_or(adaptive, otsu_bin), dark_mask)
+    # Threshold at 238 (< 238 <=> <= 237) preserves standard light-gray table borders
+    # (#D9D9D9/#E0E0E0) while suppressing pure-white background noise.
+    _, dark_mask = cv2.threshold(gray, 237, 255, cv2.THRESH_BINARY_INV)
+    cv2.bitwise_or(adaptive, otsu_bin, dst=adaptive)
+    binary = cv2.bitwise_and(adaptive, dark_mask, dst=adaptive)
 
     min_h_len = max(25, int(w * 0.04))
     min_v_len = max(20, int(h * 0.02))
@@ -106,12 +114,8 @@ def _build_line_masks(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     h_raw = cv2.morphologyEx(binary, cv2.MORPH_OPEN, h_kernel, iterations=1)
     v_raw = cv2.morphologyEx(binary, cv2.MORPH_OPEN, v_kernel, iterations=1)
 
-    h_mask = cv2.morphologyEx(
-        h_raw, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 1))
-    )
-    v_mask = cv2.morphologyEx(
-        v_raw, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 9))
-    )
+    h_mask = cv2.morphologyEx(h_raw, cv2.MORPH_CLOSE, _KERNEL_H_CLOSE)
+    v_mask = cv2.morphologyEx(v_raw, cv2.MORPH_CLOSE, _KERNEL_V_CLOSE)
     return h_mask, v_mask
 
 
@@ -183,7 +187,10 @@ def _extract_grid_in_roi(
     v_roi = cv2.bitwise_and(v_mask[ty : ty + th, tx : tx + tw], comp_roi)
 
     # Projection coverage >= 35% detects dividers even when tables include merged cells.
-    row_proj = np.count_nonzero(h_roi, axis=1)
+    # A symmetric +/-2px vertical band keeps slightly skewed (~0.4 deg) full-width horizontal
+    # rules cleanly above the 35% scanline threshold without shifting rule centroids.
+    h_proj_mask = cv2.dilate(h_roi, _KERNEL_H_PROJ_BAND, iterations=1)
+    row_proj = np.count_nonzero(h_proj_mask, axis=1)
     col_proj = np.count_nonzero(v_roi, axis=0)
 
     row_peaks = np.where(row_proj >= max(20, int(tw * 0.35)))[0]
@@ -219,29 +226,52 @@ def _extract_grid_in_roi(
     )
 
 
-def detect_bordered_tables(page: PageImage) -> list[DetectedGrid]:
+def detect_bordered_tables(
+    page: PageImage,
+    *,
+    gray: np.ndarray | None = None,
+) -> list[DetectedGrid]:
     """Detect all bordered tables and their cell grids on a page using pure OpenCV."""
-    img = page.image if page.image.mode == "RGB" else page.image.convert("RGB")
-    rgb = np.asarray(img)
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    if gray is None:
+        gray = page.gray
+    if gray is None:
+        img = page.image
+        if img.mode == "L":
+            gray = np.asarray(img, dtype=np.uint8)
+        else:
+            rgb_img = img if img.mode == "RGB" else img.convert("RGB")
+            gray = cv2.cvtColor(np.asarray(rgb_img), cv2.COLOR_RGB2GRAY)
     h, w = gray.shape[:2]
     if h < 60 or w < 60:
         return []
 
     h_mask, v_mask = _build_line_masks(gray)
-    h_dil = cv2.dilate(h_mask, np.ones((3, 3), dtype=np.uint8), iterations=1)
-    v_dil = cv2.dilate(v_mask, np.ones((3, 3), dtype=np.uint8), iterations=1)
+    h_dil = cv2.dilate(h_mask, _KERNEL_3X3, iterations=1)
+    v_dil = cv2.dilate(v_mask, _KERNEL_3X3, iterations=1)
     joints = cv2.bitwise_and(h_dil, v_dil)
 
-    # Bridge tiny 2-3px corner gaps so each table forms one clean connected component,
-    # while disconnected decorative page frames stay isolated from interior tables.
-    grid_mask = cv2.dilate(
-        cv2.bitwise_or(h_mask, v_mask),
-        np.ones((3, 3), dtype=np.uint8),
-        iterations=1,
-    )
+    # Dilation distributes over bitwise_or: dilate(h | v) == dilate(h) | dilate(v).
+    # Bridges tiny 2-3px corner gaps while keeping disconnected decorative frames isolated.
+    grid_mask = cv2.bitwise_or(h_dil, v_dil)
 
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(grid_mask, connectivity=8)
+    # On 1-2 thread runtimes (e.g. Cloud Run 2 vCPU), 16-bit label buffers halve memory
+    # bandwidth (~1.5-1.9x faster CCL); fall back safely to CV_32S if labels overflow.
+    if cv2.getNumThreads() <= 2:
+        try:
+            num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+                grid_mask, connectivity=8, ltype=cv2.CV_16U
+            )
+        except cv2.error:
+            num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+                grid_mask, connectivity=8, ltype=cv2.CV_32S
+            )
+        else:
+            if num_labels >= 65535:
+                num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+                    grid_mask, connectivity=8, ltype=cv2.CV_32S
+                )
+    else:
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(grid_mask, connectivity=8)
     grids: list[DetectedGrid] = []
 
     for label_id in range(1, num_labels):
@@ -252,7 +282,7 @@ def detect_bordered_tables(page: PageImage) -> list[DetectedGrid]:
         if tw < 60 or th < 30:
             continue
 
-        comp_roi = (labels[ty : ty + th, tx : tx + tw] == label_id).astype(np.uint8) * 255
+        comp_roi = cv2.compare(labels[ty : ty + th, tx : tx + tw], cast(Any, label_id), cv2.CMP_EQ)
         grid = _extract_grid_in_roi(h_mask, v_mask, joints, comp_roi, tx, ty, tw, th)
         if grid is not None:
             grids.append(grid)
@@ -294,28 +324,36 @@ def _group_tokens_into_lines(
         return []
     ordered = sorted(tokens, key=lambda t: (t.cy, t.x1))
     lines: list[list[OcrToken]] = []
+    line_y_sums: list[float] = []
     line_ys: list[float] = []
     line_hs: list[float] = []
 
     for tok in ordered:
         placed = False
+        tok_cy = tok.cy
+        tok_h = tok.height
         for idx in range(len(lines) - 1, -1, -1):
-            tol = max(4.0, y_tol_factor * max(line_hs[idx], tok.height))
-            if abs(tok.cy - line_ys[idx]) <= tol:
-                lines[idx].append(tok)
-                line_ys[idx] = sum(t.cy for t in lines[idx]) / len(lines[idx])
-                line_hs[idx] = max(line_hs[idx], tok.height)
+            tol = max(4.0, y_tol_factor * max(line_hs[idx], tok_h))
+            if abs(tok_cy - line_ys[idx]) <= tol:
+                ln = lines[idx]
+                ln.append(tok)
+                new_sum = line_y_sums[idx] + tok_cy
+                line_y_sums[idx] = new_sum
+                line_ys[idx] = new_sum / len(ln)
+                if tok_h > line_hs[idx]:
+                    line_hs[idx] = tok_h
                 placed = True
                 break
         if not placed:
             lines.append([tok])
-            line_ys.append(tok.cy)
-            line_hs.append(tok.height)
+            line_y_sums.append(tok_cy)
+            line_ys.append(tok_cy)
+            line_hs.append(tok_h)
 
     for line in lines:
         line.sort(key=lambda t: t.x1)
-    lines.sort(key=lambda ln: sum(t.cy for t in ln) / len(ln))
-    return lines
+    order = sorted(range(len(lines)), key=line_ys.__getitem__)
+    return [lines[i] for i in order]
 
 
 def _split_line_into_columns(
@@ -440,13 +478,17 @@ def _find_cell_index(
     tolerance: float = 4.0,
 ) -> int | None:
     """Return the cell interval index containing `val`, or None if outside."""
-    if val < bounds[0] - tolerance or val > bounds[-1] + tolerance:
+    n_cells = len(bounds) - 1
+    if n_cells <= 0 or val < bounds[0] - tolerance or val > bounds[-1] + tolerance:
         return None
-    for idx in range(len(bounds) - 1):
-        low = bounds[idx] - (tolerance if idx == 0 else 0.0)
-        high = bounds[idx + 1] + (tolerance if idx == len(bounds) - 2 else 0.0)
-        if low <= val <= high:
-            return idx
+    if val <= bounds[0]:
+        return 0
+    if val >= bounds[-1]:
+        return n_cells - 1
+    pos = bisect.bisect_left(bounds, val)
+    idx = pos - 1
+    if 0 <= idx < n_cells:
+        return idx
     return None
 
 
@@ -471,10 +513,13 @@ def _join_cell_tokens(tokens: list[OcrToken], *, rtl: bool = False) -> str:
     lines = _group_tokens_into_lines(tokens)
     parts: list[str] = []
     for ln in lines:
-        rtl_chars, ltr_chars = _line_bidi_counts(ln)
-        # Keep pure-LTR lines (e.g. English names/codes in an Arabic invoice) left-to-right even
-        # when `rtl=True`, while reversing lines that contain RTL characters.
-        use_rtl = (rtl_chars > 0 and rtl_chars >= ltr_chars) or (rtl and rtl_chars > 0)
+        if all(t.text.isascii() for t in ln):
+            use_rtl = False
+        else:
+            rtl_chars, ltr_chars = _line_bidi_counts(ln)
+            # Keep pure-LTR lines (e.g. English names/codes in an Arabic invoice) left-to-right
+            # even when `rtl=True`, while reversing lines that contain RTL characters.
+            use_rtl = (rtl_chars > 0 and rtl_chars >= ltr_chars) or (rtl and rtl_chars > 0)
         ordered = reversed(ln) if use_rtl else ln
         parts.append(" ".join(t.text for t in ordered))
     # OCR tokens already stripped leading/trailing ASCII `|` in `_run_page_ocr`; keep `|` intact
@@ -512,6 +557,22 @@ def _try_split_implicit_subrows(
         return None
 
     all_toks = [t for _, t in tagged]
+    # Exact single-line early exit: if every token's vertical center fits within the minimum
+    # clustering tolerance, `_group_tokens_into_lines` is guaranteed to return 1 line.
+    min_cy = max_cy = all_toks[0].cy
+    min_h = all_toks[0].height
+    for tok in all_toks[1:]:
+        cy = tok.cy
+        if cy < min_cy:
+            min_cy = cy
+        elif cy > max_cy:
+            max_cy = cy
+        th = tok.height
+        if th < min_h:
+            min_h = th
+    if (max_cy - min_cy) <= max(4.0, 0.45 * min_h):
+        return None
+
     median_h = float(np.median([t.height for t in all_toks]))
     # Tight vertical clustering preserves closely-spaced table rows inside a band.
     y_lines = _group_tokens_into_lines(all_toks, y_tol_factor=0.45)
@@ -541,14 +602,16 @@ def _try_split_implicit_subrows(
     # Check whether structured data values (numeric/currency/date) repeat vertically in the
     # same column across most lines (strong signature of stacked data records vs. text headers).
     structured_types = {"numeric", "currency", "date"}
+    joined_cache: dict[tuple[int, int], str] = {}
     has_repeated_structured_col = False
     for c_idx in range(num_cols):
         structured_lines = 0
-        for col_map in line_col_maps:
+        for line_k, col_map in enumerate(line_col_maps):
             toks = col_map.get(c_idx)
             if not toks:
                 continue
             cell_txt = _join_cell_tokens(toks, rtl=rtl)
+            joined_cache[(line_k, c_idx)] = cell_txt
             if classify_cell(cell_txt) in structured_types:
                 structured_lines += 1
         if structured_lines >= 2 and (structured_lines / num_lines) >= 0.7:
@@ -579,7 +642,12 @@ def _try_split_implicit_subrows(
     expanded: list[tuple[list[str], list[BoundingBox | None]]] = []
     for k, col_map in enumerate(line_col_maps):
         sy1, sy2 = sub_y_bounds[k], sub_y_bounds[k + 1]
-        sub_row = [_join_cell_tokens(col_map.get(c, []), rtl=rtl) for c in range(num_cols)]
+        sub_row = [
+            joined_cache[(k, c)]
+            if (k, c) in joined_cache
+            else _join_cell_tokens(col_map.get(c, []), rtl=rtl)
+            for c in range(num_cols)
+        ]
         sub_boxes: list[BoundingBox | None] = [
             BoundingBox.from_pixels(col_bounds[c], sy1, col_bounds[c + 1], sy2, page_w, page_h)
             for c in range(num_cols)

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 if TYPE_CHECKING:
+    import numpy as np
     from PIL import Image
 
 PdfMode = Literal["render", "embedded"]
@@ -20,6 +21,7 @@ DeviceMode = Literal["auto", "cpu", "cuda", "rocm"]
 ColumnType = Literal["empty", "numeric", "currency", "date", "text", "mixed"]
 MatchReason = Literal["initial", "header_match", "continuation", "forced_all"]
 FormulaGuardMode = Literal["none", "non_numeric", "strict"]
+DebugImageFormat = Literal["png", "jpeg"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +125,9 @@ class PageImage:
     native_tokens: tuple[OcrToken, ...] | None = None
     has_native_text: bool = False
     has_raster_scan: bool = False
+    gray: np.ndarray[Any, Any] | None = None
+    render_dpi: int | None = None
+    ensure_full_rgb: Callable[[], Image.Image] | None = None
 
 
 @dataclass(slots=True)
@@ -425,6 +430,9 @@ class ExtractionConfig:
     max_page_pixels: int | None = 85_000_000
     max_total_pixels: int | None = None
     debug_dir: Path | None = None
+    max_debug_pages: int | None = None
+    debug_image_format: DebugImageFormat = "png"
+    debug_max_width: int | None = None
 
     def __post_init__(self) -> None:
         if self.pdf_mode not in ("render", "embedded"):
@@ -490,6 +498,19 @@ class ExtractionConfig:
                 f"Unsupported formula_guard: {self.formula_guard!r}. "
                 "Expected 'none', 'non_numeric', or 'strict'."
             )
+        if self.max_debug_pages is not None:
+            max_debug_pages = _require_int(self.max_debug_pages, "max_debug_pages")
+            if max_debug_pages < 1:
+                raise ValueError(f"max_debug_pages must be >= 1 when set, got {max_debug_pages}")
+        if self.debug_image_format not in ("png", "jpeg"):
+            raise ValueError(
+                f"Unsupported debug_image_format: {self.debug_image_format!r}. "
+                "Expected 'png' or 'jpeg'."
+            )
+        if self.debug_max_width is not None:
+            debug_max_width = _require_int(self.debug_max_width, "debug_max_width")
+            if debug_max_width < 1:
+                raise ValueError(f"debug_max_width must be >= 1 when set, got {debug_max_width}")
 
 
 @dataclass(slots=True)

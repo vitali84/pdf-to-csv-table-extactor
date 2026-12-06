@@ -2,6 +2,12 @@
 
 See [CHANGELOG.md on GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/CHANGELOG.md) for the full release history.
 
+## 1.0.6 — 2026-12-06
+
+- **Faster OCR & auto-language detection (1.8×–6.7× faster, zero accuracy loss across 51 languages):** Splits RapidOCR into shared decoupled Det + bounded LRU Rec-only caches (deduplicating `PP-OCRv6` across `en`/`ja`/`zh`/`zh_tw`), adds Smart Table-ROI cropped Det and direct float32 Det with single-step 32-aligned resize, `+2 px` narrow-box padding, dynamic Rec `min_w=160` (`320` for Thai), single-pass CTC decoding, Signal-0 deferred default Rec loading, Greek promotion, and Hebrew SVTRv2 arena-free + `<= 3.0×` width-ratio batching (`-300 MiB` RSS).
+- **3.3× faster pure-digital PDFs & 4.6× lower debug peak RSS:** Adds a `200 DPI` grayscale `no_smoothpath=True` fast path with lazy thread-safe 250-DPI RGB fallback, 3-point affine native text extraction, OpenCV `ADAPTIVE_THRESH_MEAN_C` + ±2 px skewed-rule projection band, and incremental streaming debug overlays (`max_debug_pages`, `debug_image_format`, `debug_max_width` on `ExtractionConfig`).
+- **Thread-safe PDFium & preflight API:** Serializes all `pypdfium2` C calls under `_PDFIUM_LOCK` and exports `inspect_pdf_preflight()` and `is_pdf_page_pure_digital()` from `pdf_table_extractor`.
+
 ## 1.0.5 — 2026-12-05
 
 - **Automatic OCR language detection (`--lang auto` / `ocr_lang="auto"`):** Handles English, Latin languages, Chinese, and Japanese in one pass via `PP-OCRv6_rec_small.onnx` with zero extra overhead, and probes locally installed non-v6 script packs (`cyrillic`, `ar`, `he`, `ko`, `hi`, `th`, `el`, `ta`, `te`, `ka`) without downloading anything unexpectedly. Supports `ocr_lang_hint`, numeric/cover-page deferral, document-level locking across workers, and `result.detected_ocr_lang`.

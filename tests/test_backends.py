@@ -1566,3 +1566,1116 @@ def test_round2_opencv_backend_flanked_native_degenerate_box_mixed_font_nan_and_
     )
     assert class_patch_hits == [7]
     assert [t.text for t in cls_toks] == ["Patched"]
+
+
+def test_white_padded_ctc_arena_disabled_thread_cap_and_width_ratio_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Hebrew SVTRv2 sets enable_cpu_mem_arena=False, caps threads <= 8,
+    uses batch_size=4, and splits batches whenever width ratio exceeds 3.0x.
+    """
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+
+    keys_file = tmp_path / "keys.txt"
+    keys_file.write_text("א\nב\n3\n", encoding="utf-8")
+    model_file = tmp_path / "fake.onnx"
+    model_file.write_bytes(b"fake")
+
+    seen_sess_opts: list[Any] = []
+    seen_batch_shapes: list[tuple[int, ...]] = []
+
+    class _FakeOrtSession:
+        def __init__(self, _path: str, *, sess_options: Any, providers: Any) -> None:
+            _ = providers
+            seen_sess_opts.append(sess_options)
+
+        def get_inputs(self) -> list[Any]:
+            return [SimpleNamespace(name="x")]
+
+        def run(self, _out: Any, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            arr = feed["x"]
+            seen_batch_shapes.append(tuple(arr.shape))
+            # Emit logits selecting index 3 ("3") at timestep 0 and blank (0) elsewhere.
+            b = arr.shape[0]
+            logits = np.full((b, 4, 5), -5.0, dtype=np.float32)
+            logits[:, 0, 3] = 5.0
+            logits[:, 1:, 0] = 5.0
+            return [logits]
+
+    monkeypatch.setattr("onnxruntime.InferenceSession", _FakeOrtSession)
+
+    rec = ob._WhitePaddedCtcRecognizer(
+        model_file, keys_file, accelerator=_cpu_acc(), ort_intra_threads=12
+    )
+    assert len(seen_sess_opts) == 1
+    assert seen_sess_opts[0].enable_cpu_mem_arena is False
+    assert seen_sess_opts[0].intra_op_num_threads == 8  # capped <= 8
+    assert seen_sess_opts[0].inter_op_num_threads == 1
+
+    # Narrow single-digit crop (pad_w=48) + 5 wide crops (pad_w=384, ratio=8x > 3x):
+    # Narrow crop MUST run in its own isolated batch (never padded to 384!), and the 5 wide crops
+    # must split into batch_size=4 + 1.
+    narrow = np.full((48, 32, 3), 255, dtype=np.uint8)
+    wide = np.full((48, 360, 3), 255, dtype=np.uint8)
+    txts, scores = rec.recognize_crops([wide, narrow, wide, wide, wide, wide])
+
+    assert len(seen_batch_shapes) == 3
+    assert seen_batch_shapes[0][0] == 1 and seen_batch_shapes[0][3] <= 64
+    assert seen_batch_shapes[1][0] == 4
+    assert seen_batch_shapes[2][0] == 1
+    assert txts == ["3"] * 6
+    assert all(s > 0.95 for s in scores)
+    assert rec._outputs_probs is False
+
+
+def test_decoupled_det_and_lru_rec_cache_keying_and_rtl_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify decoupled Det + bounded LRU Rec cache separates is_rtl_postproc, ignores
+    min_confidence, caps Rec threads <= 8, shares sessions across worker pool, and evicts LRU.
+    """
+    from rapidocr import LangRec
+    from rapidocr.utils.typings import ModelType, OCRVersion
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+    from pdf_table_extractor.languages import ResolvedRapidOCRLanguage
+
+    created_params: list[dict[str, Any]] = []
+
+    def _fake_rapidocr(*, params: dict[str, Any]) -> Any:
+        created_params.append(dict(params))
+        return object()
+
+    monkeypatch.setattr("rapidocr.RapidOCR", _fake_rapidocr)
+    monkeypatch.setattr(ob, "_eager_load_rapidocr_sessions", lambda _o: None)
+
+    backend = ob.OpenCVBackend(ort_intra_threads=12)
+    en_res = ResolvedRapidOCRLanguage(
+        lang_rec=LangRec.EN,
+        ocr_version=OCRVersion.PPOCRV6,
+        model_type=ModelType.SMALL,
+        model_root_dir=tmp_path,
+    )
+    ru_res = ResolvedRapidOCRLanguage(
+        lang_rec=LangRec.CYRILLIC,
+        ocr_version=OCRVersion.PPOCRV5,
+        model_type=ModelType.MOBILE,
+        model_root_dir=tmp_path,
+    )
+
+    # 1. Det cache is language-agnostic: EN and RU reuse the exact same Det session.
+    d1 = backend._get_det_ocr(ExtractionConfig(dpi=250), _cpu_acc(), en_res)
+    d2 = backend._get_det_ocr(ExtractionConfig(dpi=250), _cpu_acc(), ru_res)
+    assert d1 is d2
+    assert created_params[-1]["Global.use_det"] is True
+    assert created_params[-1]["Global.use_rec"] is False
+
+    # 2. Rec cache key distinguishes is_rtl_postproc (ARABIC vs non-ARABIC) even with same path!
+    shared_model = tmp_path / "shared_rec.onnx"
+    shared_keys = tmp_path / "shared_keys.txt"
+    non_rtl = ResolvedRapidOCRLanguage(
+        lang_rec=LangRec.EN,
+        model_path=shared_model,
+        keys_path=shared_keys,
+        model_root_dir=tmp_path,
+    )
+    rtl_ar = ResolvedRapidOCRLanguage(
+        lang_rec=LangRec.ARABIC,
+        model_path=shared_model,
+        keys_path=shared_keys,
+        model_root_dir=tmp_path,
+    )
+    monkeypatch.setattr(ob, "_ensure_rtl_support", lambda _r: None)
+    r_en_40 = backend._get_rec_ocr(ExtractionConfig(min_confidence=40), _cpu_acc(), non_rtl)
+    r_en_80 = backend._get_rec_ocr(ExtractionConfig(min_confidence=80), _cpu_acc(), non_rtl)
+    r_ar = backend._get_rec_ocr(ExtractionConfig(min_confidence=40), _cpu_acc(), rtl_ar)
+    assert r_en_40 is r_en_80  # min_confidence does not bust Rec-only cache
+    assert r_en_40 is not r_ar  # is_rtl_postproc isolates Arabic BiDi postprocessing!
+
+    # Rec sessions cap intra_op_num_threads <= 8 and default to min_w=160 (except Thai=320).
+    rec_calls = [p for p in created_params if p.get("Global.use_rec") is True]
+    assert all(p["EngineConfig.onnxruntime.intra_op_num_threads"] == 8 for p in rec_calls)
+    assert all(p["Rec.rec_img_shape"] == [3, 48, 160] for p in rec_calls)
+
+    th_params = ob.build_rapidocr_params(ExtractionConfig(ocr_lang="th"), _cpu_acc(), rec_only=True)
+    assert th_params["Rec.rec_img_shape"] == [3, 48, 320]
+
+    # 3. Worker pool backends share the parent's _shared_models cache.
+    workers = backend._checkout_worker_backends(2)
+    assert all(w._shared_models is backend._shared_models for w in workers)
+    backend._return_worker_backends(workers)
+
+    # 4. Bounded LRU eviction caps rec_cache at _MAX_CACHED_REC_MODELS.
+    for i in range(ob._MAX_CACHED_REC_MODELS + 3):
+        extra = ResolvedRapidOCRLanguage(
+            lang_rec=LangRec.EN,
+            model_path=tmp_path / f"rec_{i}.onnx",
+            model_root_dir=tmp_path,
+        )
+        backend._get_rec_ocr(ExtractionConfig(), _cpu_acc(), extra)
+    assert len(backend._shared_models.rec_cache) == ob._MAX_CACHED_REC_MODELS
+
+
+def test_narrow_box_pad_table_roi_det_guardrails_blank_exit_and_auto_probe_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify +2px narrow-box pad, Table-ROI Det guardrails (area < 0.65, min_side < 736,
+    per-grid filter, outside-table borderless CC gate), blank-page exit, direct Det guards,
+    single-pass CTC parity, Greek promotion, Hebrew-only short-circuit, and ensure_full_rgb scaling.
+    """
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from rapidocr.ch_ppocr_rec.utils import CTCLabelDecode
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+    from pdf_table_extractor.cv_tables import DetectedGrid, OcrToken
+    from pdf_table_extractor.languages import (
+        AUTO_PROBE_CORE_SCRIPTS,
+        list_installed_auto_probe_candidates,
+        resolve_rapidocr_config,
+    )
+    from pdf_table_extractor.models import PageImage
+    from tests.conftest import _load_font
+
+    # 1. +2px narrow-box horizontal pad expands narrow boxes (bw < 1.6 * bh) and leaves wide boxes.
+    narrow_box = np.array([[100, 50], [116, 50], [116, 80], [100, 80]], dtype=np.float32)
+    padded_narrow = ob._pad_narrow_det_box(narrow_box, 500, 500)
+    assert float(padded_narrow[:, 0].min()) == pytest.approx(98.0)
+    assert float(padded_narrow[:, 0].max()) == pytest.approx(118.0)
+
+    wide_box = np.array([[100, 50], [220, 50], [220, 80], [100, 80]], dtype=np.float32)
+    padded_wide = ob._pad_narrow_det_box(wide_box, 500, 500)
+    assert np.array_equal(padded_wide, wide_box)
+
+    # 2. Blank-page early exit skips empty pages but preserves faint text (min <= 170).
+    assert ob._is_blank_page_gray(np.full((600, 600), 248, dtype=np.uint8)) is True
+    faint = np.full((600, 600), 240, dtype=np.uint8)
+    faint[100:130, 100:250] = 150
+    assert ob._is_blank_page_gray(faint) is False
+
+    # 3. Outside-table borderless CC gate: prose title -> False; 3-row 3-col borderless -> True.
+    grid = DetectedGrid(100, 100, 1100, 500, (100, 300, 500), (100, 600, 1100))
+    fnt = _load_font(24)
+
+    prose_img = Image.new("L", (1600, 1400), 255)
+    pdraw = ImageDraw.Draw(prose_img)
+    pdraw.text((120, 30), "Quarterly Financial Summary Report 2026", fill=20, font=fnt)
+    assert ob._outside_has_borderless_candidate(np.asarray(prose_img), [grid]) is False
+
+    bl_img = Image.new("L", (1600, 1400), 255)
+    bdraw = ImageDraw.Draw(bl_img)
+    for r in range(4):
+        ry = 700 + r * 60
+        bdraw.text((120, ry), f"Item{r}", fill=20, font=fnt)
+        bdraw.text((620, ry), f"Cat{r}", fill=20, font=fnt)
+        bdraw.text((1120, ry), f"${100 + r * 50}.00", fill=20, font=fnt)
+    assert ob._outside_has_borderless_candidate(np.asarray(bl_img), [grid]) is True
+
+    # 4. Direct Det respects Global.max_side_len, bypass_min_upscale, and custom mean/std.
+    seen_blob_shapes: list[tuple[int, ...]] = []
+    seen_blob_vals: list[float] = []
+
+    class _FakeTextDet:
+        limit_side_len = 736
+        limit_type = "min"
+        mean = [0.25, 0.25, 0.25]
+        std = [0.5, 0.5, 0.5]
+
+        def session(self, blob: np.ndarray) -> np.ndarray:
+            seen_blob_shapes.append(tuple(blob.shape))
+            seen_blob_vals.append(float(blob.mean()))
+            return np.zeros((1, 1, 8, 8), dtype=np.float32)
+
+        def postprocess_op(
+            self, _pred: np.ndarray, _ori_shape: tuple[int, int]
+        ) -> tuple[np.ndarray, list[float]]:
+            return np.empty((0, 4, 2), dtype=np.float32), []
+
+        def sorted_boxes(self, boxes: np.ndarray) -> np.ndarray:
+            return boxes
+
+    fake_det_ocr = SimpleNamespace(
+        text_det=_FakeTextDet(),
+        cfg=SimpleNamespace(
+            Global=SimpleNamespace(use_preprocess_img=True, use_vertical_padding=False)
+        ),
+        max_side_len=1280,
+        min_side_len=30,
+        min_height=30,
+        width_height_ratio=8,
+    )
+    # 2000x1000 image clamped to max_side_len=1280 (single-step 32-aligned) with custom mean=0.25.
+    img_bgr = np.full((1000, 2000, 3), 255, dtype=np.uint8)
+    ob._run_direct_text_det(fake_det_ocr, img_bgr, bypass_min_upscale=True, max_side_len=1280)
+    assert seen_blob_shapes[-1] == (1, 3, 640, 1280)
+    # Custom mean=0.25, std=0.5 on white (1.0) -> (1.0 - 0.25) / 0.5 = 1.5!
+    assert seen_blob_vals[-1] == pytest.approx(1.5, abs=1e-4)
+
+    # Short 1200x400 ROI with bypass_min_upscale=True must NOT upscale to 736!
+    short_roi = np.full((400, 1200, 3), 255, dtype=np.uint8)
+    ob._run_direct_text_det(fake_det_ocr, short_roi, bypass_min_upscale=True, max_side_len=2560)
+    assert seen_blob_shapes[-1] == (1, 3, 384, 1216)
+
+    # 5. Single-pass _FastCTCDecoder matches stock CTCLabelDecode identically.
+    stock_ctc = CTCLabelDecode(character=["a", "b", "c"])
+    fast_ctc = ob._FastCTCDecoder(stock_ctc)
+    rng = np.random.default_rng(42)
+    probs = rng.random((3, 12, len(stock_ctc.character)), dtype=np.float32)
+    assert fast_ctc(probs) == stock_ctc(probs)
+
+    # 6. Auto-probe ordering puts "he" last in AUTO_PROBE_CORE_SCRIPTS; Greek >= 3 chars promotes
+    #    "el" to index 0; calibrated he-only short-circuit triggers at 0.82/20ch/+0.50 margin,
+    #    while extra_cands (e.g. "te") do NOT short-circuit below 0.90.
+    assert AUTO_PROBE_CORE_SCRIPTS[-1] == "he"
+
+    probed_order: list[str] = []
+    auto_backend = ob.OpenCVBackend()
+    en_cfg = resolve_rapidocr_config("en")
+    el_cfg = resolve_rapidocr_config("el")
+    he_cfg = resolve_rapidocr_config("he")
+    te_cfg = resolve_rapidocr_config("te")
+    ka_cfg = resolve_rapidocr_config("ka")
+    dummy_crops = [np.full((48, 120, 3), 255, dtype=np.uint8) for _ in range(4)]
+
+    monkeypatch.setattr(
+        ob,
+        "list_installed_auto_probe_candidates",
+        lambda **_kw: (["cyrillic", "el", "he"], ["te", "ka"]),
+    )
+
+    # 6a. Greek promotion: v6 outputs Greek chars -> "el" probed FIRST and short-circuits.
+    def _probe_el(
+        _c: Any, code: str, *_a: Any, **_kw: Any
+    ) -> tuple[float, int, Any, str, list[str], list[float], Any, list[int]]:
+        probed_order.append(code)
+        return (
+            0.95,
+            18,
+            el_cfg,
+            "Προϊόντος Τιμή",
+            ["Προϊόντος", "Τιμή", "Σύνολο", "100"],
+            [0.95] * 4,
+            None,
+            [0, 1, 2],
+        )
+
+    monkeypatch.setattr(auto_backend, "_probe_candidate_rec", _probe_el)
+    monkeypatch.setattr(
+        auto_backend,
+        "_recognize_crops_with_lang",
+        lambda *_a, **_kw: (["Προ", "Τιμ", "Συν", "100"], [0.55, 0.55, 0.55, 0.99]),
+    )
+    st_el = ob.AutoLangState()
+    auto_backend._auto_detect_and_recognize(
+        dummy_crops, ExtractionConfig(ocr_lang="auto"), _cpu_acc(), en_cfg, None, st_el
+    )
+    assert probed_order == ["el"]
+    assert st_el.detected_code == "el"
+
+    # 6b. Calibrated Hebrew-only short-circuit skips extra_cands; extra_cands never skip < 0.90.
+    probed_he: list[str] = []
+    monkeypatch.setattr(
+        auto_backend,
+        "_recognize_crops_with_lang",
+        lambda *_a, **_kw: (["x", "y", "z", "100"], [0.20, 0.20, 0.20, 0.99]),
+    )
+    monkeypatch.setattr(
+        ob, "list_installed_auto_probe_candidates", lambda **_kw: (["he"], ["te", "ka"])
+    )
+
+    def _probe_he(
+        _c: Any, code: str, *_a: Any, **_kw: Any
+    ) -> tuple[float, int, Any, str, list[str], list[float], Any, list[int]]:
+        probed_he.append(code)
+        return (
+            0.82,
+            20,
+            he_cfg,
+            "מחשב נייד משרדי",
+            ["מחשב נייד", "משרדי", "כמות", "100"],
+            [0.82] * 4,
+            None,
+            [0, 1, 2],
+        )
+
+    monkeypatch.setattr(auto_backend, "_probe_candidate_rec", _probe_he)
+    st_he = ob.AutoLangState()
+    auto_backend._auto_detect_and_recognize(
+        dummy_crops, ExtractionConfig(ocr_lang="auto"), _cpu_acc(), en_cfg, None, st_he
+    )
+    assert probed_he == ["he"]  # skipped te & ka!
+    assert st_he.detected_code == "he"
+
+    probed_extra: list[str] = []
+    monkeypatch.setattr(
+        ob, "list_installed_auto_probe_candidates", lambda **_kw: ([], ["te", "ka"])
+    )
+
+    def _probe_extra(
+        _c: Any, code: str, *_a: Any, **_kw: Any
+    ) -> tuple[float, int, Any, str, list[str], list[float], Any, list[int]]:
+        probed_extra.append(code)
+        return (
+            0.82 if code == "te" else 0.87,
+            20,
+            te_cfg if code == "te" else ka_cfg,
+            "sample",
+            ["a", "b", "c", "100"],
+            [0.85] * 4,
+            None,
+            [0, 1, 2],
+        )
+
+    monkeypatch.setattr(auto_backend, "_probe_candidate_rec", _probe_extra)
+    st_extra = ob.AutoLangState()
+    auto_backend._auto_detect_and_recognize(
+        dummy_crops, ExtractionConfig(ocr_lang="auto"), _cpu_acc(), en_cfg, None, st_extra
+    )
+    assert probed_extra == ["te", "ka"]  # te at 0.82 did NOT short-circuit; ka (0.87) won!
+    assert st_extra.detected_code == "ka"
+
+    # 7. ensure_full_rgb fallback scales 200-DPI grids/crop_box -> 250-DPI RGB and tokens back.
+    fb_called: list[bool] = []
+    seen_ocr_page_sizes: list[tuple[int, int]] = []
+    seen_ocr_grids: list[list[DetectedGrid]] = []
+
+    def _fake_ensure_rgb() -> Image.Image:
+        fb_called.append(True)
+        return Image.new("RGB", (1000, 1250), (255, 255, 255))  # 1.25x larger than 800x1000 page
+
+    def _fake_selective(
+        pg: PageImage,
+        _cfg: ExtractionConfig,
+        _acc: ResolvedAccelerator,
+        _lang: Any,
+        *,
+        bordered_grids: Any,
+        detect_borderless: bool,
+        crop_box: Any = None,
+        auto_state: Any = None,
+    ) -> list[OcrToken]:
+        _ = (detect_borderless, crop_box, auto_state)
+        seen_ocr_page_sizes.append((pg.width, pg.height))
+        seen_ocr_grids.append(list(bordered_grids))
+        # Token in 250-DPI (1000x1250) space -> must scale back by 0.8x to (80..160, 100..120).
+        return [OcrToken("Fallback", 100.0, 125.0, 200.0, 150.0, 0.99)]
+
+    fb_page = PageImage(
+        1,
+        0,
+        Image.new("L", (800, 1000), 255),
+        800,
+        1000,
+        "render",
+        native_tokens=(OcrToken("Header", 10, 10, 80, 30, 1.0),),
+        has_native_text=True,
+        ensure_full_rgb=_fake_ensure_rgb,
+    )
+    fb_grid = DetectedGrid(80, 100, 400, 300, (100, 200, 300), (80, 240, 400))
+    fb_backend = ob.OpenCVBackend()
+    monkeypatch.setattr(fb_backend, "_run_selective_page_ocr", _fake_selective)
+    fb_toks, fb_native = fb_backend._get_page_tokens(
+        fb_page,
+        ExtractionConfig(device="cpu", text_source="auto", borderless_tables=False),
+        _cpu_acc(),
+        en_cfg,
+        [fb_grid],
+    )
+    assert fb_native is False
+    assert fb_called == [True]
+    assert seen_ocr_page_sizes == [(1000, 1250)]
+    assert seen_ocr_grids[0][0].x1 == 100 and seen_ocr_grids[0][0].y1 == 125
+    assert len(fb_toks) == 1
+    assert fb_toks[0].x1 == pytest.approx(80.0) and fb_toks[0].y1 == pytest.approx(100.0)
+    assert fb_toks[0].x2 == pytest.approx(160.0) and fb_toks[0].y2 == pytest.approx(120.0)
+
+    # 8. mtime-invalidated list_installed_auto_probe_candidates cache returns fresh copies and
+    #    invalidates when a model file is added/removed on disk.
+    empty_lang_dir = tmp_path / "mtime_langs"
+    (empty_lang_dir / "rapidocr").mkdir(parents=True)
+    c1, e1 = list_installed_auto_probe_candidates(lang_dir=empty_lang_dir, engine="onnx")
+    assert c1 == [] and e1 == []
+    # Add Hebrew external model files -> cache must invalidate immediately!
+    (empty_lang_dir / "rapidocr" / "he_svtrv2_ctc_int8.onnx").write_bytes(b"fake")
+    (empty_lang_dir / "rapidocr" / "he_charset_v2f.txt").write_text("א\n", encoding="utf-8")
+    c2, e2 = list_installed_auto_probe_candidates(lang_dir=empty_lang_dir, engine="onnx")
+    assert c2 == ["he"] and e2 == []
+    # Mutating returned list must not corrupt cached tuple.
+    c2.append("tampered")
+    c3, _ = list_installed_auto_probe_candidates(lang_dir=empty_lang_dir, engine="onnx")
+    assert c3 == ["he"]
+
+
+def test_table_roi_det_per_grid_isolation_area_cap_and_cpu_unbucketed_scale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Smart Table-ROI Det crops < 65% tables individually, isolates adjacent grids
+    10px apart, refuses to shrink < 736px ROIs, falls back to full-page Det at >= 65% area,
+    and uses exact 32-aligned CPU sizing (`quantize_buckets=False`).
+    """
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+    from pdf_table_extractor.cv_tables import DetectedGrid
+    from pdf_table_extractor.languages import resolve_rapidocr_config
+    from pdf_table_extractor.models import PageImage
+
+    # 1. CPU exact 32-aligned sizing (quantize_buckets=False, short_floor=512) avoids GPU snap.
+    s_gpu = ob._pick_adaptive_det_scale(
+        1654, 2339, 2560, glyph_h=26.0, is_dense_grid=False, quantize_buckets=True
+    )
+    s_cpu = ob._pick_adaptive_det_scale(
+        1654,
+        2339,
+        2560,
+        glyph_h=26.0,
+        is_dense_grid=False,
+        quantize_buckets=False,
+        min_short_side=512,
+    )
+    assert round(2339 * s_gpu) == 1600
+    assert round(2339 * s_cpu) == 1344
+
+    # 2. Adjacent bordered tables 10px apart (< 65% page area): each ROI runs separately with
+    #    bypass_min_upscale=True, < 736px short side is NOT shrunk, and a box bleeding from the
+    #    adjacent table inside the 12px ROI pad is strictly filtered out by originating grid!
+    det_calls: list[tuple[tuple[int, int], tuple[int, int] | None, bool]] = []
+
+    def _fake_direct_det(
+        _det_ocr: Any,
+        bgr: np.ndarray,
+        *,
+        target_size: tuple[int, int] | None = None,
+        bypass_min_upscale: bool = False,
+        max_side_len: int = 2560,
+    ) -> np.ndarray:
+        _ = max_side_len
+        h, w = bgr.shape[:2]
+        det_calls.append(((w, h), target_size, bypass_min_upscale))
+        if len(det_calls) == 1:
+            # ROI 1 (g1 y=100..400, padded y=88..412): emit one box inside g1 AND one leaked box
+            # at bottom edge (y=320..324 -> page y=408..412, actually inside g2 at y=410!).
+            return np.array(
+                [
+                    [[30, 30], [180, 30], [180, 60], [30, 60]],  # inside g1
+                    [[30, 321], [180, 321], [180, 324], [30, 324]],  # inside g2 (outside g1!)
+                ],
+                dtype=np.float32,
+            )
+        # ROI 2 (g2 y=410..710, padded y=398..722): emit one box inside g2.
+        return np.array([[[30, 30], [180, 30], [180, 60], [30, 60]]], dtype=np.float32)
+
+    fake_det_ocr = SimpleNamespace(
+        text_det=SimpleNamespace(
+            session=lambda _b: None,
+            postprocess_op=lambda _p, _s: (np.empty((0, 4, 2)), []),
+            sorted_boxes=lambda b: b,
+        ),
+        crop_text_regions=lambda bgr, boxes: [bgr[0:10, 0:10] for _ in range(len(boxes))],
+    )
+    fake_rec_ocr = SimpleNamespace(
+        recognize_txt=lambda crops: SimpleNamespace(
+            txts=tuple(f"Cell{i}" for i in range(len(crops))),
+            scores=tuple(0.99 for _ in range(len(crops))),
+        )
+    )
+
+    backend = ob.OpenCVBackend()
+    monkeypatch.setattr(backend, "_get_det_ocr", lambda *_a, **_kw: fake_det_ocr)
+    monkeypatch.setattr(backend, "_get_rec_ocr", lambda *_a, **_kw: fake_rec_ocr)
+    monkeypatch.setattr(ob, "_run_direct_text_det", _fake_direct_det)
+
+    page = PageImage(1, 0, Image.new("RGB", (2000, 2500), (255, 255, 255)), 2000, 2500, "image")
+    g1 = DetectedGrid(100, 100, 1300, 400, (100, 250, 400), (100, 700, 1300))
+    g2 = DetectedGrid(100, 410, 1300, 710, (410, 560, 710), (100, 700, 1300))
+    toks = backend._run_selective_page_ocr(
+        page,
+        ExtractionConfig(device="cpu", text_source="ocr", borderless_tables=False),
+        _cpu_acc(),
+        resolve_rapidocr_config("en"),
+        bordered_grids=[g1, g2],
+        detect_borderless=False,
+    )
+    # Two per-table ROI calls, both unshrunk (height=324 < 736) with bypass_min_upscale=True.
+    assert len(det_calls) == 2
+    assert all(ts is None and bypass is True for _wh, ts, bypass in det_calls)
+    # Leaked box from g2 inside g1's pad was rejected (only 2 total tokens, 1 per grid!).
+    assert len(toks) == 2
+
+    # 3. Full-page table (>= 65% area ratio) MUST fall back to single full-page Det!
+    det_calls.clear()
+    big_g = DetectedGrid(50, 50, 1950, 2400, (50, 1200, 2400), (50, 1000, 1950))
+    backend._run_selective_page_ocr(
+        page,
+        ExtractionConfig(device="cpu", text_source="ocr", borderless_tables=False),
+        _cpu_acc(),
+        resolve_rapidocr_config("en"),
+        bordered_grids=[big_g],
+        detect_borderless=False,
+    )
+    assert len(det_calls) == 1
+    assert det_calls[0][0] == (2000, 2500)
+
+
+def test_rec_cache_deduplicates_ppocrv6_onnx_scripts_and_isolates_distinct_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Important #1: `en`, `ja`, `zh`, `zh_tw` share ONE cached `PP-OCRv6_rec_small.onnx`
+    session on ONNX while `ar`/`he`/`ru`/`th`/`el`/`de` get distinct keys, and Torch or
+    `model_path=None` preserves `lang_rec`/`ocr_version`/`model_type` in the cache key.
+    """
+    from rapidocr import LangRec
+    from rapidocr.utils.typings import ModelType, OCRVersion
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+    from pdf_table_extractor.languages import ResolvedRapidOCRLanguage
+
+    created: list[dict[str, Any]] = []
+
+    def _fake_rapidocr(*, params: dict[str, Any]) -> Any:
+        created.append(dict(params))
+        return object()
+
+    monkeypatch.setattr("rapidocr.RapidOCR", _fake_rapidocr)
+    monkeypatch.setattr(ob, "_eager_load_rapidocr_sessions", lambda _o: None)
+    monkeypatch.setattr(ob, "_ensure_rtl_support", lambda _r: None)
+
+    v6_model = tmp_path / "PP-OCRv6_rec_small.onnx"
+    backend = ob.OpenCVBackend(ort_intra_threads=2)
+    cfg = ExtractionConfig(device="cpu")
+
+    v6_sessions: list[Any] = []
+    v6_keys: list[tuple[Any, ...]] = []
+    for lang_enum in (LangRec.EN, LangRec.JAPAN, LangRec.CH, LangRec.CHINESE_CHT):
+        res = ResolvedRapidOCRLanguage(
+            lang_rec=lang_enum,
+            ocr_version=OCRVersion.PPOCRV6,
+            model_type=ModelType.SMALL,
+            model_path=v6_model,
+            model_root_dir=tmp_path,
+        )
+        v6_keys.append(
+            backend._build_rec_cache_key(
+                _cpu_acc(), res, model_path=v6_model, keys_path=None, rec_threads=2
+            )
+        )
+        v6_sessions.append(backend._get_rec_ocr(cfg, _cpu_acc(), res))
+
+    assert len(set(v6_keys)) == 1
+    assert all(s is v6_sessions[0] for s in v6_sessions)
+    assert len(created) == 1
+
+    # Distinct scripts/models must produce distinct keys.
+    distinct_specs = [
+        ("ar", LangRec.ARABIC, tmp_path / "arabic.onnx", None, "zero"),
+        ("he", LangRec.EN, tmp_path / "he.onnx", tmp_path / "he.txt", "white"),
+        ("ru", LangRec.CYRILLIC, tmp_path / "cyrillic.onnx", None, "zero"),
+        ("th", LangRec.TH, tmp_path / "th.onnx", None, "zero"),
+        ("el", LangRec.EL, tmp_path / "el.onnx", None, "zero"),
+        ("de", LangRec.LATIN, tmp_path / "latin.onnx", None, "zero"),
+    ]
+    distinct_keys = [v6_keys[0]]
+    for _code, lrec, mpath, kpath, pmode in distinct_specs:
+        res = ResolvedRapidOCRLanguage(
+            lang_rec=lrec,
+            ocr_version=OCRVersion.PPOCRV5,
+            model_type=ModelType.MOBILE,
+            model_path=mpath,
+            keys_path=kpath,
+            rec_pad_mode=pmode,  # type: ignore[arg-type]
+            model_root_dir=tmp_path,
+        )
+        distinct_keys.append(
+            backend._build_rec_cache_key(
+                _cpu_acc(), res, model_path=mpath, keys_path=kpath, rec_threads=2
+            )
+        )
+    assert len(set(distinct_keys)) == len(distinct_keys)
+
+    # When `model_path is None` OR Torch GPU routes by `lang_rec`, keys MUST stay distinct.
+    en_none = ResolvedRapidOCRLanguage(
+        lang_rec=LangRec.EN, ocr_version=OCRVersion.PPOCRV6, model_type=ModelType.SMALL
+    )
+    ja_none = ResolvedRapidOCRLanguage(
+        lang_rec=LangRec.JAPAN, ocr_version=OCRVersion.PPOCRV6, model_type=ModelType.SMALL
+    )
+    k_en_none = backend._build_rec_cache_key(
+        _cpu_acc(), en_none, model_path=None, keys_path=None, rec_threads=2
+    )
+    k_ja_none = backend._build_rec_cache_key(
+        _cpu_acc(), ja_none, model_path=None, keys_path=None, rec_threads=2
+    )
+    assert k_en_none != k_ja_none
+
+    torch_acc = ResolvedAccelerator(
+        requested="cuda",
+        resolved_device="cuda",
+        gpu_id=0,
+        onnx_providers=(CPU_EP,),
+        onnx_primary_provider=CPU_EP,
+        torch_device="cuda:0",
+    )
+    pt_model = tmp_path / "weights.pth"
+    k_en_pt = backend._build_rec_cache_key(
+        torch_acc, en_none, model_path=pt_model, keys_path=None, rec_threads=None
+    )
+    k_ja_pt = backend._build_rec_cache_key(
+        torch_acc, ja_none, model_path=pt_model, keys_path=None, rec_threads=None
+    )
+    assert k_en_pt != k_ja_pt
+
+
+def test_adjacent_grids_6px_boundary_dedup_det_fallback_lock_and_reg_sig(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Important #2 & #3 + Minor #1 & #3:
+    - Adjacent grids 6px apart (< 12px) assign boundary tokens to a single unique closest grid.
+    - Non-direct Det fallback acquires `_shared_models.det_fallback_lock` across workers.
+    - `ensure_full_rgb()` rescales `native_tokens` into 250-DPI space alongside grids.
+    - Registered language pack cache invalidates when `model_path` appears on disk later.
+    """
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+    from pdf_table_extractor.cv_tables import DetectedGrid, OcrToken
+    from pdf_table_extractor.languages import (
+        list_installed_auto_probe_candidates,
+        resolve_rapidocr_config,
+    )
+    from pdf_table_extractor.models import PageImage
+
+    # 1. Important #2: Two grids 6px apart (g1: y=100..400, g2: y=406..706). Both ROIs emit the
+    #    exact same boundary token at y=401..405 (cy=403, equidistant 3px from g1 & g2) plus one
+    #    token clearly inside g1 (y=396..400) and one inside g2 (y=406..410). Zero duplicates!
+    g1 = DetectedGrid(100, 100, 1300, 400, (100, 250, 400), (100, 700, 1300))
+    g2 = DetectedGrid(100, 406, 1300, 706, (406, 556, 706), (100, 700, 1300))
+    roi_call_idx = 0
+
+    def _fake_close_det(
+        _det_ocr: Any,
+        bgr: np.ndarray,
+        *,
+        target_size: tuple[int, int] | None = None,
+        bypass_min_upscale: bool = False,
+        max_side_len: int = 2560,
+    ) -> np.ndarray:
+        nonlocal roi_call_idx
+        _ = (bgr, target_size, bypass_min_upscale, max_side_len)
+        idx = roi_call_idx
+        roi_call_idx += 1
+        # ROI 1 starts at (rx1=88, ry1=88); ROI 2 starts at (rx1=88, ry1=394).
+        if idx == 0:
+            return np.array(
+                [
+                    [[30, 300], [180, 300], [180, 312], [30, 312]],  # page y=388..400 (inside g1)
+                    [[30, 313], [180, 313], [180, 317], [30, 317]],  # page y=401..405 (boundary!)
+                    [[30, 318], [180, 318], [180, 324], [30, 324]],  # page y=406..412 (inside g2)
+                ],
+                dtype=np.float32,
+            )
+        return np.array(
+            [
+                [[30, 0], [180, 0], [180, 6], [30, 6]],  # page y=394..400 (inside g1)
+                [[30, 7], [180, 7], [180, 11], [30, 11]],  # page y=401..405 (same boundary!)
+                [[30, 12], [180, 12], [180, 24], [30, 24]],  # page y=406..418 (inside g2)
+            ],
+            dtype=np.float32,
+        )
+
+    fake_det = SimpleNamespace(
+        text_det=SimpleNamespace(
+            session=lambda _b: None,
+            postprocess_op=lambda _p, _s: (np.empty((0, 4, 2)), []),
+            sorted_boxes=lambda b: b,
+        ),
+        crop_text_regions=lambda bgr, boxes: [bgr[0:10, 0:10] for _ in range(len(boxes))],
+    )
+    fake_rec = SimpleNamespace(
+        recognize_txt=lambda crops: SimpleNamespace(
+            txts=tuple(f"T{i}" for i in range(len(crops))),
+            scores=tuple(0.99 for _ in range(len(crops))),
+        )
+    )
+    backend = ob.OpenCVBackend()
+    monkeypatch.setattr(backend, "_get_det_ocr", lambda *_a, **_kw: fake_det)
+    monkeypatch.setattr(backend, "_get_rec_ocr", lambda *_a, **_kw: fake_rec)
+    monkeypatch.setattr(ob, "_run_direct_text_det", _fake_close_det)
+
+    page = PageImage(1, 0, Image.new("RGB", (2000, 2500), (255, 255, 255)), 2000, 2500, "image")
+    toks = backend._run_selective_page_ocr(
+        page,
+        ExtractionConfig(device="cpu", text_source="ocr", borderless_tables=False),
+        _cpu_acc(),
+        resolve_rapidocr_config("en"),
+        bordered_grids=[g1, g2],
+        detect_borderless=False,
+    )
+    # Exactly 3 unique tokens (1 in g1, 1 boundary owned deterministically by g1, 1 in g2).
+    assert len(toks) == 3
+    boundary_toks = [t for t in toks if 400.5 <= t.cy <= 405.5]
+    assert len(boundary_toks) == 1
+
+    # 2. Important #3: Non-direct Det fallback serializes shared `det_ocr` via det_fallback_lock.
+    active = 0
+    max_active = 0
+    cnt_lock = threading.Lock()
+
+    class _NonDirectSharedDet:
+        use_rec = True
+
+        def __call__(
+            self,
+            _img: Any,
+            *,
+            use_det: bool = True,
+            use_cls: bool = False,
+            use_rec: bool = False,
+        ) -> Any:
+            nonlocal active, max_active
+            _ = (use_det, use_cls)
+            self.use_rec = use_rec
+            with cnt_lock:
+                active += 1
+                max_active = max(max_active, active)
+            time.sleep(0.015)
+            assert self.use_rec is False
+            with cnt_lock:
+                active -= 1
+            return SimpleNamespace(boxes=np.empty((0, 4, 2), dtype=np.float32))
+
+        def crop_text_regions(self, bgr: np.ndarray, boxes: np.ndarray) -> list[np.ndarray]:
+            return [bgr[0:4, 0:4] for _ in range(len(boxes))]
+
+    shared_non_direct = _NonDirectSharedDet()
+    owner = ob.OpenCVBackend()
+    workers = owner._checkout_worker_backends(4)
+    for w in workers:
+        monkeypatch.setattr(w, "_get_det_ocr", lambda *_a, **_kw: shared_non_direct)
+
+    non_blank_img = Image.new("RGB", (600, 400), (255, 255, 255))
+    non_blank_arr = np.asarray(non_blank_img).copy()
+    non_blank_arr[50:100, 50:200] = 20
+    non_blank_page = PageImage(1, 0, Image.fromarray(non_blank_arr), 600, 400, "image")
+    en_cfg = resolve_rapidocr_config("en")
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [
+            ex.submit(
+                w._run_selective_page_ocr,
+                non_blank_page,
+                ExtractionConfig(device="cpu", text_source="ocr"),
+                _cpu_acc(),
+                en_cfg,
+                bordered_grids=[DetectedGrid(20, 20, 300, 200, (20, 110, 200), (20, 160, 300))],
+                detect_borderless=False,
+            )
+            for w in workers
+        ]
+        for f in futs:
+            f.result()
+    assert max_active == 1
+    assert shared_non_direct.use_rec is True
+    owner._return_worker_backends(workers)
+
+    # 3. Minor #3: `ensure_full_rgb()` rescales `ocr_page.native_tokens` by (sx, sy).
+    seen_native: list[tuple[OcrToken, ...]] = []
+    fb_backend = ob.OpenCVBackend()
+
+    def _capture_selective(
+        pg: PageImage,
+        _cfg: ExtractionConfig,
+        _acc: ResolvedAccelerator,
+        _lang: Any,
+        *,
+        bordered_grids: Any,
+        detect_borderless: bool,
+        crop_box: Any = None,
+        auto_state: Any = None,
+    ) -> list[OcrToken]:
+        _ = (bordered_grids, detect_borderless, crop_box, auto_state)
+        seen_native.append(tuple(pg.native_tokens or ()))
+        return [OcrToken("Cell", 125.0, 250.0, 250.0, 275.0, 0.99)]
+
+    monkeypatch.setattr(fb_backend, "_run_selective_page_ocr", _capture_selective)
+    fb_page = PageImage(
+        1,
+        0,
+        Image.new("L", (800, 1000), 255),
+        800,
+        1000,
+        "render",
+        native_tokens=(OcrToken("Stamp", 40.0, 80.0, 120.0, 100.0, 1.0),),
+        has_native_text=True,
+        ensure_full_rgb=lambda: Image.new("RGB", (1000, 1250), (255, 255, 255)),
+    )
+    fb_backend._get_page_tokens(
+        fb_page,
+        ExtractionConfig(device="cpu", text_source="auto", borderless_tables=False),
+        _cpu_acc(),
+        en_cfg,
+        [DetectedGrid(100, 200, 500, 400, (200, 300, 400), (100, 300, 500))],
+    )
+    assert len(seen_native) == 1 and len(seen_native[0]) == 1
+    st_tok = seen_native[0][0]
+    assert (st_tok.x1, st_tok.y1, st_tok.x2, st_tok.y2) == pytest.approx(
+        (50.0, 100.0, 150.0, 125.0)
+    )
+
+    # 4. Minor #1: Registered language pack with missing model_path invalidates cache once created.
+    reg_dir = tmp_path / "reg_cache_dir"
+    reg_dir.mkdir()
+    deferred_onnx = tmp_path / "deferred_ka.onnx"
+    register_language(LanguagePack(code="ka", name="Georgian Custom", model_path=deferred_onnx))
+    try:
+        _c0, e0 = list_installed_auto_probe_candidates(lang_dir=reg_dir, engine="onnx")
+        assert "ka" not in e0
+        deferred_onnx.write_bytes(b"fake-onnx")
+        _c1, e1 = list_installed_auto_probe_candidates(lang_dir=reg_dir, engine="onnx")
+        assert "ka" in e1
+    finally:
+        unregister_language("ka")
+
+
+def test_multi_worker_concurrency_shared_det_rec_and_ensure_full_rgb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Minor #4: Multi-worker concurrency test exercising shared Det/Rec + ensure_full_rgb."""
+    import threading
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+    from pdf_table_extractor.cv_tables import DetectedGrid, OcrToken
+    from pdf_table_extractor.models import PageImage
+
+    det_calls = 0
+    rec_calls = 0
+    rgb_calls = 0
+    cnt_lock = threading.Lock()
+
+    def _fake_direct_det(
+        _det_ocr: Any,
+        bgr: np.ndarray,
+        *,
+        target_size: tuple[int, int] | None = None,
+        bypass_min_upscale: bool = False,
+        max_side_len: int = 2560,
+    ) -> np.ndarray:
+        nonlocal det_calls
+        _ = (bgr, target_size, bypass_min_upscale, max_side_len)
+        with cnt_lock:
+            det_calls += 1
+        # Emit 4 cell boxes inside the scaled 250-DPI grid (100..600, 125..375 -> ROI pad 12px).
+        return np.array(
+            [
+                [[30, 30], [180, 30], [180, 70], [30, 70]],
+                [[280, 30], [430, 30], [430, 70], [280, 70]],
+                [[30, 155], [180, 155], [180, 195], [30, 195]],
+                [[280, 155], [430, 155], [430, 195], [280, 195]],
+            ],
+            dtype=np.float32,
+        )
+
+    fake_det_obj = SimpleNamespace(
+        text_det=SimpleNamespace(
+            session=lambda _b: None,
+            postprocess_op=lambda _p, _s: (np.empty((0, 4, 2)), []),
+            sorted_boxes=lambda b: b,
+        ),
+        crop_text_regions=lambda bgr, boxes: [bgr[0:10, 0:10] for _ in range(len(boxes))],
+    )
+
+    def _fake_recognize_txt(crops: list[np.ndarray]) -> Any:
+        nonlocal rec_calls
+        with cnt_lock:
+            rec_calls += 1
+        labels = ("ColA", "ColB", "Val1", "Val2")
+        return SimpleNamespace(
+            txts=tuple(labels[i % len(labels)] for i in range(len(crops))),
+            scores=tuple(0.98 for _ in range(len(crops))),
+        )
+
+    fake_rec_obj = SimpleNamespace(recognize_txt=_fake_recognize_txt)
+
+    def _fake_rapidocr(*, params: dict[str, Any]) -> Any:
+        return fake_det_obj if params.get("Global.use_det") else fake_rec_obj
+
+    monkeypatch.setattr("rapidocr.RapidOCR", _fake_rapidocr)
+    monkeypatch.setattr(ob, "_eager_load_rapidocr_sessions", lambda _o: None)
+    monkeypatch.setattr(ob, "_run_direct_text_det", _fake_direct_det)
+
+    grid_200 = DetectedGrid(80, 100, 480, 300, (100, 200, 300), (80, 280, 480))
+    monkeypatch.setattr(ob, "detect_bordered_tables", lambda _p: [grid_200])
+
+    def _make_ensure_rgb() -> Any:
+        def _render() -> Image.Image:
+            nonlocal rgb_calls
+            with cnt_lock:
+                rgb_calls += 1
+            return Image.new("RGB", (1000, 1250), (255, 255, 255))
+
+        return _render
+
+    pages = [
+        PageImage(
+            page_number=i,
+            image_index=0,
+            image=Image.new("L", (800, 1000), 255),
+            width=800,
+            height=1000,
+            source_mode="render",
+            native_tokens=(OcrToken(f"P{i}", 10.0, 10.0, 40.0, 30.0, 1.0),),
+            has_native_text=True,
+            ensure_full_rgb=_make_ensure_rgb(),
+        )
+        for i in range(1, 9)
+    ]
+
+    backend = ob.OpenCVBackend()
+    out = backend.extract_pages(
+        pages,
+        ExtractionConfig(device="cpu", text_source="auto", borderless_tables=False, workers=4),
+        _cpu_acc(),
+    )
+    assert len(out) == 8
+    assert rgb_calls == 8
+    assert det_calls == 8
+    assert rec_calls == 8
+    # All 4 workers shared ONE Det session and ONE Rec session in `_shared_models`!
+    assert len(backend._shared_models.det_cache) == 1
+    assert len(backend._shared_models.rec_cache) == 1
+    for tables, used_native, _kept in out:
+        assert used_native is False
+        assert len(tables) == 1
+        assert tables[0].rows == [["ColA", "ColB"], ["Val1", "Val2"]]
+
+
+def test_signal0_native_hint_skips_loading_default_en_rec_and_packs_dir_mtime_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-2 Minors #2 & #5:
+    - Signal-0 non-v6 `native_text_hint` under `ocr_lang='auto'` locks the hinted script directly
+      without eagerly loading the default EN PP-OCRv6 Rec model.
+    - `_packs_mtime_signature` tracks pack subdirectory mtime so adding a referenced model file
+      inside an existing pack directory invalidates `list_installed_auto_probe_candidates`.
+    """
+    import json
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image
+    from rapidocr import LangRec
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+    from pdf_table_extractor.cv_tables import DetectedGrid, OcrToken
+    from pdf_table_extractor.languages import (
+        list_installed_auto_probe_candidates,
+        resolve_rapidocr_config,
+    )
+    from pdf_table_extractor.models import PageImage
+
+    # 1. Minor #2: Hybrid page with Russian native stamp under `ocr_lang="auto"` -> ONLY CYRILLIC
+    #    Rec is loaded; default EN PP-OCRv6 Rec is NEVER requested!
+    loaded_rec_langs: list[Any] = []
+    fake_det = SimpleNamespace(
+        text_det=SimpleNamespace(
+            session=lambda _b: None,
+            postprocess_op=lambda _p, _s: (np.empty((0, 4, 2)), []),
+            sorted_boxes=lambda b: b,
+        ),
+        crop_text_regions=lambda bgr, boxes: [bgr[0:10, 0:10] for _ in range(len(boxes))],
+    )
+
+    def _spy_get_rec_ocr(
+        _cfg: ExtractionConfig,
+        _acc: ResolvedAccelerator,
+        resolved: Any,
+        *,
+        allow_download: bool = True,
+    ) -> Any:
+        _ = allow_download
+        loaded_rec_langs.append(resolved.lang_rec)
+        return SimpleNamespace(
+            recognize_txt=lambda crops: SimpleNamespace(
+                txts=tuple("Товар" for _ in crops),
+                scores=tuple(0.97 for _ in crops),
+            )
+        )
+
+    def _fake_det(
+        _det_ocr: Any,
+        bgr: np.ndarray,
+        *,
+        target_size: tuple[int, int] | None = None,
+        bypass_min_upscale: bool = False,
+        max_side_len: int = 2560,
+    ) -> np.ndarray:
+        _ = (bgr, target_size, bypass_min_upscale, max_side_len)
+        return np.array([[[30, 30], [180, 30], [180, 70], [30, 70]]], dtype=np.float32)
+
+    backend = ob.OpenCVBackend()
+    monkeypatch.setattr(backend, "_get_det_ocr", lambda *_a, **_kw: fake_det)
+    monkeypatch.setattr(backend, "_get_rec_ocr", _spy_get_rec_ocr)
+    monkeypatch.setattr(ob, "_run_direct_text_det", _fake_det)
+    monkeypatch.setattr(
+        ob, "list_installed_auto_probe_candidates", lambda **_kw: (["cyrillic"], [])
+    )
+
+    page = PageImage(
+        1,
+        0,
+        Image.new("RGB", (800, 1000), (255, 255, 255)),
+        800,
+        1000,
+        "render",
+        native_tokens=(OcrToken("Отчет за квартал", 40.0, 20.0, 300.0, 50.0, 1.0),),
+        has_native_text=True,
+    )
+    grid = DetectedGrid(80, 120, 600, 400, (120, 260, 400), (80, 340, 600))
+    auto_state = ob.AutoLangState()
+    toks = backend._run_selective_page_ocr(
+        page,
+        ExtractionConfig(device="cpu", text_source="ocr", ocr_lang="auto", borderless_tables=False),
+        _cpu_acc(),
+        resolve_rapidocr_config("auto"),
+        bordered_grids=[grid],
+        detect_borderless=False,
+        auto_state=auto_state,
+    )
+    assert auto_state.locked is True
+    assert auto_state.detected_code == "ru"
+    assert [t.text for t in toks] == ["Товар"]
+    assert loaded_rec_langs == [LangRec.CYRILLIC]
+
+    # 2. Minor #5: Adding a missing model file inside `<lang_dir>/packs/<code/>` updates the pack
+    #    subdirectory mtime and invalidates `list_installed_auto_probe_candidates` even though
+    #    `language.json` itself was not rewritten.
+    pack_root = tmp_path / "pack_mtime_langs"
+    ka_dir = pack_root / "packs" / "ka"
+    ka_dir.mkdir(parents=True)
+    (ka_dir / "language.json").write_text(
+        json.dumps({"code": "ka", "name": "Georgian", "model_path": "ka_rec.onnx"}),
+        encoding="utf-8",
+    )
+    _c0, e0 = list_installed_auto_probe_candidates(lang_dir=pack_root, engine="onnx")
+    assert "ka" not in e0
+    (ka_dir / "ka_rec.onnx").write_bytes(b"fake-onnx")
+    _c1, e1 = list_installed_auto_probe_candidates(lang_dir=pack_root, engine="onnx")
+    assert "ka" in e1

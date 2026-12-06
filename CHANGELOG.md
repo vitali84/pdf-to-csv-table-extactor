@@ -2,6 +2,19 @@
 
 All notable changes to `pdf-to-csv-table-extractor` are listed here.
 
+## [1.0.6] - 2026-12-06
+
+### Performance & Memory
+- **Shared decoupled OCR model caches (`_SharedOcrModelCache`):** Splits RapidOCR's coupled `(Det+Rec)` cache into a shared Det-only cache (max 2) and a bounded LRU Rec-only cache (max 6) shared across worker threads and `--lang auto` probes, deduplicating identical `PP-OCRv6_rec_small.onnx` sessions across `en`, `ja`, `zh`, and `zh_tw` while capping CPU Rec intra-op threads (`<= 8`).
+- **Smart Table-ROI Cropped Det & Direct Float32 Det:** Runs text detection directly on float32 `det.session` and crops to bordered-table ROIs when `table_area / page_area < 0.65` (preserving an unshrunk `< 736 px` floor, unique-closest-grid deduplication for `< 12 px`-apart adjacent grids, and a `2.5%`-dilation borderless-table CC gate). Adds single-step 32-aligned `INTER_LINEAR` Det resizing, strict blank-page early exit, `+2 px` horizontal Rec padding for narrow boxes (`bw < 1.6 * bh`), dynamic Rec `min_w=160` (keeping `320` for Thai), and single-pass `_FastCTCDecoder` (**1.8×–6.7× faster** OCR across dense and auto-language workloads).
+- **Hebrew SVTRv2 RAM & accuracy improvements (`_WhitePaddedCtcRecognizer`):** Disables ONNX CPU memory arena (`-300 MiB` RSS), uses `batch_size=4` with `<= 3.0×` width-ratio batch splitting (fixing narrow-digit CTC collapse when mixed with wide lines), direct `blobFromImage` fill, and vectorized CTC decode.
+- **Pure-digital 200-DPI grayscale fast path & affine PDF text extraction:** Renders pure-digital PDFs at `200 DPI` grayscale with `no_smoothpath=True` (gated strictly to `OpenCVBackend` with `denoise=False` and `debug_dir=None`), with a lazy, thread-safe 250-DPI RGB fallback (`ensure_full_rgb`) enforcing `max_page_pixels` and releasing PDF handles once materialized. Replaces per-character `FPDF_PageToDevice` calls with a 3-point affine transform and direct `FS_RECTF` char-box reads (**3.3× faster** on multi-page digital PDFs).
+- **Streaming debug overlays & bounded memory (`_IncrementalTableGrouper`):** Adds `max_debug_pages`, `debug_image_format` (`"png" | "jpeg"`), and `debug_max_width` to `ExtractionConfig`, streaming debug overlays and releasing page bitmaps immediately (`50`-page digital `debug=True` peak RSS drops from `1,482 MiB` to `322 MiB`).
+- **Faster CV, schema, auto-language, and CSV export:** Switches line detection to OpenCV `ADAPTIVE_THRESH_MEAN_C` with a ±2 px horizontal projection band (also improving `0.4°`-skewed rules), `CV_16U` connected components with automatic `CV_32S` overflow fallback, `bisect_left` cell lookup, single-pass `infer_column_types`, short-circuited `headers_match`, fast-path CWE-1236 `sanitize_csv_cell`, Greek promotion + calibrated core-`he` short-circuit + Signal-0 deferred default Rec load + mtime-cached candidate listing in `--lang auto`.
+
+### Added & Hardened
+- **Global PDFium thread safety & public preflight helpers:** Serializes all `pypdfium2` C calls across `pdf_loader` under re-entrant `_PDFIUM_LOCK` (never held across generator `yield`) and exports `inspect_pdf_preflight(pdf_source, *, password=None, max_pages=None, pages=None)` and `is_pdf_page_pure_digital(page)` from `pdf_table_extractor`.
+
 ## [1.0.5] - 2026-12-05
 
 ### Added

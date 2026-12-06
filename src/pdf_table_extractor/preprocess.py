@@ -149,6 +149,7 @@ def preprocess_page(
     if denoise:
         img = denoise_image(img)
     keep_native = page.has_native_text and angle == 0.0
+    keep_gray = angle == 0.0 and not denoise
     return PageImage(
         page_number=page.page_number,
         image_index=page.image_index,
@@ -160,6 +161,9 @@ def preprocess_page(
         native_tokens=page.native_tokens if keep_native else None,
         has_native_text=keep_native,
         has_raster_scan=page.has_raster_scan,
+        gray=page.gray if keep_gray else None,
+        render_dpi=page.render_dpi,
+        ensure_full_rgb=page.ensure_full_rgb if angle == 0.0 else None,
     )
 
 

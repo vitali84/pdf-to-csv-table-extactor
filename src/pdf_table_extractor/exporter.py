@@ -14,6 +14,8 @@ from pdf_table_extractor.models import ExtractionResult, FormulaGuardMode, Table
 
 _UNSAFE_STEM_CHARS_RE = re.compile(r"[^\w.\-]+")
 _FORMULA_TRIGGERS: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
+_FORMULA_TRIGGER_START: tuple[str, ...] = ("=", "+", "-", "@")
+_FORMULA_FIRST_CHARS: frozenset[str] = frozenset("=+-@ \t\r\n")
 _SIGNED_NUMBER_RE = re.compile(r"^[+-](?:\d{1,3}(?:[, ]\d{3})+|\d+)(?:[.,]\d+)?%?\Z")
 _VALID_FORMULA_GUARDS: tuple[FormulaGuardMode, ...] = ("none", "non_numeric", "strict")
 
@@ -24,6 +26,26 @@ def _validate_formula_guard(formula_guard: str) -> None:
             f"Unsupported formula_guard: {formula_guard!r}. "
             "Expected 'none', 'non_numeric', or 'strict'."
         )
+
+
+def _sanitize_csv_cell_unchecked(value: str, formula_guard: FormulaGuardMode) -> str:
+    """Fast-path CWE-1236 sanitizer assuming `formula_guard` is already validated and != 'none'."""
+    if not value or value[0] not in _FORMULA_FIRST_CHARS:
+        return value
+    first = value[0]
+    if first in _FORMULA_TRIGGERS:
+        starts_trigger = True
+    else:
+        starts_trigger = value.lstrip(" \t\r\n").startswith(_FORMULA_TRIGGER_START)
+    if not starts_trigger:
+        return value
+    if (
+        formula_guard == "non_numeric"
+        and first not in ("\t", "\r", "\n")
+        and _SIGNED_NUMBER_RE.match(value.lstrip(" "))
+    ):
+        return value
+    return "'" + value
 
 
 def sanitize_csv_cell(value: str, *, formula_guard: FormulaGuardMode = "none") -> str:
@@ -38,19 +60,7 @@ def sanitize_csv_cell(value: str, *, formula_guard: FormulaGuardMode = "none") -
     _validate_formula_guard(formula_guard)
     if formula_guard == "none" or not value:
         return value
-    stripped = value.lstrip(" \t\r\n")
-    starts_trigger = value.startswith(_FORMULA_TRIGGERS) or stripped.startswith(
-        ("=", "+", "-", "@")
-    )
-    if not starts_trigger:
-        return value
-    if (
-        formula_guard == "non_numeric"
-        and not value.startswith(("\t", "\r", "\n"))
-        and _SIGNED_NUMBER_RE.match(value.lstrip(" "))
-    ):
-        return value
-    return "'" + value
+    return _sanitize_csv_cell_unchecked(value, formula_guard)
 
 
 def _safe_export_stem(stem_override: str | None, source_pdf: Path) -> str:
@@ -78,7 +88,7 @@ def _guarded_csv_rows(
     rows = group.csv_rows()
     if formula_guard == "none":
         return rows
-    return [[sanitize_csv_cell(cell, formula_guard=formula_guard) for cell in row] for row in rows]
+    return [[_sanitize_csv_cell_unchecked(cell, formula_guard) for cell in row] for row in rows]
 
 
 def render_group_csv_text(
@@ -90,6 +100,8 @@ def render_group_csv_text(
     """Serialize a TableGroup to an RFC 4180 CSV string."""
     _validate_formula_guard(formula_guard)
     buf = io.StringIO()
+    if utf8_bom:
+        buf.write("\ufeff")
     writer = csv.writer(
         buf,
         delimiter=",",
@@ -97,10 +109,8 @@ def render_group_csv_text(
         quoting=csv.QUOTE_MINIMAL,
         lineterminator="\n",
     )
-    for row in _guarded_csv_rows(group, formula_guard=formula_guard):
-        writer.writerow(row)
-    text = buf.getvalue()
-    return ("\ufeff" + text) if utf8_bom else text
+    writer.writerows(_guarded_csv_rows(group, formula_guard=formula_guard))
+    return buf.getvalue()
 
 
 def write_group_csv(
@@ -122,8 +132,7 @@ def write_group_csv(
             quoting=csv.QUOTE_MINIMAL,
             lineterminator="\n",
         )
-        for row in _guarded_csv_rows(group, formula_guard=formula_guard):
-            writer.writerow(row)
+        writer.writerows(_guarded_csv_rows(group, formula_guard=formula_guard))
     return path
 
 
