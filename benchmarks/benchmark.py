@@ -32,7 +32,7 @@ from pdf_table_extractor.cv_tables import (
 )
 from pdf_table_extractor.hardware import resolve_accelerator
 from pdf_table_extractor.languages import resolve_rapidocr_config
-from pdf_table_extractor.pdf_loader import load_pdf_pages
+from pdf_table_extractor.pdf_loader import open_input_pages
 from pdf_table_extractor.preprocess import preprocess_page
 from pdf_table_extractor.schema import group_tables
 
@@ -58,61 +58,70 @@ def benchmark_stage_breakdown(
     accelerator: Any,
 ) -> dict[str, Any]:
     """Time each stage of the native OpenCV + RapidOCR pipeline individually."""
+    use_digital_fast_path = (
+        cfg.text_source in ("auto", "native")
+        and cfg.debug_dir is None
+        and cfg.dpi == 250
+        and not cfg.denoise
+    )
     t0 = time.perf_counter()
-    pages, total_pages, _ = load_pdf_pages(
+    with open_input_pages(
         pdf_path,
         mode=cfg.pdf_mode,
         dpi=cfg.dpi,
         pages=cfg.pages,
         fallback_render=cfg.fallback_render,
         extract_native_text=(cfg.text_source != "ocr"),
-    )
-    t_load = time.perf_counter() - t0
+        digital_fast_path=use_digital_fast_path,
+    ) as opened:
+        total_pages = opened.total_pages
+        pages = list(opened.pages)
+        t_load = time.perf_counter() - t0
 
-    t1 = time.perf_counter()
-    prepared = [preprocess_page(p, deskew=cfg.deskew, denoise=cfg.denoise) for p in pages]
-    t_prep = time.perf_counter() - t1
+        t1 = time.perf_counter()
+        prepared = [preprocess_page(p, deskew=cfg.deskew, denoise=cfg.denoise) for p in pages]
+        t_prep = time.perf_counter() - t1
 
-    t_cv = 0.0
-    t_ocr = 0.0
-    raw_tables = []
-    min_conf = max(0.0, min(1.0, cfg.min_confidence / 100.0))
-    resolved_lang = resolve_rapidocr_config(cfg.ocr_lang, lang_dir=cfg.lang_dir)
+        t_cv = 0.0
+        t_ocr = 0.0
+        raw_tables: list[Any] = []
+        min_conf = max(0.0, min(1.0, cfg.min_confidence / 100.0))
+        resolved_lang = resolve_rapidocr_config(cfg.ocr_lang, lang_dir=cfg.lang_dir)
 
-    for page in prepared:
-        tc0 = time.perf_counter()
-        bordered = detect_bordered_tables(page)
-        t_cv += time.perf_counter() - tc0
+        for page in prepared:
+            tc0 = time.perf_counter()
+            bordered = detect_bordered_tables(page)
+            t_cv += time.perf_counter() - tc0
 
-        if not bordered and not cfg.borderless_tables:
-            continue
+            if not bordered and not cfg.borderless_tables:
+                continue
 
-        to0 = time.perf_counter()
-        tokens, _ = backend._get_page_tokens(page, cfg, accelerator, resolved_lang, bordered)
-        t_ocr += time.perf_counter() - to0
+            to0 = time.perf_counter()
+            tokens, _ = backend._get_page_tokens(page, cfg, accelerator, resolved_lang, bordered)
+            t_ocr += time.perf_counter() - to0
 
-        tc1 = time.perf_counter()
-        all_grids = list(bordered)
-        if cfg.borderless_tables:
-            all_grids.extend(detect_borderless_tables(page, tokens, bordered))
-        all_grids.sort(key=lambda g: (g.y1, g.x1))
-        for grid in all_grids:
-            tbl = map_tokens_to_table(
-                grid,
-                tokens,
-                page,
-                table_index=len(raw_tables) + 1,
-                backend_name=backend.name,
-                min_confidence=min_conf,
-                implicit_rows=cfg.implicit_rows,
-            )
-            if tbl is not None:
-                raw_tables.append(tbl)
-        t_cv += time.perf_counter() - tc1
+            tc1 = time.perf_counter()
+            all_grids = list(bordered)
+            if cfg.borderless_tables:
+                all_grids.extend(detect_borderless_tables(page, tokens, bordered))
+            all_grids.sort(key=lambda g: (g.y1, g.x1))
+            for grid in all_grids:
+                tbl = map_tokens_to_table(
+                    grid,
+                    tokens,
+                    page,
+                    table_index=len(raw_tables) + 1,
+                    backend_name=backend.name,
+                    min_confidence=min_conf,
+                    implicit_rows=cfg.implicit_rows,
+                )
+                if tbl is not None:
+                    raw_tables.append(tbl)
+            t_cv += time.perf_counter() - tc1
 
-    t2 = time.perf_counter()
-    groups, _ = group_tables(raw_tables, cfg)
-    t_schema = time.perf_counter() - t2
+        t2 = time.perf_counter()
+        groups, _ = group_tables(raw_tables, cfg)
+        t_schema = time.perf_counter() - t2
 
     total_s = t_load + t_prep + t_cv + t_ocr + t_schema
     n_pages = max(1, len(pages))

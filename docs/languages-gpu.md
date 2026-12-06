@@ -45,7 +45,7 @@ Third-party Python packages can also register language packs via the `pdf_table_
 
 ## GPU Acceleration
 
-Digital PDFs already run in milliseconds on CPU via the native PDF text layer. GPU acceleration helps with **scanned PDFs, image folders, and `--text-source ocr`**, where OCR takes most of the time (~2×–2.8× faster than tuned multi-core CPU, and ~3×–6× faster than single-core CPU).
+Digital PDFs already run in milliseconds on CPU via the native PDF text layer. GPU acceleration helps with **scanned PDFs, image folders, and `--text-source ocr`**, where OCR takes most of the time (~1.3×–2.1× faster than tuned multi-core CPU, and ~3×–6× faster than single-core CPU).
 
 ### NVIDIA CUDA
 

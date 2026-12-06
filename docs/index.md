@@ -5,7 +5,7 @@ Extract tables from PDFs, scanned pages, and images into schema-matched CSVs or 
 ## Highlights
 
 - **Pure Python + local wheels:** Built on `pypdfium2`, `opencv-python-headless`, and `rapidocr` (ONNX Runtime). No external OS binaries to install.
-- **Fast on digital PDFs, automatic OCR on scans (`--text-source auto`):** Digital PDFs are read straight from the PDF text layer (e.g., 16-page `warn_report.pdf` finishes in ~0.8 s with zero OCR typos). Scans, images, Bates-stamped hybrid PDFs, and broken font encodings fall back to RapidOCR automatically.
+- **Fast on digital PDFs, automatic OCR on scans (`--text-source auto`):** Digital PDFs are read straight from the PDF text layer (e.g., 16-page `warn_report.pdf` finishes in ~0.26 s with zero OCR typos). Scans, images, Bates-stamped hybrid PDFs, and broken font encodings fall back to RapidOCR automatically.
 - **Deterministic multi-page merging:** Stitches tables with matching headers or headerless continuations across pages into one CSV per schema, even when pages are extracted in parallel across multiple CPU workers.
 - **Bounded memory (`v1.0.3+`):** Streams PDFs, multi-frame TIFFs, and image folders lazily (`<= 1` rendered page in RAM with `workers=1`, `<= N` pages in flight with `workers=N`).
 - **51 built-in OCR languages + `--lang auto`:** Includes right-to-left Hebrew (`he`, works out of the box), Arabic, Persian, and Urdu (`[rtl]` extra), local-only script auto-detection, and custom ONNX language packs.
