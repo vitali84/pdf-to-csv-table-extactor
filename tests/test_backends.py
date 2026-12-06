@@ -2577,6 +2577,7 @@ def test_signal0_native_hint_skips_loading_default_en_rec_and_packs_dir_mtime_in
       inside an existing pack directory invalidates `list_installed_auto_probe_candidates`.
     """
     import json
+    import os
     from types import SimpleNamespace
 
     import numpy as np
@@ -2664,9 +2665,9 @@ def test_signal0_native_hint_skips_loading_default_en_rec_and_packs_dir_mtime_in
     assert [t.text for t in toks] == ["Товар"]
     assert loaded_rec_langs == [LangRec.CYRILLIC]
 
-    # 2. Minor #5: Adding a missing model file inside `<lang_dir>/packs/<code/>` updates the pack
-    #    subdirectory mtime and invalidates `list_installed_auto_probe_candidates` even though
-    #    `language.json` itself was not rewritten.
+    # 2. Minor #5: Adding a missing model file inside `<lang_dir>/packs/<code/>` invalidates
+    #    `list_installed_auto_probe_candidates` even when `language.json` is untouched AND even
+    #    when the pack directory's `st_mtime_ns` stays unchanged (Windows NTFS ~15.6 ms tick).
     pack_root = tmp_path / "pack_mtime_langs"
     ka_dir = pack_root / "packs" / "ka"
     ka_dir.mkdir(parents=True)
@@ -2674,8 +2675,10 @@ def test_signal0_native_hint_skips_loading_default_en_rec_and_packs_dir_mtime_in
         json.dumps({"code": "ka", "name": "Georgian", "model_path": "ka_rec.onnx"}),
         encoding="utf-8",
     )
+    orig_dir_st = ka_dir.stat()
     _c0, e0 = list_installed_auto_probe_candidates(lang_dir=pack_root, engine="onnx")
     assert "ka" not in e0
     (ka_dir / "ka_rec.onnx").write_bytes(b"fake-onnx")
+    os.utime(ka_dir, ns=(orig_dir_st.st_atime_ns, orig_dir_st.st_mtime_ns))
     _c1, e1 = list_installed_auto_probe_candidates(lang_dir=pack_root, engine="onnx")
     assert "ka" in e1

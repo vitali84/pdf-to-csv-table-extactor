@@ -1208,11 +1208,17 @@ def _dir_mtime_signature(directory: Path) -> tuple[int, tuple[str, ...]] | None:
 
 def _packs_mtime_signature(
     packs_dir: Path,
-) -> tuple[int, tuple[tuple[str, int | None, int | None], ...]] | None:
-    """Return mtime signature covering `<lang_dir>/packs`, pack dirs, and `language.json`."""
+) -> (
+    tuple[
+        int,
+        tuple[tuple[str, int | None, int | None, int | None, tuple[str, ...]], ...],
+    ]
+    | None
+):
+    """Return signature covering `<lang_dir>/packs`, pack dirs, filenames, and `language.json`."""
     try:
         st = packs_dir.stat()
-        children: list[tuple[str, int | None, int | None]] = []
+        children: list[tuple[str, int | None, int | None, int | None, tuple[str, ...]]] = []
         with os.scandir(packs_dir) as it:
             dir_entries = sorted(it, key=lambda e: e.name)
         for entry in dir_entries:
@@ -1220,9 +1226,15 @@ def _packs_mtime_signature(
             with contextlib.suppress(OSError):
                 entry_mtime = entry.stat().st_mtime_ns
             manifest_mtime: int | None = None
+            manifest_size: int | None = None
             with contextlib.suppress(OSError):
-                manifest_mtime = (Path(entry.path) / "language.json").stat().st_mtime_ns
-            children.append((entry.name, entry_mtime, manifest_mtime))
+                manifest_st = (Path(entry.path) / "language.json").stat()
+                manifest_mtime = manifest_st.st_mtime_ns
+                manifest_size = manifest_st.st_size
+            child_names: tuple[str, ...] = ()
+            with contextlib.suppress(OSError), os.scandir(entry.path) as sub_it:
+                child_names = tuple(sorted(sub.name for sub in sub_it))
+            children.append((entry.name, entry_mtime, manifest_mtime, manifest_size, child_names))
     except OSError:
         return None
     return st.st_mtime_ns, tuple(children)
