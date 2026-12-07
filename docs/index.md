@@ -14,7 +14,7 @@ Extract tables from PDFs, scanned pages, and images into schema-matched CSVs or 
 - **CPU & GPU acceleration:** Scales across CPU cores with `--workers` / `-j`, or runs OCR on NVIDIA CUDA (`onnxruntime-gpu`) and AMD ROCm (PyTorch HIP / MIGraphX).
 - **Python 3.11–3.14** across Linux, macOS, and Windows (MIT License).
 
-> **Try it in your browser:** **[TableCSV.com](https://tablecsv.com)** runs this library in memory — up to 50 pages per batch free, with auto-detected OCR across all 51 languages. You can also browse the [benchmarks](https://tablecsv.com/compare), the [51-language reference](https://tablecsv.com/languages), and the [bank statement](https://tablecsv.com/bank-statement-pdf-to-csv) / [Arabic RTL](https://tablecsv.com/arabic-pdf-to-csv) guides, or reach out for API / enterprise support via the [contact form](https://tablecsv.com/?topic=api#contact).
+> **Try it in your browser:** **[TableCSV.com](https://tablecsv.com)** runs this library in memory — up to 50 pages per batch free, with one-click native **Excel (`.xlsx`)** workbooks, CSV, Markdown, JSON, and auto-detected OCR across all 51 languages. You can also browse the [benchmarks](https://tablecsv.com/compare), the [51-language reference](https://tablecsv.com/languages), and the [PDF to Excel](https://tablecsv.com/pdf-to-excel-csv) / [bank statement](https://tablecsv.com/bank-statement-pdf-to-csv) / [Arabic RTL](https://tablecsv.com/arabic-pdf-to-csv) guides, or reach out for API / enterprise support via the [contact form](https://tablecsv.com/?topic=api#contact).
 
 ## Installation
 

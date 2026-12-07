@@ -14,7 +14,7 @@ If a document has multiple tables across pages, tables with matching columns are
 
 > **Runs offline:** Nothing leaves your machine. Once the OCR models you need are cached (or pre-installed with `pdf2csv-tables languages install`), extraction works completely air-gapped.
 >
-> **Want to try it without installing Python?** Upload a file at **[TableCSV.com](https://tablecsv.com)** (runs this library in memory). For commercial API access, custom layouts, or on-prem support, use the **[TableCSV Contact Form](https://tablecsv.com/?topic=api#contact)**.
+> **Want to try it without installing Python?** Upload a file at **[TableCSV.com](https://tablecsv.com)** (runs this library in memory and exports native multi-sheet **Excel `.xlsx`**, CSV, Markdown, JSON, and ZIP). For commercial API access, custom layouts, or on-prem support, use the **[TableCSV Contact Form](https://tablecsv.com/?topic=api#contact)**.
 
 ---
 
@@ -379,6 +379,12 @@ for table in result:
     # Optional DataFrames (lazy import if pandas / polars is installed)
     # df = table.to_dataframe()
     # pl_df = table.to_polars()
+
+# Export all extracted tables into one multi-sheet Excel (.xlsx) workbook (requires pandas + openpyxl)
+# import pandas as pd
+# with pd.ExcelWriter("output/all_tables.xlsx") as writer:
+#     for table in result:
+#         table.to_dataframe().to_excel(writer, sheet_name=f"Table_{table.group_id}", index=False)
 
 # Index by position, slice, or slug, or export the whole document
 first_table = result[0]

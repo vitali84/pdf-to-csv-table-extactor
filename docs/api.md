@@ -54,6 +54,20 @@ for table in result:
     # pl_df = table.to_polars()
 ```
 
+### Exporting to Excel (`.xlsx`)
+
+Every extracted `TableGroup` converts directly to a pandas or Polars DataFrame, so exporting a multi-table PDF to a multi-sheet Excel `.xlsx` workbook takes three lines (or use **[TableCSV.com](https://tablecsv.com/pdf-to-excel-csv)** for one-click browser `.xlsx` downloads):
+
+```python
+import pandas as pd
+from pdf_table_extractor import extract_tables
+
+result = extract_tables("report.pdf")
+with pd.ExcelWriter("output/report.xlsx") as writer:  # requires pandas + openpyxl
+    for table in result:
+        table.to_dataframe().to_excel(writer, sheet_name=f"Table_{table.group_id}", index=False)
+```
+
 Document-level export helpers (override `delimiter`, `normalize_numbers`, `utf8_bom`, or `formula_guard` per call, or inherit from `ExtractionConfig`):
 
 ```python
