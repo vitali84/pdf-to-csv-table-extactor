@@ -22,7 +22,8 @@ If a document has multiple tables across pages, tables with matching columns are
 
 - **PDFs and images through one interface:** Pass a PDF, a single image (`.png`, `.jpg`, `.webp`, `.tif`, `.bmp`, including multi-frame TIFFs), a list of images, a folder of scans (naturally sorted `page_1.png`, `page_2.png`, ..., `page_10.png`), `PIL.Image`, or raw `bytes`.
 - **Fast on digital PDFs, automatic OCR on scans (`--text-source auto`):** Digital PDFs already contain exact word coordinates, so reading them via `pypdfium2` avoids OCR altogether (16-page `warn_report.pdf` finishes in ~0.26 s with zero OCR typos). Image-only scans, pasted raster tables on Bates-stamped PDFs, and broken font encodings automatically fall back to RapidOCR. You can force either mode with `--text-source ocr` or `--text-source native`.
-- **Multi-table layout detection:** Finds all bordered tables on a page while ignoring surrounding text, logos, and decorative page frames. Also handles tilted scans (`--deskew`), horizontally merged cells, tall unruled row bands (split into individual rows without breaking wrapped multi-line cells), and whitespace-aligned borderless tables (`--borderless`).
+- **Multi-table layout detection & automatic scan orientation:** Finds all bordered tables on a page while ignoring surrounding text, logos, and decorative page frames. Automatically detects and corrects per-page 90°/180°/270° rotated scans (`--auto-rotate`, on by default, including Bates-stamped hybrid scans), straightens tilted scans (`--deskew`), downscales oversized 12–48 MP camera photos (`--max-image-dim 3200`), handles horizontally merged cells, splits tall unruled row bands without breaking wrapped multi-line cells, and detects whitespace-aligned borderless tables (`--borderless`).
+- **Global number formats, European Excel exports & OCR verification:** Supports configurable CSV delimiters (`--delimiter ',' | ';' | 'tab' | '|'`), opt-in European number normalization (`--normalize-numbers european`: `1.234,56` / `-45,00 €` → `1234.56` / `-45.00 €`), and CWE-1236 formula protection (`--sanitize-formulas non_numeric`) that preserves signed global currencies (`-$42.50`, `-1.234,56 €`, `-12,500 원`, `-1 234,56 ₽`, `₹1,23,456.78`) identically across digital and scanned PDFs. Tracks per-cell OCR confidence, logs geometry-vs-OCR verification warnings via Python's `logging` (`pdf_table_extractor`), and offers `--strict` / `strict_verification=True` (exit code `3` / `VerificationError`) for fail-loud batch pipelines.
 - **Multi-page merging without losing page order:**
   - Merges tables whose headers repeat on every page (and strips the duplicate headers unless you pass `--keep-repeated-headers`).
   - Merges headerless continuation pages by checking column count, column data types, and horizontal column alignment (including slightly shifted duplex scans).
@@ -40,7 +41,7 @@ If a document has multiple tables across pages, tables with matching columns are
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **No external OS binaries** *(no Java / Ghostscript / Tesseract / Poppler)* | **Yes** | No *(Ghostscript)* | No *(Java JVM)* | **Yes** | **Yes** |
 | **Digital PDFs (native text layer)** | **Yes** *(0.26 s / 16p)* | Yes | Yes | Yes | Yes |
-| **Scanned PDFs, tilted scans & image folders** | **Yes** *(deskew + RapidOCR)* | No | No | No | Yes *(heavier DL models)* |
+| **Scanned PDFs, rotated/tilted scans & image folders** | **Yes** *(auto-rotate + deskew + RapidOCR)* | No | No | No | Yes *(heavier DL models)* |
 | **Stamped / hybrid scans** *(vector text + raster scan)* | **Yes** *(auto fallback)* | No | No | No | Yes |
 | **Multi-page schema-matched CSV merging** *(repeated + headerless)* | **Yes** *(automatic)* | Manual | Manual | Manual | Manual |
 | **Lightweight install & CPU / CUDA / ROCm** | **Yes** *(ONNX Runtime / PyTorch)* | CPU | CPU | CPU | PyTorch / heavy |
@@ -54,10 +55,10 @@ If a document has multiple tables across pages, tables with matching columns are
   Input: PDF / Image(s) / Folder / bytes
                    │
                    ▼
-   1. Streaming loader (pypdfium2 raster + native text boxes, or PIL w/ EXIF)
+   1. Streaming loader (pypdfium2 raster + native text boxes, or PIL w/ EXIF & 3200px cap)
                    │
                    ▼   [Bounded in-flight window via --workers / -j / PDF2CSV_WORKERS]
-   2. Preprocessing (auto-deskew on scans; skipped on straight digital PDFs)
+   2. Preprocessing (per-page 90°/180°/270° auto-rotate + auto-deskew on scans)
                    │
                    ▼
    3. OpenCV table detector (bordered grids, horizontal merges, sub-rows, borderless)
@@ -273,11 +274,22 @@ pdf2csv-tables extract samples/background_checks.pdf --no-borderless --text-sour
 
 # Banner titles & wrapped cells -> banner moves to schema.title in manifest.json
 pdf2csv-tables extract samples/twotables_1.pdf -o output/
+
+# European Excel export (semicolon delimiter + UTF-8 BOM + dot-decimal normalization)
+pdf2csv-tables extract rechnung.pdf --delimiter ";" --normalize-numbers european --utf8-bom -o output/
+
+# Fail-loud batch pipeline (exit code 3 if OCR drops grid rows or falls below quality thresholds)
+pdf2csv-tables extract scanned_ledger.pdf --lang auto --strict -o output/
 ```
 
-Useful performance and layout flags:
+Useful performance, formatting, and verification flags:
 - `--text-source auto|ocr|native` *(default: `auto`)* — uses the PDF text layer when available and falls back to RapidOCR on scans or garbled fonts.
 - `--workers / -j <N>` or `PDF2CSV_WORKERS=<N>` *(default: `0` = auto)* — parallel CPU page workers (`0` scales up to 4 workers for native PDFs and CPU OCR; `1` keeps at most 1 page in RAM; GPU OCR stays single-worker to avoid VRAM contention).
+- `--auto-rotate / --no-auto-rotate` *(default: on)* — automatically detects and rotates 90°/180°/270° sideways or upside-down scans page by page, then re-checks deskew once upright.
+- `--max-image-dim <PX>` *(default: `3200`, `0` to disable)* — proportionally downscales oversized raw raster photos before grid detection and OCR.
+- `--delimiter ","|";"|tab|"|"` *(default: `","`)* — CSV field delimiter (`";"` for European Excel, `tab` for TSV).
+- `--normalize-numbers none|european` *(default: `none`)* — keeps cell text verbatim (`none`) or converts European formatted numbers (`1.234,56`, `-45,00 €`, `1 234,56`) to dot-decimal (`1234.56`, `-45.00 €`) in CSV exports.
+- `--strict` *(default: off)* — exits with code `3` if OCR quality or bordered-grid geometry verification gates fire (dropped empty grid rows, low cell fill ratio, low mean OCR confidence, or 0 tables on a non-empty document).
 - `--min-confidence <0-100>` *(default: `40`)* — drop OCR tokens below this confidence.
 - `--implicit-rows / --no-implicit-rows` *(default: on)* — split tall unruled data bands into individual rows.
 - `--fallback-render / --no-fallback-render` *(default: on)* — fall back to page rendering if `--pdf-mode embedded` encounters vector pages.
@@ -395,13 +407,19 @@ cfg = ExtractionConfig(
     pages="1-5",
     ocr_lang="auto",  # "auto" | "en" | "de" | "ru" | "he" | "ar" | ...
     ocr_lang_hint="he",  # optional hint checked first during auto-detect
+    auto_rotate=True,  # per-page 90°/180°/270° scan rotation detection
     merge="schema",  # "schema" | "none" | "all"
     deduplicate_headers=True,
+    csv_delimiter=";",  # "," | ";" | "\t" | "|"
+    normalize_numbers="european",  # "none" | "european"
+    strict_verification=False,  # set True to raise VerificationError on OCR quality anomalies
     device="auto",  # "auto" | "cpu" | "cuda" | "rocm"
     debug_dir=Path("debug_out"),
 )
 res = extract_tables("./scanned_folder/", cfg)
 print("Detected OCR language:", res.detected_ocr_lang)
+print("Auto-rotated pages:", res.rotated_pages)  # e.g. {2: 270, 4: 180}
+print("Quality telemetry:", res.to_dict()["quality"])
 res.export_csvs("output/", write_manifest=True, utf8_bom=True)
 res.export_zip("output/all_tables.zip")
 ```

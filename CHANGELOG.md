@@ -2,6 +2,16 @@
 
 All notable changes to `pdf-to-csv-table-extractor` are listed here.
 
+## [1.0.7] - 2026-12-07
+
+### Added
+- **Configurable CSV delimiters & European number normalization:** Added `csv_delimiter` (`","`, `";"`, `"\t"`, `"|"`, CLI `--delimiter`) and opt-in `normalize_numbers` (`"none" | "european"`, CLI `--normalize-numbers`, plus root-exported `normalize_european_number()`) across `ExtractionConfig`, `TableGroup.to_csv*`, `ExtractionResult.export_csvs()`, and `export_zip()`.
+- **Global number format parity (digital & OCR):** Expanded `schema.classify_cell` and CWE-1236 `formula_guard="non_numeric"` to recognize signed numbers, NBSP/NNBSP thousands grouping, Indian lakh/crore grouping, Swiss apostrophe grouping, accounting parentheses, trailing minus signs, and global currency symbols/codes (`$`, `€`, `£`, `¥`, `₹`, `₪`, `₽`, `₴`, `₩`, `₺`, `zł`, `Rs.`, `руб.`, `ש״ח`, `원`, `円`, `元`, ISO codes) while continuing to neutralize spreadsheet formulas and cell-reference lookalikes (`-EUR100`, `-$A$1`). Added pixel-verified post-OCR rare currency recovery (`₩`, `₪`, `₽`, CTC-dropped leading `₹`) so scanned OCR achieves exact parity with digital PDFs across all 13 global regions.
+- **Automatic per-page 90°/180°/270° scan orientation (`auto_rotate=True`):** Detects sideways and upside-down scanned pages per page (including mixed-rotation multi-page PDFs and Bates-stamped hybrid scans), rotates them upright (upgrading lazy digital fast-path pages via `ensure_full_rgb`), re-checks deskew once upright, and records corrections in `ExtractionResult.rotated_pages` (CLI `--auto-rotate / --no-auto-rotate`).
+- **Oversized raster photo downscaling (`max_image_dimension=3200`):** Automatically downscales oversized 12–48 MP raw raster images using `cv2.INTER_AREA` before copying pixels, grid detection, and OCR (CLI `--max-image-dim <PX>`, `0` to disable).
+- **Per-cell OCR confidence, geometry-vs-OCR verification gate & fail-loud mode:** Tracks per-cell OCR confidence (`TableGroup.cell_confidences`), reconciles bordered grid geometry vs. OCR cell population (excluding decorative outer double-border frames and thin double header rules), surfaces `quality` and `reconciliation` metrics in `result.to_dict()` / `manifest.json`, logs structured warnings via Python's `logging` (`pdf_table_extractor`, with `NullHandler()` by default), and adds opt-in `strict_verification=True` (`VerificationError`) / CLI `--strict` (exit code `3`).
+- **Real E2E feature fixture suite:** Added 20 static PDF/JPEG fixtures under `tests/fixtures/feature_e2e/` verifying delimiters, global/European formats, per-page rotation, oversized photos, digital-vs-OCR parity, and verification warnings.
+
 ## [1.0.6] - 2026-12-06
 
 ### Performance & Memory

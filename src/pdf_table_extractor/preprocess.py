@@ -158,6 +158,7 @@ def preprocess_page(
         height=img.height,
         source_mode=page.source_mode,
         skew_angle=angle,
+        rotation_angle=page.rotation_angle,
         native_tokens=page.native_tokens if keep_native else None,
         has_native_text=keep_native,
         has_raster_scan=page.has_raster_scan,

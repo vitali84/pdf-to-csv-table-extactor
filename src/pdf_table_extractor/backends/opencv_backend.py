@@ -8,6 +8,7 @@ import inspect
 import math
 import os
 import queue
+import re
 import statistics
 import threading
 from collections import OrderedDict
@@ -48,7 +49,7 @@ from pdf_table_extractor.languages import (
     select_rapidocr_rec_version_and_model,
 )
 from pdf_table_extractor.models import ExtractedTable, ExtractionConfig, PageImage
-from pdf_table_extractor.preprocess import clean_cell_text, preprocess_page
+from pdf_table_extractor.preprocess import clean_cell_text, deskew_image, preprocess_page
 
 _ROCM_PATCH_LOCK = threading.Lock()
 _RAPIDOCR_INIT_LOCK = threading.Lock()
@@ -76,6 +77,13 @@ _BLANK_PAGE_MAX_STD = 8.0
 _BLANK_PAGE_MAX_GLYPH_COMPONENTS = 5
 _NARROW_BOX_ASPECT_RATIO = 1.6
 _NARROW_BOX_HPAD_PX = 2.0
+# 4-angle (90/180/270 deg) scan orientation thresholds (verified 40/40 across 10 scripts).
+_ORIENT_MAX_CROPS = 12
+_ORIENT_ASPECT_RATIO = 1.35
+_ORIENT_HIGH_CONF_SHORTCIRCUIT = 0.82
+_ORIENT_180_MIN_SCORE = 0.75
+_ORIENT_180_MIN_MARGIN = 0.10
+_ORIENT_SIDEWAYS_MIN_SCORE = 0.45
 # Quantize adaptive Det long-side targets to coarse buckets so multi-page documents reuse identical
 # tensor shapes on GPU backends (avoids MIOpen / cuDNN kernel JIT churn across pages).
 _ADAPTIVE_DET_BUCKETS: tuple[int, ...] = (1280, 1600, 1920)
@@ -252,6 +260,105 @@ def _pad_narrow_det_box(
     padded[order_x[:2], 0] = np.clip(padded[order_x[:2], 0] - pad_px, 0.0, float(img_w))
     padded[order_x[2:], 0] = np.clip(padded[order_x[2:], 0] + pad_px, 0.0, float(img_w))
     return padded
+
+
+def _rotate_page_image(page: PageImage, angle_cw: int) -> PageImage:
+    """Return a rotated copy of `page` by `angle_cw` degrees clockwise (90, 180, or 270)."""
+    if angle_cw not in (90, 180, 270):
+        return page
+    base_img = page.image
+    render_dpi = page.render_dpi
+    ensure_rgb = getattr(page, "ensure_full_rgb", None)
+    if callable(ensure_rgb):
+        full_rgb = ensure_rgb()
+        if isinstance(full_rgb, Image.Image):
+            base_img = full_rgb
+            render_dpi = None
+    if angle_cw == 90:
+        rotated_img = base_img.transpose(Image.Transpose.ROTATE_270)
+    elif angle_cw == 180:
+        rotated_img = base_img.transpose(Image.Transpose.ROTATE_180)
+    else:
+        rotated_img = base_img.transpose(Image.Transpose.ROTATE_90)
+    return PageImage(
+        page_number=page.page_number,
+        image_index=page.image_index,
+        image=rotated_img,
+        width=rotated_img.width,
+        height=rotated_img.height,
+        source_mode=page.source_mode,
+        skew_angle=page.skew_angle,
+        rotation_angle=(page.rotation_angle + angle_cw) % 360,
+        native_tokens=None,
+        has_native_text=False,
+        has_raster_scan=page.has_raster_scan,
+        gray=None,
+        render_dpi=render_dpi,
+        ensure_full_rgb=None,
+    )
+
+
+def _weighted_rec_score(txts: Sequence[str], scores: Sequence[float]) -> float:
+    """Length-weighted mean OCR confidence (multi-character words outweigh single-char noise)."""
+    w_sum = 0.0
+    t_sum = 0.0
+    for txt, sc in zip(txts, scores, strict=False):
+        cleaned = str(txt).strip()
+        if not cleaned:
+            continue
+        conf = float(sc)
+        if not math.isfinite(conf):
+            continue
+        w = float(min(len(cleaned), 12))
+        w_sum += w
+        t_sum += w * conf
+    return (t_sum / w_sum) if w_sum > 0.0 else 0.0
+
+
+def _partition_box_orientations(
+    boxes: Sequence[np.ndarray],
+) -> tuple[list[tuple[float, float, np.ndarray]], list[tuple[float, float, np.ndarray]]]:
+    """Split detected text boxes into horizontal vs. vertical buckets by aspect ratio."""
+    horiz: list[tuple[float, float, np.ndarray]] = []
+    vert: list[tuple[float, float, np.ndarray]] = []
+    for bx in boxes:
+        if bx.ndim != 2 or bx.shape[0] < 4 or bx.shape[1] < 2:
+            continue
+        bw = float(np.max(bx[:, 0]) - np.min(bx[:, 0]))
+        bh = float(np.max(bx[:, 1]) - np.min(bx[:, 1]))
+        if bw <= 6.0 or bh <= 6.0:
+            continue
+        area = bw * bh
+        if bw > bh * _ORIENT_ASPECT_RATIO:
+            horiz.append((area, bw / bh, bx))
+        elif bh > bw * _ORIENT_ASPECT_RATIO:
+            vert.append((area, bh / bw, bx))
+    return horiz, vert
+
+
+def _crop_axis_boxes(
+    bgr: np.ndarray,
+    items: list[tuple[float, float, np.ndarray]],
+    *,
+    max_crops: int = _ORIENT_MAX_CROPS,
+) -> list[np.ndarray]:
+    """Crop the longest/largest axis-aligned text regions from `bgr` for orientation scoring."""
+    if not items:
+        return []
+    h, w = bgr.shape[:2]
+    ordered = sorted(items, key=lambda it: it[1] * math.sqrt(it[0]), reverse=True)
+    crops: list[np.ndarray] = []
+    for _area, _aspect, pts in ordered:
+        x1 = max(0, int(math.floor(float(np.min(pts[:, 0])))))
+        y1 = max(0, int(math.floor(float(np.min(pts[:, 1])))))
+        x2 = min(w, int(math.ceil(float(np.max(pts[:, 0])))))
+        y2 = min(h, int(math.ceil(float(np.max(pts[:, 1])))))
+        if (x2 - x1) < 6 or (y2 - y1) < 6:
+            continue
+        crops.append(bgr[y1:y2, x1:x2])
+        if len(crops) >= max_crops:
+            break
+    return crops
 
 
 def _estimate_glyph_height_px(
@@ -1222,6 +1329,268 @@ def _eager_load_rapidocr_sessions(ocr: Any) -> None:
             getattr(ocr, loader_attr)()
 
 
+_CURR_LOOKALIKE_PRE_RE = re.compile(r"^([+-]? ?)(W|N|则|天|P|Р)( ?[0-9][0-9., ']*[+-]?)$")
+_CURR_LOOKALIKE_SUF_RE = re.compile(r"^([+-]? ?[0-9][0-9.,']*(?: [0-9.,']+)* ?)(P|Р|W|N|则)$")
+_CURR_DROPPED_NUM_RE = re.compile(r"^([+-]?)([0-9][0-9 ']*[.,][0-9., ']*[+-]?)$")
+
+
+def _max_true_run(row: np.ndarray) -> int:
+    """Return the longest contiguous run of True values in a 1D boolean array."""
+    best = 0
+    cur = 0
+    for val in row:
+        if val:
+            cur += 1
+            if cur > best:
+                best = cur
+        else:
+            cur = 0
+    return best
+
+
+def _extract_glyph_segments(
+    gray: np.ndarray, x1: int, y1: int, x2: int, y2: int
+) -> tuple[np.ndarray | None, list[tuple[int, int]], int]:
+    """Binarize a token crop and return `(ink_mask, x_segments, ink_height)`."""
+    h_img, w_img = gray.shape
+    cx1, cy1 = max(0, x1), max(0, y1)
+    cx2, cy2 = min(w_img, x2), min(h_img, y2)
+    if cx2 - cx1 < 8 or cy2 - cy1 < 8:
+        return None, [], 0
+    crop = gray[cy1:cy2, cx1:cx2]
+    lo = int(np.percentile(crop, 5))
+    hi = int(np.percentile(crop, 95))
+    if hi - lo < 25:
+        return None, [], 0
+    ink = (crop < ((lo + hi) // 2)).copy()
+    # Strip horizontal/vertical table border lines touching the outer 4 px edges of the crop.
+    ch, cw = ink.shape
+    row_cov = ink.mean(axis=1)
+    for r_idx in (*range(min(4, ch)), *range(max(0, ch - 4), ch)):
+        if row_cov[r_idx] >= 0.70:
+            ink[r_idx, :] = False
+    col_cov = ink.mean(axis=0)
+    for c_idx in (*range(min(4, cw)), *range(max(0, cw - 4), cw)):
+        if col_cov[c_idx] >= 0.80:
+            ink[:, c_idx] = False
+    ys_all = np.where(ink.any(axis=1))[0]
+    if ys_all.size == 0:
+        return None, [], 0
+    ink_h = int(ys_all[-1] - ys_all[0] + 1)
+    col_has = ink.any(axis=0)
+    segs: list[tuple[int, int]] = []
+    in_seg = False
+    seg_start = 0
+    for idx, has_ink in enumerate(col_has):
+        if has_ink and not in_seg:
+            seg_start = idx
+            in_seg = True
+        elif not has_ink and in_seg:
+            if int(ink[:, seg_start:idx].sum()) >= 4:
+                segs.append((seg_start, idx))
+            in_seg = False
+    if in_seg and int(ink[:, seg_start:].sum()) >= 4:
+        segs.append((seg_start, len(col_has)))
+    return ink, segs, ink_h
+
+
+def _crop_glyph_segment(ink: np.ndarray, seg: tuple[int, int]) -> np.ndarray | None:
+    sub = ink[:, seg[0] : seg[1]]
+    ys, xs = np.where(sub)
+    if ys.size == 0:
+        return None
+    return np.asarray(sub[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1])
+
+
+def _is_won_glyph(mask: np.ndarray) -> bool:
+    """Distinguish Korean Won `₩` (solid horizontal crossbar across middle) from Latin `W`."""
+    h, w = mask.shape
+    if h < 10 or w < 10:
+        return False
+    mid = mask[int(h * 0.34) : int(h * 0.72), :]
+    if mid.size == 0:
+        return False
+    mid_run = max(_max_true_run(r) for r in mid) / float(w)
+    top_fill = float(mask[: max(1, int(h * 0.18)), :].mean())
+    bot_fill = float(mask[int(h * 0.82) :, :].mean())
+    return mid_run >= 0.72 and top_fill < 0.75 and bot_fill < 0.75
+
+
+def _is_ruble_glyph(mask: np.ndarray) -> bool:
+    """Distinguish Russian Ruble `₽` (horizontal bar crossing left/right of lower stem) from `P`."""
+    h, w = mask.shape
+    if h < 10 or w < 8:
+        return False
+    left_band = mask[int(h * 0.10) : int(h * 0.90), : max(2, int(w * 0.60))]
+    stem_x = int(np.argmax(left_band.mean(axis=0)))
+    if stem_x < 1:
+        return False
+    left_mid = float(mask[int(h * 0.44) : int(h * 0.84), :stem_x].mean())
+    left_top = float(mask[: max(1, int(h * 0.25)), :stem_x].mean())
+    low_right = mask[int(h * 0.60) : int(h * 0.85), int(w * 0.40) : int(w * 0.82)]
+    mid_bar_r = float(low_right.any(axis=0).mean()) if low_right.size else 0.0
+    return left_mid >= 0.20 and left_mid > left_top + 0.15 and mid_bar_r >= 0.45
+
+
+def _is_shekel_glyph(mask: np.ndarray) -> bool:
+    """Distinguish Israeli Shekel `₪` (top-left + bottom-right bars & 3 vertical stems) from `N`."""
+    h, w = mask.shape
+    if h < 10 or w < 10:
+        return False
+    top_l = float(mask[: max(1, int(h * 0.24)), int(w * 0.15) : int(w * 0.62)].any(axis=0).mean())
+    bot_r = float(mask[int(h * 0.76) :, int(w * 0.38) : int(w * 0.85)].any(axis=0).mean())
+    mid = mask[int(h * 0.35) : int(h * 0.65), :]
+    mid_run = max(_max_true_run(r) for r in mid) / float(w) if mid.size else 1.0
+    col_mid = mask[int(h * 0.28) : int(h * 0.72), :].mean(axis=0)
+    has_left = float(np.max(col_mid[: max(1, int(w * 0.25))])) >= 0.65
+    has_right = float(np.max(col_mid[int(w * 0.75) :])) >= 0.65
+    center_box = mask[int(h * 0.28) : int(h * 0.72), int(w * 0.36) : int(w * 0.64)]
+    has_center_stem = bool(center_box.size and float(np.max(center_box.mean(axis=0))) >= 0.50)
+    has_center_gap = float(np.min(col_mid[int(w * 0.20) : int(w * 0.80)])) <= 0.25
+    left_low = (
+        float(np.max(mask[int(h * 0.55) : int(h * 0.92), : max(2, int(w * 0.24))].mean(axis=0)))
+        >= 0.65
+    )
+    right_high = (
+        float(np.max(mask[int(h * 0.08) : int(h * 0.45), int(w * 0.76) :].mean(axis=0))) >= 0.65
+    )
+    return (
+        top_l >= 0.80
+        and bot_r >= 0.80
+        and mid_run < 0.55
+        and has_left
+        and has_right
+        and has_center_stem
+        and has_center_gap
+        and left_low
+        and right_high
+    )
+
+
+def _is_rupee_glyph(mask: np.ndarray) -> bool:
+    """Distinguish Indian Rupee `₹` (two top bars + diagonal leg + open mid-right) from digits."""
+    h, w = mask.shape
+    if h < 10 or w < 8 or (w / float(h)) < 0.45:
+        return False
+    run1 = max(_max_true_run(r) for r in mask[: max(2, int(h * 0.20)), :]) / float(w)
+    run2 = max(_max_true_run(r) for r in mask[int(h * 0.20) : int(h * 0.50), :]) / float(w)
+    bot_left = float(mask[int(h * 0.65) :, : max(1, int(w * 0.22))].mean())
+    bot_right = float(mask[int(h * 0.65) :, int(w * 0.45) :].mean())
+    mid_right_void = float(mask[int(h * 0.50) : int(h * 0.78), int(w * 0.74) :].mean())
+    return (
+        run1 >= 0.78
+        and run2 >= 0.72
+        and bot_left < 0.25
+        and bot_right > max(0.14, bot_left)
+        and mid_right_void < 0.20
+    )
+
+
+def _repair_ocr_currency_tokens(
+    tokens: list[OcrToken],
+    page_image: Image.Image,
+    *,
+    gray: np.ndarray | None = None,
+) -> list[OcrToken]:
+    """Pixel-verify rare Unicode currency symbols (`₩`, `₪`, `₽`, `₹`) misread or dropped by OCR.
+
+    PP-OCRv6/v5 frequently confuses `₩`->`W`, `₪`->`N`/`则`, `₽`->`P`, or CTC-drops leading `₹`
+    when recognizing English/multi-currency tables. This pass inspects ONLY tokens matching a
+    currency-adjacent lookalike or formatted number pattern, lazily converts the page once (or
+    reuses `gray` when provided), and only rewrites a character when its cropped glyph pixels
+    pass strict geometric verification.
+    """
+    if not tokens:
+        return tokens
+    gray_buf: np.ndarray | None = gray
+
+    def _get_gray() -> np.ndarray:
+        nonlocal gray_buf
+        if gray_buf is None:
+            gray_buf = np.asarray(page_image.convert("L"), dtype=np.uint8)
+        return gray_buf
+
+    repaired: list[OcrToken] = []
+    for tok in tokens:
+        text = tok.text
+        if len(text) > 64:
+            repaired.append(tok)
+            continue
+        new_text: str | None = None
+
+        m_pre = _CURR_LOOKALIKE_PRE_RE.match(text)
+        if m_pre is not None:
+            lead, sym, rest = m_pre.groups()
+            ink, segs, _ = _extract_glyph_segments(
+                _get_gray(), int(tok.x1), int(tok.y1), int(tok.x2), int(tok.y2)
+            )
+            if ink is not None and segs:
+                seg_idx = 1 if lead.strip() in ("+", "-") else 0
+                if seg_idx < len(segs):
+                    gm = _crop_glyph_segment(ink, segs[seg_idx])
+                    if gm is not None:
+                        if sym == "W" and _is_won_glyph(gm):
+                            new_text = f"{lead}₩{rest}"
+                        elif sym in ("N", "则") and _is_shekel_glyph(gm):
+                            new_text = f"{lead}₪{rest}"
+                        elif sym == "天" and _is_rupee_glyph(gm):
+                            new_text = f"{lead}₹{rest}"
+                        elif sym in ("P", "Р") and _is_ruble_glyph(gm):
+                            new_text = f"{lead}₽{rest}"
+
+        if new_text is None:
+            m_suf = _CURR_LOOKALIKE_SUF_RE.match(text)
+            if m_suf is not None:
+                body, sym = m_suf.groups()
+                ink, segs, _ = _extract_glyph_segments(
+                    _get_gray(), int(tok.x1), int(tok.y1), int(tok.x2), int(tok.y2)
+                )
+                if ink is not None and segs:
+                    gm = _crop_glyph_segment(ink, segs[-1])
+                    if gm is not None:
+                        if sym in ("P", "Р") and _is_ruble_glyph(gm):
+                            new_text = f"{body}₽"
+                        elif sym == "W" and _is_won_glyph(gm):
+                            new_text = f"{body}₩"
+                        elif sym in ("N", "则") and _is_shekel_glyph(gm):
+                            new_text = f"{body}₪"
+
+        if new_text is None and len(text) >= 5:
+            m_num = _CURR_DROPPED_NUM_RE.match(text)
+            if m_num is not None:
+                sign, num = m_num.groups()
+                non_space = len(text.replace(" ", ""))
+                ink, segs, ink_h = _extract_glyph_segments(
+                    _get_gray(), int(tok.x1), int(tok.y1), int(tok.x2), int(tok.y2)
+                )
+                if ink is not None and len(segs) == non_space + 1 and ink_h >= 12:
+                    min_glyph_h = max(10, int(ink_h * 0.55))
+                    lead_idx = 1 if sign in ("+", "-") else 0
+                    if lead_idx < len(segs):
+                        gm_lead = _crop_glyph_segment(ink, segs[lead_idx])
+                        if (
+                            gm_lead is not None
+                            and gm_lead.shape[0] >= min_glyph_h
+                            and _is_rupee_glyph(gm_lead)
+                        ):
+                            new_text = f"{sign}₹{num}"
+
+        if new_text is not None:
+            repaired.append(
+                OcrToken(
+                    text=new_text,
+                    x1=tok.x1,
+                    y1=tok.y1,
+                    x2=tok.x2,
+                    y2=tok.y2,
+                    confidence=tok.confidence,
+                )
+            )
+        else:
+            repaired.append(tok)
+    return repaired
+
+
 def _valid_box_to_geom_token(
     pts: np.ndarray, *, x_off: float = 0.0, y_off: float = 0.0
 ) -> OcrToken | None:
@@ -1333,6 +1702,31 @@ class OpenCVBackend:
         self._lock = threading.RLock()
         self._pool_lock = threading.Lock()
         self._pool_idle: list[OpenCVBackend] = []
+        self._tls = threading.local()
+
+    @contextlib.contextmanager
+    def _capture_rotated_page(self) -> Iterator[list[PageImage]]:
+        """Thread-local per-call capture for auto-rotated `PageImage` without leaking bitmaps."""
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            tls = threading.local()
+            self._tls = tls
+        holder: list[PageImage] = []
+        prev = getattr(tls, "rotated_page_out", None)
+        tls.rotated_page_out = holder
+        try:
+            yield holder
+        finally:
+            tls.rotated_page_out = prev
+
+    def _record_rotated_page(self, rotated_page: PageImage) -> None:
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            return
+        holder: list[PageImage] | None = getattr(tls, "rotated_page_out", None)
+        if holder is not None:
+            holder.clear()
+            holder.append(rotated_page)
 
     def _has_custom_get_ocr(self) -> bool:
         return (
@@ -2062,7 +2456,102 @@ class OpenCVBackend:
                     confidence=conf,
                 )
             )
-        return tokens
+        return _repair_ocr_currency_tokens(tokens, page.image)
+
+    def _score_orientation_crops(
+        self,
+        crops: Sequence[np.ndarray],
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+        resolved: ResolvedRapidOCRLanguage,
+        auto_state: AutoLangState | None,
+        *,
+        allow_auto_probe: bool = True,
+    ) -> tuple[float, ResolvedRapidOCRLanguage | None]:
+        """Score a small batch of orientation-candidate crops using cached Rec session(s)."""
+        if not crops:
+            return 0.0, None
+        txts, scores = self._recognize_crops_with_lang(crops, config, accelerator, resolved)
+        best_score = _weighted_rec_score(txts, scores)
+        best_lang: ResolvedRapidOCRLanguage | None = resolved
+        if (
+            best_score < _ORIENT_HIGH_CONF_SHORTCIRCUIT
+            and allow_auto_probe
+            and is_auto_language(config.ocr_lang)
+            and (auto_state is None or not auto_state.locked)
+        ):
+            probe_engine: Literal["onnx", "torch"] = (
+                "torch" if _wants_torch_gpu(accelerator) else "onnx"
+            )
+            core_cands, extra_cands = list_installed_auto_probe_candidates(
+                lang_dir=config.lang_dir, hint=config.ocr_lang_hint, engine=probe_engine
+            )
+            for cand_code in (*core_cands, *extra_cands):
+                (
+                    _avg_conf,
+                    _script_chars,
+                    cand_cfg,
+                    _cand_text,
+                    cand_txts,
+                    cand_scores,
+                    _loaded,
+                    _empty,
+                ) = self._probe_candidate_rec(crops, cand_code, config, accelerator)
+                cand_weighted = _weighted_rec_score(cand_txts, cand_scores)
+                if cand_weighted > best_score:
+                    best_score = cand_weighted
+                    best_lang = cand_cfg
+                    if best_score >= 0.90:
+                        break
+        return best_score, best_lang
+
+    def _maybe_detect_sideways_rotation(
+        self,
+        all_det_boxes: Sequence[np.ndarray],
+        work_rgb: np.ndarray,
+        bgr: np.ndarray | None,
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+        resolved: ResolvedRapidOCRLanguage,
+        auto_state: AutoLangState | None,
+        orientation_probe: dict[str, Any],
+    ) -> bool:
+        """Detect 90°/270° rotated scans from vertical Det boxes and score both candidates."""
+        horiz_boxes, vert_boxes = _partition_box_orientations(all_det_boxes)
+        if len(vert_boxes) < 3 or len(vert_boxes) <= len(horiz_boxes) * 1.5:
+            return False
+        img_bgr = bgr if bgr is not None else cv2.cvtColor(work_rgb, cv2.COLOR_RGB2BGR)
+        raw_v = _crop_axis_boxes(img_bgr, vert_boxes)
+        if not raw_v:
+            return False
+        crops_90 = [cv2.rotate(c, cv2.ROTATE_90_CLOCKWISE) for c in raw_v]
+        crops_270 = [cv2.rotate(c, cv2.ROTATE_90_COUNTERCLOCKWISE) for c in raw_v]
+        is_locked = bool(auto_state is not None and auto_state.locked)
+        base_lang = (
+            auto_state.resolved
+            if (auto_state is not None and is_locked and auto_state.resolved)
+            else resolved
+        )
+        s90, _lang90 = self._score_orientation_crops(
+            crops_90,
+            config,
+            accelerator,
+            base_lang,
+            auto_state if is_locked else None,
+            allow_auto_probe=not is_locked,
+        )
+        s270, _lang270 = self._score_orientation_crops(
+            crops_270,
+            config,
+            accelerator,
+            base_lang,
+            auto_state if is_locked else None,
+            allow_auto_probe=not is_locked,
+        )
+        if max(s90, s270) < _ORIENT_SIDEWAYS_MIN_SCORE:
+            return False
+        orientation_probe["rotate_cw"] = 90 if s90 >= s270 else 270
+        return True
 
     def _run_selective_page_ocr(
         self,
@@ -2075,6 +2564,7 @@ class OpenCVBackend:
         detect_borderless: bool,
         crop_box: tuple[int, int, int, int] | None = None,
         auto_state: AutoLangState | None = None,
+        orientation_probe: dict[str, Any] | None = None,
     ) -> list[OcrToken]:
         """Run Adaptive/Table-ROI Det + Selective Rec so only table cells run full-res Rec.
 
@@ -2151,6 +2641,7 @@ class OpenCVBackend:
             bgr: np.ndarray | None = None
             target_grids: list[DetectedGrid] = list(bordered_grids)
             kept_pairs: list[tuple[np.ndarray, OcrToken]] = []
+            all_det_boxes: list[np.ndarray] = []
             used_table_roi_det = False
 
             if can_direct_det and crop_box is None and bordered_grids:
@@ -2239,6 +2730,23 @@ class OpenCVBackend:
                                 )
                                 if owned:
                                     kept_pairs.append((pts, tok))
+                                if orientation_probe is not None:
+                                    all_det_boxes.append(pts)
+                        if (
+                            orientation_probe is not None
+                            and all_det_boxes
+                            and self._maybe_detect_sideways_rotation(
+                                all_det_boxes,
+                                work_rgb,
+                                bgr,
+                                config,
+                                accelerator,
+                                resolved,
+                                auto_state,
+                                orientation_probe,
+                            )
+                        ):
+                            return []
 
             if not used_table_roi_det:
                 is_dense = _is_dense_bordered_grid(bordered_grids)
@@ -2350,6 +2858,20 @@ class OpenCVBackend:
                     work_boxes.append(scaled)
                     geom_tokens.append(tok)
 
+                if orientation_probe is not None:
+                    all_det_boxes = work_boxes
+                    if work_boxes and self._maybe_detect_sideways_rotation(
+                        work_boxes,
+                        work_rgb,
+                        bgr,
+                        config,
+                        accelerator,
+                        resolved,
+                        auto_state,
+                        orientation_probe,
+                    ):
+                        return []
+
                 if detect_borderless and crop_box is None:
                     target_grids.extend(
                         detect_borderless_tables(page, geom_tokens, list(bordered_grids))
@@ -2374,6 +2896,7 @@ class OpenCVBackend:
             )
             crops = det_ocr.crop_text_regions(bgr, crop_boxes)
             run_with_lang: ResolvedRapidOCRLanguage | None = None
+            checked_180_in_lock = False
             if auto_state is not None and not auto_state.locked:
                 with auto_state.lock:
                     if not auto_state.locked:
@@ -2393,16 +2916,61 @@ class OpenCVBackend:
                         # Defer loading default PP-OCRv6 Rec until after Signal-0 native_text_hint
                         # in `_auto_detect_and_recognize` so hybrid non-v6 pages skip loading EN.
                         default_rec_ocr = det_ocr if has_custom_get_ocr else None
+                        # When orientation isn't confirmed yet, run auto-detect into a local probe
+                        # state under `auto_state.lock` and commit monotonically ONLY after
+                        # confirming the page isn't upside down (never lock then unlock!).
+                        target_state = (
+                            AutoLangState() if orientation_probe is not None else auto_state
+                        )
                         txts, scores = self._auto_detect_and_recognize(
                             crops,
                             config,
                             accelerator,
                             resolved,
                             default_rec_ocr,
-                            auto_state,
+                            target_state,
                             native_text_hint=native_hint,
                             header_crop_indices=header_indices,
                         )
+                        if orientation_probe is not None:
+                            checked_180_in_lock = True
+                            s0_lock = _weighted_rec_score(txts, scores)
+                            non_empty_lock = sum(1 for t in txts if str(t).strip())
+                            if all_det_boxes and (
+                                s0_lock < _ORIENT_HIGH_CONF_SHORTCIRCUIT or non_empty_lock < 3
+                            ):
+                                horiz_boxes, _ = _partition_box_orientations(all_det_boxes)
+                                if len(horiz_boxes) >= 3:
+                                    raw_h = _crop_axis_boxes(bgr, horiz_boxes)
+                                    if raw_h:
+                                        probe_lang = target_state.resolved or resolved
+                                        sa, _ = self._score_orientation_crops(
+                                            raw_h,
+                                            config,
+                                            accelerator,
+                                            probe_lang,
+                                            target_state,
+                                            allow_auto_probe=False,
+                                        )
+                                        crops_180 = [cv2.rotate(c, cv2.ROTATE_180) for c in raw_h]
+                                        sb, _ = self._score_orientation_crops(
+                                            crops_180,
+                                            config,
+                                            accelerator,
+                                            resolved,
+                                            None,
+                                            allow_auto_probe=True,
+                                        )
+                                        if (
+                                            sb >= _ORIENT_180_MIN_SCORE
+                                            and sb > sa + _ORIENT_180_MIN_MARGIN
+                                        ):
+                                            orientation_probe["rotate_cw"] = 180
+                                            return []
+                            if target_state.locked:
+                                auto_state.resolved = target_state.resolved
+                                auto_state.detected_code = target_state.detected_code
+                                auto_state.locked = True
                     else:
                         run_with_lang = auto_state.resolved or resolved
             else:
@@ -2432,6 +3000,41 @@ class OpenCVBackend:
                     det_ocr=reuse_det_ocr,
                 )
 
+            if orientation_probe is not None and all_det_boxes and not checked_180_in_lock:
+                s0 = _weighted_rec_score(txts, scores)
+                non_empty_toks = sum(1 for t in txts if str(t).strip())
+                if s0 < _ORIENT_HIGH_CONF_SHORTCIRCUIT or non_empty_toks < 3:
+                    horiz_boxes, _ = _partition_box_orientations(all_det_boxes)
+                    if len(horiz_boxes) >= 3:
+                        raw_h = _crop_axis_boxes(bgr, horiz_boxes)
+                        if raw_h:
+                            is_locked = bool(auto_state is not None and auto_state.locked)
+                            active_lang = (
+                                auto_state.resolved
+                                if (auto_state is not None and is_locked and auto_state.resolved)
+                                else resolved
+                            )
+                            sa, _ = self._score_orientation_crops(
+                                raw_h,
+                                config,
+                                accelerator,
+                                active_lang,
+                                auto_state,
+                                allow_auto_probe=False,
+                            )
+                            crops_180 = [cv2.rotate(c, cv2.ROTATE_180) for c in raw_h]
+                            sb, _lang180 = self._score_orientation_crops(
+                                crops_180,
+                                config,
+                                accelerator,
+                                active_lang if is_locked else resolved,
+                                auto_state if is_locked else None,
+                                allow_auto_probe=not is_locked,
+                            )
+                            if sb >= _ORIENT_180_MIN_SCORE and sb > sa + _ORIENT_180_MIN_MARGIN:
+                                orientation_probe["rotate_cw"] = 180
+                                return []
+
         if not txts or not scores:
             return []
 
@@ -2454,7 +3057,8 @@ class OpenCVBackend:
                     confidence=conf,
                 )
             )
-        return tokens
+        reusable_gray = work_gray if crop_box is None else None
+        return _repair_ocr_currency_tokens(tokens, page.image, gray=reusable_gray)
 
     def _get_page_tokens(
         self,
@@ -2465,6 +3069,7 @@ class OpenCVBackend:
         bordered_grids: list[DetectedGrid],
         *,
         auto_state: AutoLangState | None = None,
+        orientation_probe: dict[str, Any] | None = None,
     ) -> tuple[list[OcrToken], bool]:
         """Acquire page text tokens via native PDF text layer or RapidOCR.
 
@@ -2491,6 +3096,7 @@ class OpenCVBackend:
             *,
             detect_borderless: bool,
             crop_box: tuple[int, int, int, int] | None,
+            use_orientation_probe: bool = True,
         ) -> list[OcrToken]:
             ocr_page = page
             ocr_grids = target_grids
@@ -2564,6 +3170,22 @@ class OpenCVBackend:
                 out_tokens = self._run_page_ocr(
                     ocr_page, config, accelerator, lang_cfg, crop_box=ocr_crop_box
                 )
+            elif (
+                use_orientation_probe
+                and orientation_probe is not None
+                and _accepts_kwarg(self._run_selective_page_ocr, "orientation_probe")
+            ):
+                out_tokens = self._run_selective_page_ocr(
+                    ocr_page,
+                    config,
+                    accelerator,
+                    lang_cfg,
+                    bordered_grids=ocr_grids,
+                    detect_borderless=detect_borderless,
+                    crop_box=ocr_crop_box,
+                    auto_state=auto_state,
+                    orientation_probe=orientation_probe,
+                )
             else:
                 out_tokens = self._run_selective_page_ocr(
                     ocr_page,
@@ -2624,6 +3246,7 @@ class OpenCVBackend:
                         target_grids,
                         detect_borderless=detect_bl,
                         crop_box=crop_box,
+                        use_orientation_probe=(len(unpopulated) == len(bordered_grids)),
                     )
                     if crop_box is not None or len(unpopulated) < len(bordered_grids):
                         kept_native = [
@@ -2673,9 +3296,61 @@ class OpenCVBackend:
             if auto_state is not None
             else (AutoLangState() if is_auto_language(config.ocr_lang) else None)
         )
-        tokens, used_native = self._get_page_tokens(
-            page, config, accelerator, resolved_lang, bordered_grids, auto_state=effective_auto
+        can_auto_rotate = (
+            config.auto_rotate
+            and config.text_source != "native"
+            and page.rotation_angle == 0
+            and not self._has_custom_get_ocr()
+            and "_run_page_ocr" not in self.__dict__
+            and getattr(type(self), "_run_page_ocr", None) is _DEFAULT_RUN_PAGE_OCR
         )
+        orientation_probe: dict[str, Any] | None = {} if can_auto_rotate else None
+        tokens, used_native = self._get_page_tokens(
+            page,
+            config,
+            accelerator,
+            resolved_lang,
+            bordered_grids,
+            auto_state=effective_auto,
+            orientation_probe=orientation_probe,
+        )
+        if orientation_probe is not None:
+            rot_cw = orientation_probe.get("rotate_cw")
+            if isinstance(rot_cw, int) and rot_cw in (90, 180, 270):
+                rotated_page = _rotate_page_image(page, rot_cw)
+                # Sideways (90°/270°) horizontal-rule or borderless scans have vertical baselines
+                # before rotation, so initial horizontal Hough deskew may miss or under-correct the
+                # tilt. Re-check deskew once upright (returns 0.0 with no re-warp if already level).
+                if config.deskew:
+                    deskewed_img, post_skew = deskew_image(rotated_page.image)
+                    if post_skew != 0.0:
+                        rotated_page = PageImage(
+                            page_number=rotated_page.page_number,
+                            image_index=rotated_page.image_index,
+                            image=deskewed_img,
+                            width=deskewed_img.width,
+                            height=deskewed_img.height,
+                            source_mode=rotated_page.source_mode,
+                            skew_angle=post_skew,
+                            rotation_angle=rotated_page.rotation_angle,
+                            native_tokens=None,
+                            has_native_text=False,
+                            has_raster_scan=rotated_page.has_raster_scan,
+                            gray=None,
+                            render_dpi=rotated_page.render_dpi,
+                            ensure_full_rgb=None,
+                        )
+                tables, rot_used_native = self._extract_with_context(
+                    rotated_page,
+                    config,
+                    accelerator,
+                    resolved_lang=resolved_lang,
+                    is_rtl=is_rtl,
+                    auto_state=effective_auto,
+                )
+                self._record_rotated_page(rotated_page)
+                return tables, rot_used_native
+
         if not tokens:
             return [], used_native
 
@@ -2705,6 +3380,7 @@ class OpenCVBackend:
                 min_confidence=min_conf,
                 implicit_rows=config.implicit_rows,
                 rtl=rtl_flag,
+                track_cell_confidences=not used_native,
             )
             if tbl is not None:
                 extracted.append(tbl)
@@ -2797,6 +3473,7 @@ class OpenCVBackend:
         keep_debug_images: bool = False,
         resolved_lang: ResolvedRapidOCRLanguage | None = None,
         auto_state: AutoLangState | None = None,
+        rotated_pages_out: dict[int, int] | None = None,
     ) -> list[tuple[int, int, list[ExtractedTable], bool, PageImage | None]]:
         """Stream pages through a bounded multi-threaded worker window in exact input order.
 
@@ -2882,36 +3559,43 @@ class OpenCVBackend:
                     if preprocess
                     else page
                 )
-                if use_direct_context:
-                    if ctx_accepts_auto:
-                        tables, used_native = self._extract_with_context(
-                            work_page,
-                            config,
-                            accelerator,
-                            resolved_lang=lang_cfg,
-                            is_rtl=rtl_flag,
-                            auto_state=effective_auto,
-                        )
+                with self._capture_rotated_page() as rot_holder:
+                    if use_direct_context:
+                        if ctx_accepts_auto:
+                            tables, used_native = self._extract_with_context(
+                                work_page,
+                                config,
+                                accelerator,
+                                resolved_lang=lang_cfg,
+                                is_rtl=rtl_flag,
+                                auto_state=effective_auto,
+                            )
+                        else:
+                            tables, used_native = self._extract_with_context(
+                                work_page,
+                                config,
+                                accelerator,
+                                resolved_lang=lang_cfg,
+                                is_rtl=rtl_flag,
+                            )
                     else:
-                        tables, used_native = self._extract_with_context(
-                            work_page,
-                            config,
-                            accelerator,
-                            resolved_lang=lang_cfg,
-                            is_rtl=rtl_flag,
+                        tables, used_native = self.extract_with_metadata(
+                            work_page, config, accelerator
                         )
-                else:
-                    tables, used_native = self.extract_with_metadata(work_page, config, accelerator)
+                rot_page = rot_holder[0] if rot_holder else None
+                if rot_page is not None and rotated_pages_out is not None:
+                    rotated_pages_out[page.page_number] = rot_page.rotation_angle
+                debug_page = rot_page if rot_page is not None else work_page
                 results.append(
                     (
                         page.page_number,
                         page.image_index,
                         tables,
                         used_native,
-                        work_page if keep_debug_images else None,
+                        debug_page if keep_debug_images else None,
                     )
                 )
-                del page, work_page
+                del page, work_page, rot_page, debug_page
             return results
 
         workers = self._checkout_worker_backends(num_workers)
@@ -2932,37 +3616,43 @@ class OpenCVBackend:
             page_num = page.page_number
             img_idx = page.image_index
             worker = worker_queue.get()
+            rot_page: PageImage | None = None
             try:
                 work_page = (
                     preprocess_page(page, deskew=config.deskew, denoise=config.denoise)
                     if preprocess
                     else page
                 )
-                if use_direct_context:
-                    if ctx_accepts_auto:
-                        tables, used_native = worker._extract_with_context(
-                            work_page,
-                            config,
-                            accelerator,
-                            resolved_lang=lang_cfg,
-                            is_rtl=rtl_flag,
-                            auto_state=effective_auto,
-                        )
+                with worker._capture_rotated_page() as rot_holder:
+                    if use_direct_context:
+                        if ctx_accepts_auto:
+                            tables, used_native = worker._extract_with_context(
+                                work_page,
+                                config,
+                                accelerator,
+                                resolved_lang=lang_cfg,
+                                is_rtl=rtl_flag,
+                                auto_state=effective_auto,
+                            )
+                        else:
+                            tables, used_native = worker._extract_with_context(
+                                work_page,
+                                config,
+                                accelerator,
+                                resolved_lang=lang_cfg,
+                                is_rtl=rtl_flag,
+                            )
                     else:
-                        tables, used_native = worker._extract_with_context(
-                            work_page,
-                            config,
-                            accelerator,
-                            resolved_lang=lang_cfg,
-                            is_rtl=rtl_flag,
+                        tables, used_native = worker.extract_with_metadata(
+                            work_page, config, accelerator
                         )
-                else:
-                    tables, used_native = worker.extract_with_metadata(
-                        work_page, config, accelerator
-                    )
+                rot_page = rot_holder[0] if rot_holder else None
             finally:
                 worker_queue.put(worker)
 
+            if rot_page is not None and rotated_pages_out is not None:
+                with progress_lock:
+                    rotated_pages_out[page_num] = rot_page.rotation_angle
             if on_progress is not None:
                 with progress_lock:
                     completed_count += 1
@@ -2971,13 +3661,14 @@ class OpenCVBackend:
                         max(total_steps, completed_count),
                         f"Page {page_num} (image {img_idx + 1})",
                     )
+            debug_page = rot_page if rot_page is not None else work_page
             return (
                 seq_idx,
                 page_num,
                 img_idx,
                 tables,
                 used_native,
-                work_page if keep_debug_images else None,
+                debug_page if keep_debug_images else None,
             )
 
         in_flight: set[

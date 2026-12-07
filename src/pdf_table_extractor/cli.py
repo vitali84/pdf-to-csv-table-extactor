@@ -31,15 +31,43 @@ from pdf_table_extractor.languages import (
     remove_language,
 )
 from pdf_table_extractor.models import (
+    VALID_CSV_DELIMITERS,
     DeviceMode,
     ExtractionConfig,
     FormulaGuardMode,
     MergeMode,
+    NumberFormatMode,
     PdfMode,
     TextSourceMode,
+    VerificationError,
 )
 from pdf_table_extractor.pdf_loader import InputSource, _file_is_pdf
 from pdf_table_extractor.pipeline import extract_tables
+
+_CLI_DELIMITER_ALIASES: dict[str, str] = {
+    ",": ",",
+    "comma": ",",
+    ";": ";",
+    "semicolon": ";",
+    "\t": "\t",
+    "\\t": "\t",
+    "tab": "\t",
+    "|": "|",
+    "pipe": "|",
+}
+
+
+def _parse_cli_delimiter(raw: str) -> str:
+    key = raw if raw in _CLI_DELIMITER_ALIASES else raw.strip().lower()
+    resolved = _CLI_DELIMITER_ALIASES.get(key)
+    if resolved is None or resolved not in VALID_CSV_DELIMITERS:
+        err_console.print(
+            f"[bold red]Invalid --delimiter value {rich_escape(repr(raw))}.[/] "
+            "Expected one of: ',', ';', 'tab' ('\\t'), '|'."
+        )
+        raise typer.Exit(code=2)
+    return resolved
+
 
 app = typer.Typer(
     name="pdf2csv-tables",
@@ -266,6 +294,13 @@ def extract_command(
             help="Minimum OCR token confidence percentage (0-100, default 40).",
         ),
     ] = 40,
+    auto_rotate: Annotated[
+        bool,
+        typer.Option(
+            "--auto-rotate/--no-auto-rotate",
+            help="Automatically detect and correct 90°/180°/270° rotated scans before OCR.",
+        ),
+    ] = True,
     deskew: Annotated[
         bool,
         typer.Option(
@@ -277,6 +312,17 @@ def extract_command(
         bool,
         typer.Option("--denoise/--no-denoise", help="Apply mild edge-preserving denoising."),
     ] = False,
+    max_image_dim: Annotated[
+        int,
+        typer.Option(
+            "--max-image-dim",
+            min=0,
+            help=(
+                "Downscale oversized raw raster images to this longest-side pixel cap "
+                "(default 3200; 0 disables downscaling)."
+            ),
+        ),
+    ] = 3200,
     lang: Annotated[
         str,
         typer.Option(
@@ -315,6 +361,23 @@ def extract_command(
         bool,
         typer.Option("--utf8-bom", help="Include UTF-8 BOM in CSV files for Excel compatibility."),
     ] = False,
+    delimiter: Annotated[
+        str,
+        typer.Option(
+            "--delimiter",
+            help="CSV field delimiter: ',' (default), ';', 'tab' ('\\t'), or '|'.",
+        ),
+    ] = ",",
+    normalize_numbers: Annotated[
+        NumberFormatMode,
+        typer.Option(
+            "--normalize-numbers",
+            help=(
+                "Optional numeric formatting: 'none' (default, keep verbatim) or 'european' "
+                "(convert 1.234,56 / -45,00 / 12.500,00 € to dot-decimal 1234.56)."
+            ),
+        ),
+    ] = "none",
     formula_guard: Annotated[
         FormulaGuardMode,
         typer.Option(
@@ -329,8 +392,26 @@ def extract_command(
         bool,
         typer.Option("--manifest/--no-manifest", help="Write <stem>_manifest.json alongside CSVs."),
     ] = True,
+    strict: Annotated[
+        bool,
+        typer.Option(
+            "--strict",
+            help=(
+                "Fail loudly (exit code 3) if OCR quality or geometry verification gates fire "
+                "(dropped grid rows, low cell fill ratio, low-confidence cells, or 0 tables)."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Extract tables from PDFs, images, or folders of images into schema-matched CSVs."""
+    resolved_delimiter = _parse_cli_delimiter(delimiter)
+    resolved_max_img_dim: int | None = None if max_image_dim == 0 else max_image_dim
+    if resolved_max_img_dim is not None and resolved_max_img_dim < 256:
+        err_console.print(
+            f"[bold red]Invalid --max-image-dim value {max_image_dim}.[/] "
+            "Must be 0 (disabled) or >= 256."
+        )
+        raise typer.Exit(code=2)
     jobs = _group_cli_inputs(inputs, separate_images=separate_images)
     # Reuse one backend instance across batch jobs so RapidOCR initializes only once.
     try:
@@ -356,6 +437,7 @@ def extract_command(
             text_source=text_source,
             dpi=dpi,
             pages=pages,
+            auto_rotate=auto_rotate,
             deskew=deskew,
             denoise=denoise,
             borderless_tables=borderless,
@@ -372,6 +454,10 @@ def extract_command(
             workers=workers,
             utf8_bom=utf8_bom,
             formula_guard=formula_guard,
+            csv_delimiter=resolved_delimiter,
+            normalize_numbers=normalize_numbers,
+            strict_verification=strict,
+            max_image_dimension=resolved_max_img_dim,
             debug_dir=debug_dir,
         )
 
@@ -413,6 +499,12 @@ def extract_command(
             except Exception as exc:
                 extract_error = exc
 
+        if isinstance(extract_error, VerificationError):
+            err_console.print(
+                f"[bold red]Verification failed for {rich_escape(job_label)}:[/] "
+                f"{rich_escape(str(extract_error))}"
+            )
+            raise typer.Exit(code=3) from extract_error
         if extract_error is not None or result is None:
             err_console.print(
                 f"[bold red]Error processing {rich_escape(job_label)}:[/] "
@@ -426,6 +518,8 @@ def extract_command(
                 write_manifest=manifest,
                 utf8_bom=utf8_bom,
                 formula_guard=formula_guard,
+                delimiter=resolved_delimiter,
+                normalize_numbers=normalize_numbers,
                 stem_override=export_stem,
             )
             if zip_bundle:
@@ -435,6 +529,8 @@ def extract_command(
                     include_manifest=manifest,
                     utf8_bom=utf8_bom,
                     formula_guard=formula_guard,
+                    delimiter=resolved_delimiter,
+                    normalize_numbers=normalize_numbers,
                     stem_override=export_stem,
                 )
                 console.print(f"[green]ZIP bundle:[/] {rich_escape(str(zip_path))}")

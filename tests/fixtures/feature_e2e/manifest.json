@@ -1,0 +1,1190 @@
+{
+  "fixtures": {
+    "rotated_90_cw_scan.pdf": {
+      "expected_rotation_cw": {
+        "1": 270
+      },
+      "headers": [
+        "Invoice ID",
+        "Customer",
+        "Region",
+        "Amount"
+      ],
+      "rows": [
+        [
+          "INV-401",
+          "Northwind Labs",
+          "Seattle",
+          "$1,250.00"
+        ],
+        [
+          "INV-402",
+          "Alpine Robotics",
+          "Denver",
+          "$3,480.50"
+        ],
+        [
+          "INV-403",
+          "Harbor Logistics",
+          "Boston",
+          "$920.00"
+        ],
+        [
+          "INV-404",
+          "Summit Analytics",
+          "Austin",
+          "$2,110.75"
+        ]
+      ]
+    },
+    "rotated_180_upside_down_scan.pdf": {
+      "expected_rotation_cw": {
+        "1": 180
+      },
+      "headers": [
+        "Bestellnr",
+        "Lieferant",
+        "Stadt",
+        "Betrag"
+      ],
+      "rows": [
+        [
+          "DE-901",
+          "Berliner Werkzeuge",
+          "Berlin",
+          "1.450,00"
+        ],
+        [
+          "DE-902",
+          "Rheinische Kabel",
+          "Hamburg",
+          "890,50"
+        ],
+        [
+          "DE-903",
+          "Alpen Sensorik",
+          "Munchen",
+          "2.310,00"
+        ],
+        [
+          "DE-904",
+          "Nordlicht Optik",
+          "Bremen",
+          "645,25"
+        ]
+      ]
+    },
+    "rotated_270_ccw_scan.pdf": {
+      "expected_rotation_cw": {
+        "1": 90
+      },
+      "headers": [
+        "Product",
+        "Category",
+        "Units",
+        "Revenue"
+      ],
+      "rows": [
+        [
+          "Widget Pro",
+          "Hardware",
+          "145",
+          "$4,350.00"
+        ],
+        [
+          "Sensor Mini",
+          "Hardware",
+          "230",
+          "$5,750.00"
+        ],
+        [
+          "Cloud Sync",
+          "Software",
+          "88",
+          "$2,640.00"
+        ],
+        [
+          "Field Kit",
+          "Accessories",
+          "64",
+          "$1,920.00"
+        ]
+      ]
+    },
+    "flipped_180_steep_skew_scan.pdf": {
+      "expected_rotation_cw": {
+        "1": 180
+      },
+      "skew_deg": -4.6,
+      "headers": [
+        "Invoice",
+        "Vendor",
+        "City",
+        "Amount"
+      ],
+      "rows": [
+        [
+          "INV-501",
+          "Nordic Steel",
+          "Oslo",
+          "1.480,50"
+        ],
+        [
+          "INV-502",
+          "Vega Optics",
+          "Zurich",
+          "-320,00"
+        ],
+        [
+          "INV-503",
+          "Solis Energy",
+          "Madrid",
+          "2.950,75"
+        ],
+        [
+          "INV-504",
+          "Kestrel Tech",
+          "Dublin",
+          "845,20"
+        ]
+      ]
+    },
+    "rotated_90_booktabs_steep_skew_scan.pdf": {
+      "expected_rotation_cw": {
+        "1": 270
+      },
+      "skew_deg": 4.5,
+      "headers": [
+        "Invoice",
+        "Vendor",
+        "City",
+        "Amount"
+      ],
+      "rows": [
+        [
+          "INV-501",
+          "Nordic Steel",
+          "Oslo",
+          "1.480,50"
+        ],
+        [
+          "INV-502",
+          "Vega Optics",
+          "Zurich",
+          "-320,00"
+        ],
+        [
+          "INV-503",
+          "Solis Energy",
+          "Madrid",
+          "2.950,75"
+        ],
+        [
+          "INV-504",
+          "Kestrel Tech",
+          "Dublin",
+          "845,20"
+        ]
+      ]
+    },
+    "multipage_mixed_rotation_scan.pdf": {
+      "expected_rotation_cw": {
+        "2": 270,
+        "3": 180
+      },
+      "headers": [
+        "Order ID",
+        "Account",
+        "Status",
+        "Total"
+      ],
+      "rows": [
+        [
+          "ORD-101",
+          "Beacon Health",
+          "Paid",
+          "$1,120.00"
+        ],
+        [
+          "ORD-102",
+          "Cedar Freight",
+          "Paid",
+          "$2,340.00"
+        ],
+        [
+          "ORD-103",
+          "Delta Energy",
+          "Pending",
+          "$890.00"
+        ],
+        [
+          "ORD-104",
+          "Evergreen Retail",
+          "Paid",
+          "$3,150.00"
+        ],
+        [
+          "ORD-105",
+          "Falcon Telecom",
+          "Paid",
+          "$1,760.00"
+        ],
+        [
+          "ORD-106",
+          "Glacier Foods",
+          "Pending",
+          "$640.00"
+        ],
+        [
+          "ORD-107",
+          "Horizon Media",
+          "Paid",
+          "$2,480.00"
+        ],
+        [
+          "ORD-108",
+          "Indigo Bio",
+          "Paid",
+          "$1,990.00"
+        ],
+        [
+          "ORD-109",
+          "Jupiter Solar",
+          "Paid",
+          "$4,210.00"
+        ]
+      ]
+    },
+    "european_spanish_bank_digital.pdf": {
+      "headers": [
+        "Fecha",
+        "Concepto",
+        "Referencia",
+        "Importe",
+        "Saldo"
+      ],
+      "rows": [
+        [
+          "05.12.2026",
+          "Transferencia nomina",
+          "ES91-2100",
+          "1.234,56",
+          "12.500,00 €"
+        ],
+        [
+          "06.12.2026",
+          "Factura electricidad",
+          "FAC-2026.01",
+          "-45,00",
+          "12.455,00 €"
+        ],
+        [
+          "07.12.2026",
+          "Alquiler oficina",
+          "REF-2026.02",
+          "-1.234,56",
+          "11.220,44 €"
+        ],
+        [
+          "08.12.2026",
+          "Ajuste retencion",
+          "AJ-100",
+          "(320,50)",
+          "10.899,94 €"
+        ],
+        [
+          "09.12.2026",
+          "Comision 19,5%",
+          "COM-99",
+          "-19,5%",
+          "1.234.567"
+        ]
+      ],
+      "rows_european_normalized": [
+        [
+          "05.12.2026",
+          "Transferencia nomina",
+          "ES91-2100",
+          "1234.56",
+          "12500.00 €"
+        ],
+        [
+          "06.12.2026",
+          "Factura electricidad",
+          "FAC-2026.01",
+          "-45.00",
+          "12455.00 €"
+        ],
+        [
+          "07.12.2026",
+          "Alquiler oficina",
+          "REF-2026.02",
+          "-1234.56",
+          "11220.44 €"
+        ],
+        [
+          "08.12.2026",
+          "Ajuste retencion",
+          "AJ-100",
+          "(320.50)",
+          "10899.94 €"
+        ],
+        [
+          "09.12.2026",
+          "Comision 19,5%",
+          "COM-99",
+          "-19.5%",
+          "1234567"
+        ]
+      ]
+    },
+    "european_spanish_bank_scan.pdf": {
+      "headers": [
+        "Fecha",
+        "Concepto",
+        "Referencia",
+        "Importe",
+        "Saldo"
+      ],
+      "rows": [
+        [
+          "05.12.2026",
+          "Transferencia nomina",
+          "ES91-2100",
+          "1.234,56",
+          "12.500,00 €"
+        ],
+        [
+          "06.12.2026",
+          "Factura electricidad",
+          "FAC-2026.01",
+          "-45,00",
+          "12.455,00 €"
+        ],
+        [
+          "07.12.2026",
+          "Alquiler oficina",
+          "REF-2026.02",
+          "-1.234,56",
+          "11.220,44 €"
+        ],
+        [
+          "08.12.2026",
+          "Ajuste retencion",
+          "AJ-100",
+          "(320,50)",
+          "10.899,94 €"
+        ],
+        [
+          "09.12.2026",
+          "Comision 19,5%",
+          "COM-99",
+          "-19,5%",
+          "1.234.567"
+        ]
+      ],
+      "rows_european_normalized": [
+        [
+          "05.12.2026",
+          "Transferencia nomina",
+          "ES91-2100",
+          "1234.56",
+          "12500.00 €"
+        ],
+        [
+          "06.12.2026",
+          "Factura electricidad",
+          "FAC-2026.01",
+          "-45.00",
+          "12455.00 €"
+        ],
+        [
+          "07.12.2026",
+          "Alquiler oficina",
+          "REF-2026.02",
+          "-1234.56",
+          "11220.44 €"
+        ],
+        [
+          "08.12.2026",
+          "Ajuste retencion",
+          "AJ-100",
+          "(320.50)",
+          "10899.94 €"
+        ],
+        [
+          "09.12.2026",
+          "Comision 19,5%",
+          "COM-99",
+          "-19.5%",
+          "1234567"
+        ]
+      ]
+    },
+    "rotation_invariance_90_es_bank_scan.pdf": {
+      "expected_rotation_cw": {
+        "1": 270
+      },
+      "baseline_fixture": "european_spanish_bank_scan.pdf",
+      "headers": [
+        "Fecha",
+        "Concepto",
+        "Referencia",
+        "Importe",
+        "Saldo"
+      ],
+      "rows": [
+        [
+          "05.12.2026",
+          "Transferencia nomina",
+          "ES91-2100",
+          "1.234,56",
+          "12.500,00 €"
+        ],
+        [
+          "06.12.2026",
+          "Factura electricidad",
+          "FAC-2026.01",
+          "-45,00",
+          "12.455,00 €"
+        ],
+        [
+          "07.12.2026",
+          "Alquiler oficina",
+          "REF-2026.02",
+          "-1.234,56",
+          "11.220,44 €"
+        ],
+        [
+          "08.12.2026",
+          "Ajuste retencion",
+          "AJ-100",
+          "(320,50)",
+          "10.899,94 €"
+        ],
+        [
+          "09.12.2026",
+          "Comision 19,5%",
+          "COM-99",
+          "-19,5%",
+          "1.234.567"
+        ]
+      ],
+      "rows_european_normalized": [
+        [
+          "05.12.2026",
+          "Transferencia nomina",
+          "ES91-2100",
+          "1234.56",
+          "12500.00 €"
+        ],
+        [
+          "06.12.2026",
+          "Factura electricidad",
+          "FAC-2026.01",
+          "-45.00",
+          "12455.00 €"
+        ],
+        [
+          "07.12.2026",
+          "Alquiler oficina",
+          "REF-2026.02",
+          "-1234.56",
+          "11220.44 €"
+        ],
+        [
+          "08.12.2026",
+          "Ajuste retencion",
+          "AJ-100",
+          "(320.50)",
+          "10899.94 €"
+        ],
+        [
+          "09.12.2026",
+          "Comision 19,5%",
+          "COM-99",
+          "-19.5%",
+          "1234567"
+        ]
+      ]
+    },
+    "degraded_low_conf_scan.pdf": {
+      "headers": [
+        "Code",
+        "Description",
+        "Batch",
+        "Value"
+      ],
+      "rows": [
+        [
+          "X-819",
+          "Calibration Sensor",
+          "B-04",
+          "412.80"
+        ],
+        [
+          "X-820",
+          "Thermal Relay",
+          "B-05",
+          "198.40"
+        ],
+        [
+          "X-821",
+          "Optical Filter",
+          "B-06",
+          "735.10"
+        ],
+        [
+          "X-822",
+          "Pressure Valve",
+          "B-07",
+          "529.00"
+        ],
+        [
+          "X-823",
+          "Signal Amplifier",
+          "B-08",
+          "610.25"
+        ]
+      ],
+      "expect_low_confidence_warning": true
+    },
+    "oversized_camera_table.jpg": {
+      "raw_dimensions": [
+        4500,
+        3200
+      ],
+      "headers": [
+        "SKU",
+        "Item Name",
+        "Warehouse",
+        "Unit Price"
+      ],
+      "rows": [
+        [
+          "SKU-1001",
+          "Industrial Pump",
+          "Chicago",
+          "$1,420.00"
+        ],
+        [
+          "SKU-1002",
+          "Control Panel",
+          "Dallas",
+          "$2,890.00"
+        ],
+        [
+          "SKU-1003",
+          "Copper Manifold",
+          "Newark",
+          "$675.50"
+        ],
+        [
+          "SKU-1004",
+          "Flow Meter",
+          "Phoenix",
+          "$510.25"
+        ]
+      ]
+    },
+    "global_number_formats_digital.pdf": {
+      "headers": [
+        "Region",
+        "Metric",
+        "Reference",
+        "Debit",
+        "Balance"
+      ],
+      "rows": [
+        [
+          "US",
+          "Wire transfer",
+          "US-101",
+          "-$1,234.56",
+          "$1,250"
+        ],
+        [
+          "US",
+          "Unit count",
+          "US-102",
+          "-3.25%",
+          "10,000"
+        ],
+        [
+          "UK",
+          "London desk",
+          "UK-103",
+          "-£840.25",
+          "£10,000"
+        ],
+        [
+          "Swiss",
+          "Zurich desk",
+          "CH-201",
+          "-1'234.56",
+          "CHF 1'234.50"
+        ],
+        [
+          "India",
+          "Mumbai hub",
+          "IN-301",
+          "-₹1,23,456.78",
+          "₹12,34,567.00"
+        ],
+        [
+          "Japan",
+          "Tokyo desk",
+          "JP-401",
+          "-¥12,500",
+          "¥1,500,000"
+        ],
+        [
+          "Korea",
+          "Seoul desk",
+          "KR-402",
+          "-₩25,000",
+          "₩1,200,000"
+        ],
+        [
+          "Israel",
+          "Tel Aviv",
+          "IL-403",
+          "-₪1,200.50",
+          "₪45,000.00"
+        ],
+        [
+          "Russia",
+          "Moscow desk",
+          "RU-404",
+          "-45 000,50 ₽",
+          "1 234,56 ₽"
+        ],
+        [
+          "France",
+          "Paris FX",
+          "FR-501",
+          "-1 234,56 €",
+          "1,0825"
+        ],
+        [
+          "Spain",
+          "Madrid desk",
+          "ES-601",
+          "-1.234,567 €",
+          "0,125"
+        ],
+        [
+          "Germany",
+          "SAP ledger",
+          "DE-602",
+          "1.234,56-",
+          "2.500,00 €-"
+        ],
+        [
+          "Lab",
+          "Sensor drift",
+          "SC-701",
+          "-1.5e-3",
+          "+2.4E+6"
+        ]
+      ],
+      "rows_european_normalized": [
+        [
+          "US",
+          "Wire transfer",
+          "US-101",
+          "-$1,234.56",
+          "$1,250"
+        ],
+        [
+          "US",
+          "Unit count",
+          "US-102",
+          "-3.25%",
+          "10,000"
+        ],
+        [
+          "UK",
+          "London desk",
+          "UK-103",
+          "-£840.25",
+          "£10,000"
+        ],
+        [
+          "Swiss",
+          "Zurich desk",
+          "CH-201",
+          "-1'234.56",
+          "CHF 1'234.50"
+        ],
+        [
+          "India",
+          "Mumbai hub",
+          "IN-301",
+          "-₹1,23,456.78",
+          "₹12,34,567.00"
+        ],
+        [
+          "Japan",
+          "Tokyo desk",
+          "JP-401",
+          "-¥12,500",
+          "¥1,500,000"
+        ],
+        [
+          "Korea",
+          "Seoul desk",
+          "KR-402",
+          "-₩25,000",
+          "₩1,200,000"
+        ],
+        [
+          "Israel",
+          "Tel Aviv",
+          "IL-403",
+          "-₪1,200.50",
+          "₪45,000.00"
+        ],
+        [
+          "Russia",
+          "Moscow desk",
+          "RU-404",
+          "-45000.50 ₽",
+          "1234.56 ₽"
+        ],
+        [
+          "France",
+          "Paris FX",
+          "FR-501",
+          "-1234.56 €",
+          "1.0825"
+        ],
+        [
+          "Spain",
+          "Madrid desk",
+          "ES-601",
+          "-1234.567 €",
+          "0.125"
+        ],
+        [
+          "Germany",
+          "SAP ledger",
+          "DE-602",
+          "1234.56-",
+          "2500.00 €-"
+        ],
+        [
+          "Lab",
+          "Sensor drift",
+          "SC-701",
+          "-1.5e-3",
+          "+2.4E+6"
+        ]
+      ]
+    },
+    "global_number_formats_scan.pdf": {
+      "headers": [
+        "Region",
+        "Metric",
+        "Reference",
+        "Debit",
+        "Balance"
+      ],
+      "rows": [
+        [
+          "US",
+          "Wire transfer",
+          "US-101",
+          "-$1,234.56",
+          "$1,250"
+        ],
+        [
+          "US",
+          "Unit count",
+          "US-102",
+          "-3.25%",
+          "10,000"
+        ],
+        [
+          "UK",
+          "London desk",
+          "UK-103",
+          "-£840.25",
+          "£10,000"
+        ],
+        [
+          "Swiss",
+          "Zurich desk",
+          "CH-201",
+          "-1'234.56",
+          "CHF 1'234.50"
+        ],
+        [
+          "India",
+          "Mumbai hub",
+          "IN-301",
+          "-₹1,23,456.78",
+          "₹12,34,567.00"
+        ],
+        [
+          "Japan",
+          "Tokyo desk",
+          "JP-401",
+          "-¥12,500",
+          "¥1,500,000"
+        ],
+        [
+          "Korea",
+          "Seoul desk",
+          "KR-402",
+          "-₩25,000",
+          "₩1,200,000"
+        ],
+        [
+          "Israel",
+          "Tel Aviv",
+          "IL-403",
+          "-₪1,200.50",
+          "₪45,000.00"
+        ],
+        [
+          "Russia",
+          "Moscow desk",
+          "RU-404",
+          "-45 000,50 ₽",
+          "1 234,56 ₽"
+        ],
+        [
+          "France",
+          "Paris FX",
+          "FR-501",
+          "-1 234,56 €",
+          "1,0825"
+        ],
+        [
+          "Spain",
+          "Madrid desk",
+          "ES-601",
+          "-1.234,567 €",
+          "0,125"
+        ],
+        [
+          "Germany",
+          "SAP ledger",
+          "DE-602",
+          "1.234,56-",
+          "2.500,00 €-"
+        ],
+        [
+          "Lab",
+          "Sensor drift",
+          "SC-701",
+          "-1.5e-3",
+          "+2.4E+6"
+        ]
+      ],
+      "rows_european_normalized": [
+        [
+          "US",
+          "Wire transfer",
+          "US-101",
+          "-$1,234.56",
+          "$1,250"
+        ],
+        [
+          "US",
+          "Unit count",
+          "US-102",
+          "-3.25%",
+          "10,000"
+        ],
+        [
+          "UK",
+          "London desk",
+          "UK-103",
+          "-£840.25",
+          "£10,000"
+        ],
+        [
+          "Swiss",
+          "Zurich desk",
+          "CH-201",
+          "-1'234.56",
+          "CHF 1'234.50"
+        ],
+        [
+          "India",
+          "Mumbai hub",
+          "IN-301",
+          "-₹1,23,456.78",
+          "₹12,34,567.00"
+        ],
+        [
+          "Japan",
+          "Tokyo desk",
+          "JP-401",
+          "-¥12,500",
+          "¥1,500,000"
+        ],
+        [
+          "Korea",
+          "Seoul desk",
+          "KR-402",
+          "-₩25,000",
+          "₩1,200,000"
+        ],
+        [
+          "Israel",
+          "Tel Aviv",
+          "IL-403",
+          "-₪1,200.50",
+          "₪45,000.00"
+        ],
+        [
+          "Russia",
+          "Moscow desk",
+          "RU-404",
+          "-45000.50 ₽",
+          "1234.56 ₽"
+        ],
+        [
+          "France",
+          "Paris FX",
+          "FR-501",
+          "-1234.56 €",
+          "1.0825"
+        ],
+        [
+          "Spain",
+          "Madrid desk",
+          "ES-601",
+          "-1234.567 €",
+          "0.125"
+        ],
+        [
+          "Germany",
+          "SAP ledger",
+          "DE-602",
+          "1234.56-",
+          "2500.00 €-"
+        ],
+        [
+          "Lab",
+          "Sensor drift",
+          "SC-701",
+          "-1.5e-3",
+          "+2.4E+6"
+        ]
+      ]
+    },
+    "native_currency_hi_scan.pdf": {
+      "lang": "hi",
+      "headers": [
+        "शहर",
+        "राशि",
+        "शेष"
+      ],
+      "rows": [
+        [
+          "मुंबई",
+          "-₹1,23,456.78",
+          "₹12,34,567.00"
+        ],
+        [
+          "दिल्ली",
+          "-₹45,000.00",
+          "₹9,87,654.32"
+        ]
+      ],
+      "rows_european_normalized": [
+        [
+          "मुंबई",
+          "-₹1,23,456.78",
+          "₹12,34,567.00"
+        ],
+        [
+          "दिल्ली",
+          "-₹45,000.00",
+          "₹9,87,654.32"
+        ]
+      ],
+      "expected_column_types": [
+        "text",
+        "currency",
+        "currency"
+      ]
+    },
+    "native_currency_he_scan.pdf": {
+      "lang": "he",
+      "headers": [
+        "יתרה",
+        "חובה",
+        "עיר"
+      ],
+      "rows": [
+        [
+          "₪45,000.00",
+          "₪1,200.50-",
+          "תל אביב"
+        ],
+        [
+          "₪12,500.00",
+          "₪350.00-",
+          "חיפה"
+        ]
+      ],
+      "rows_european_normalized": [
+        [
+          "₪45,000.00",
+          "₪1,200.50-",
+          "תל אביב"
+        ],
+        [
+          "₪12,500.00",
+          "₪350.00-",
+          "חיפה"
+        ]
+      ],
+      "expected_column_types": [
+        "currency",
+        "currency",
+        "text"
+      ]
+    },
+    "native_currency_ko_scan.pdf": {
+      "lang": "ko",
+      "headers": [
+        "도시",
+        "출금",
+        "잔액"
+      ],
+      "rows": [
+        [
+          "서울",
+          "-25,000원",
+          "1,200,000원"
+        ],
+        [
+          "부산",
+          "-KRW 12,500",
+          "KRW 450,000"
+        ]
+      ],
+      "rows_european_normalized": [
+        [
+          "서울",
+          "-25,000원",
+          "1,200,000원"
+        ],
+        [
+          "부산",
+          "-KRW 12,500",
+          "KRW 450,000"
+        ]
+      ],
+      "expected_column_types": [
+        "text",
+        "currency",
+        "currency"
+      ]
+    },
+    "native_currency_ja_scan.pdf": {
+      "lang": "ja",
+      "headers": [
+        "都市",
+        "出金",
+        "残高"
+      ],
+      "rows": [
+        [
+          "東京",
+          "-¥12,500",
+          "¥1,500,000"
+        ],
+        [
+          "大阪",
+          "-8,400円",
+          "950,000円"
+        ]
+      ],
+      "rows_european_normalized": [
+        [
+          "東京",
+          "-¥12,500",
+          "¥1,500,000"
+        ],
+        [
+          "大阪",
+          "-8,400円",
+          "950,000円"
+        ]
+      ],
+      "expected_column_types": [
+        "text",
+        "currency",
+        "currency"
+      ]
+    },
+    "native_currency_ru_scan.pdf": {
+      "lang": "ru",
+      "headers": [
+        "Регион",
+        "Дебет",
+        "Баланс"
+      ],
+      "rows": [
+        [
+          "Москва",
+          "-45 000,50 РУБ",
+          "1 234,56 РУБ"
+        ],
+        [
+          "Казань",
+          "-12 500,00 RUB",
+          "98 765,43 RUB"
+        ]
+      ],
+      "rows_european_normalized": [
+        [
+          "Москва",
+          "-45000.50 РУБ",
+          "1234.56 РУБ"
+        ],
+        [
+          "Казань",
+          "-12500.00 RUB",
+          "98765.43 RUB"
+        ]
+      ],
+      "expected_column_types": [
+        "text",
+        "currency",
+        "currency"
+      ]
+    },
+    "missing_ocr_rows_scan.pdf": {
+      "headers": [
+        "Date",
+        "Description",
+        "Ref",
+        "Amount"
+      ],
+      "detected_grid_rows": 8,
+      "detected_grid_cells": 32,
+      "expected_dropped_empty_rows": 2,
+      "expected_populated_rows": 5
+    },
+    "sparse_faded_cells_scan.pdf": {
+      "headers": [
+        "Account",
+        "Category",
+        "Status",
+        "Amount"
+      ],
+      "detected_grid_rows": 6,
+      "detected_grid_cells": 24,
+      "expected_dropped_empty_rows": 0,
+      "expected_populated_cells": 13
+    }
+  }
+}

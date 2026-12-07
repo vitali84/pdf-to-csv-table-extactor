@@ -46,8 +46,8 @@ uv run --extra rtl python scripts/validate_scenarios_e2e.py --workers 2
 
 - `src/pdf_table_extractor/` — Core package (`pipeline.py`, `pdf_loader.py`, `preprocess.py`, `cv_tables.py`, `schema.py`, `backends/opencv_backend.py`, `languages.py`, `hardware.py`, `exporter.py`, `debug_viz.py`, `cli.py`).
 - `tests/` — Unit, CLI, multi-worker ordering, real-PDF golden tests, and E2E OCR suites.
-- `tests/fixtures/scanned_languages/` & `tests/fixtures/scanned_scenarios/` — Static scanned, digital, and hybrid PDF fixtures with cell-by-cell `manifest.json` ground truth (excluded from PyPI builds).
-- `scripts/` — Deterministic fixture generators (`generate_language_scan_fixtures.py`, `generate_scenario_scan_fixtures.py`) and E2E cell-by-cell validators.
+- `tests/fixtures/` — Static scanned, digital, hybrid, and feature-E2E PDF/image fixtures (`scanned_languages/`, `scanned_scenarios/`, `feature_e2e/`) with cell-by-cell `manifest.json` ground truth (excluded from PyPI builds).
+- `scripts/` — Static E2E cell-by-cell validators (`validate_all_languages_e2e.py`, `validate_scenarios_e2e.py`).
 - `samples/` & `tests/expected/` — Public sample PDFs and golden CSV outputs (`tests/test_real_pdfs.py` checks every PDF in `samples/`).
 - `benchmarks/benchmark.py` — Per-stage CPU and GPU latency benchmarks.
 

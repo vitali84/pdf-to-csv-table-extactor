@@ -210,7 +210,7 @@ def test_schema_unicode_header_fuzzy_dedup_duplicate_cols_and_rfc4180_csv() -> N
         rows=[
             ["Item", "Amount", "Amount", "Amount_2", ""],
             ['Widget "Pro", 10"', "-4,250", "+3.8%", "=SUM(A1:A5)", "Line 1\nLine 2"],
-            ["Tab Attack", "-42.50", "-$4,250", "\t=1+1", "Clean"],
+            ["Tab Attack", "-42.50", "-$4,250", "\t=1+1", "-$A$1"],
         ],
     )
     groups, _ = group_tables([tricky], ExtractionConfig(merge="schema"))
@@ -229,8 +229,9 @@ def test_schema_unicode_header_fuzzy_dedup_duplicate_cols_and_rfc4180_csv() -> N
     assert parsed[1][3] == "'=SUM(A1:A5)"  # formula escaped
     assert parsed[1][4] == "Line 1\nLine 2"  # embedded newline preserved via RFC 4180 quoting
     assert parsed[2][1] == "-42.50"  # negative decimal preserved
-    assert parsed[2][2] == "'-$4,250"  # currency symbol after '-' safely escaped
+    assert parsed[2][2] == "-$4,250"  # negative currency literal preserved in non_numeric mode
     assert parsed[2][3] == "'=1+1"  # leading tab stripped by normalize_table_grid, then escaped
+    assert parsed[2][4] == "'-$A$1"  # cell-reference formula after '-$' safely escaped
 
 
 def test_concurrent_hybrid_ocr_fallback_locks_auto_lang_once_under_barrier(

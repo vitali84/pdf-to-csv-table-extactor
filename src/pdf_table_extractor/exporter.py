@@ -10,14 +10,138 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from pdf_table_extractor.models import ExtractionResult, FormulaGuardMode, TableGroup
+from pdf_table_extractor.models import (
+    VALID_CSV_DELIMITERS,
+    ExtractionResult,
+    FormulaGuardMode,
+    NumberFormatMode,
+    TableGroup,
+)
 
 _UNSAFE_STEM_CHARS_RE = re.compile(r"[^\w.\-]+")
 _FORMULA_TRIGGERS: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
 _FORMULA_TRIGGER_START: tuple[str, ...] = ("=", "+", "-", "@")
 _FORMULA_FIRST_CHARS: frozenset[str] = frozenset("=+-@ \t\r\n")
-_SIGNED_NUMBER_RE = re.compile(r"^[+-](?:\d{1,3}(?:[, ]\d{3})+|\d+)(?:[.,]\d+)?%?\Z")
+_SIGNED_CURR_CHAR = r"[$€£¥₹₪₽₴₩₺]"
+_SIGNED_CURR_CODE = (
+    r"(?:USD|EUR|GBP|CAD|AUD|CHF|ILS|NIS|RUB|UAH|PLN|INR|JPY|KRW|"
+    r"BRL|SEK|NOK|DKK|CZK|HUF|RON|SAR|AED|MXN|SGD|HKD|NZD|ZAR|TRY|TWD|THB|IDR|MYR|PHP|"
+    r'zł|Rs\.?|руб\.?|ש["״]ח|원|円|元)'
+)
+_SIGNED_CURR_SYM = rf"(?:{_SIGNED_CURR_CHAR}|{_SIGNED_CURR_CODE})"
+_SIGNED_NUMBER_CORE = (
+    r"(?:"
+    r"[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?"
+    r"|[0-9]{1,2}(?:,[0-9]{2})+,[0-9]{3}(?:\.[0-9]+)?"
+    r"|[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]+)?"
+    r"|[0-9]{1,3}(?:['’][0-9]{3})+(?:[.,][0-9]+)?"
+    r"|[0-9]{1,3}(?:[ \u00a0\u202f][0-9]{3})+(?:[.,][0-9]+)?"
+    r"|[0-9]+(?:[.,][0-9]+)?(?:[eE][+-]?[0-9]+)?"
+    r")"
+)
+_INLINE_SP = r"[ \u00a0\u202f]"
+# Prefix alpha currency codes require a separating space (e.g. `-JPY 12,500`, `-Rs. 1,23,456.78`)
+# so Excel cell references like `-EUR100` or `-CAD1` stay escaped under CWE-1236.
+_SIGNED_NUMBER_RE = re.compile(
+    rf"^[+-](?:{_INLINE_SP}?{_SIGNED_CURR_CHAR}{_INLINE_SP}?|{_INLINE_SP}?{_SIGNED_CURR_CODE}{_INLINE_SP})?"
+    rf"{_SIGNED_NUMBER_CORE}(?:{_INLINE_SP}?(?:%|{_SIGNED_CURR_SYM}))?\Z",
+    re.IGNORECASE,
+)
 _VALID_FORMULA_GUARDS: tuple[FormulaGuardMode, ...] = ("none", "non_numeric", "strict")
+_VALID_NUMBER_FORMATS: tuple[NumberFormatMode, ...] = ("none", "european")
+_EUR_CURR_TOKEN = _SIGNED_CURR_SYM
+# Exclude ambiguous `[1-9][0-9]*,[0-9]{3}` (e.g. US `$1,250`, `10,000`, `¥12,500`) from `comma_dec`
+# so enabling European normalization never corrupts non-European thousands integers by 1000x.
+# Cap `dot_int` at `{2}` dot groups (millions, e.g. `1.234.567`) so 4-octet IPv4 addresses
+# (`192.168.100.200`) are never misread as numbers.
+_EUR_NUMBER_CORE = (
+    r"(?P<dot_dec>[0-9]{1,3}(?:\.[0-9]{3})+,[0-9]+)"
+    r"|(?P<space_dec>[0-9]{1,3}(?:[ \u00a0\u202f][0-9]{3})+,[0-9]+)"
+    r"|(?P<comma_dec>0,[0-9]+|[0-9]+,[0-9]{1,2}|[0-9]+,[0-9]{4,})"
+    r"|(?P<dot_int>[1-9][0-9]{0,2}(?:\.[0-9]{3}){2})"
+)
+_EUR_EDGE_WS = r"[ \t\r\n\u00a0\u202f]*"
+_EUR_CELL_RE = re.compile(
+    rf"^(?P<lead_ws>{_EUR_EDGE_WS})"
+    rf"(?P<open_paren>\({_INLINE_SP}*)?"
+    rf"(?P<prefix>(?:[+-]{_INLINE_SP}*)?(?:{_EUR_CURR_TOKEN}{_INLINE_SP}*)?(?:[+-]{_INLINE_SP}*)?)"
+    rf"(?:{_EUR_NUMBER_CORE})"
+    rf"(?P<suffix>(?:{_INLINE_SP}*[+-])?(?:{_INLINE_SP}*%)?(?:{_INLINE_SP}*{_EUR_CURR_TOKEN})?(?:{_INLINE_SP}*[+-])?)"
+    rf"(?P<close_paren>{_INLINE_SP}*\))?"
+    rf"(?P<trail_ws>{_EUR_EDGE_WS})\Z",
+    re.IGNORECASE,
+)
+
+
+def _validate_csv_delimiter(delimiter: str) -> None:
+    if delimiter not in VALID_CSV_DELIMITERS:
+        raise ValueError(
+            f"Unsupported csv_delimiter: {delimiter!r}. Expected one of {VALID_CSV_DELIMITERS!r}."
+        )
+
+
+def _validate_number_format(normalize_numbers: str) -> None:
+    if normalize_numbers not in _VALID_NUMBER_FORMATS:
+        raise ValueError(
+            f"Unsupported normalize_numbers: {normalize_numbers!r}. Expected 'none' or 'european'."
+        )
+
+
+def normalize_european_number(value: str) -> str:
+    """Convert unambiguous European-formatted numeric cells to dot-decimal format.
+
+    Examples:
+        - `"1.234,56"` -> `"1234.56"`
+        - `"-45,00"` -> `"-45.00"`
+        - `"1 234,56"` -> `"1234.56"`
+        - `"(320,50)"` -> `"(320.50)"`
+        - `"12.500,00 €"` -> `"12500.00 €"`
+        - `"19,5%"` -> `"19.5%"`
+        - `"1.234.567"` -> `"1234567"`
+
+    Leaves dates (`05.12.2026`), IDs (`ES91-2100`, `FAC-2026.01`), IPv4 addresses,
+    US-formatted numbers (`1,234.56`), and ambiguous single-dot numbers (`1.234`) untouched.
+    """
+    if not value or len(value) > 96:
+        return value
+    if "," not in value and "." not in value:
+        return value
+    match = _EUR_CELL_RE.match(value)
+    if match is None:
+        return value
+    open_p = match.group("open_paren") or ""
+    close_p = match.group("close_paren") or ""
+    # Require balanced accounting parentheses (never match half-parenthesized text).
+    if bool(open_p) != bool(close_p):
+        return value
+    prefix = match.group("prefix") or ""
+    suffix = match.group("suffix") or ""
+    # Reject double signs like "+-1,23", "--1,23", or "-1,23-".
+    if sum(1 for ch in prefix + suffix if ch in "+-") > 1:
+        return value
+
+    dot_dec = match.group("dot_dec")
+    space_dec = match.group("space_dec")
+    comma_dec = match.group("comma_dec")
+    dot_int = match.group("dot_int")
+
+    if dot_dec is not None:
+        normalized_core = dot_dec.replace(".", "").replace(",", ".")
+    elif space_dec is not None:
+        normalized_core = (
+            space_dec.replace(" ", "").replace("\u00a0", "").replace("\u202f", "").replace(",", ".")
+        )
+    elif comma_dec is not None:
+        normalized_core = comma_dec.replace(",", ".")
+    elif dot_int is not None:
+        normalized_core = dot_int.replace(".", "")
+    else:
+        return value
+
+    return (
+        f"{match.group('lead_ws')}{open_p}{prefix}{normalized_core}"
+        f"{match.group('suffix') or ''}{close_p}{match.group('trail_ws')}"
+    )
 
 
 def _validate_formula_guard(formula_guard: str) -> None:
@@ -83,9 +207,17 @@ def _guarded_csv_rows(
     group: TableGroup,
     *,
     formula_guard: FormulaGuardMode = "none",
+    normalize_numbers: NumberFormatMode = "none",
 ) -> list[list[str]]:
     _validate_formula_guard(formula_guard)
+    _validate_number_format(normalize_numbers)
     rows = group.csv_rows()
+    if normalize_numbers == "european":
+        start_idx = 1 if group.schema.has_header and rows else 0
+        normalized: list[list[str]] = [list(rows[0])] if start_idx == 1 else []
+        for row in rows[start_idx:]:
+            normalized.append([normalize_european_number(cell) for cell in row])
+        rows = normalized
     if formula_guard == "none":
         return rows
     return [[_sanitize_csv_cell_unchecked(cell, formula_guard) for cell in row] for row in rows]
@@ -96,20 +228,30 @@ def render_group_csv_text(
     *,
     utf8_bom: bool = False,
     formula_guard: FormulaGuardMode = "none",
+    delimiter: str = ",",
+    normalize_numbers: NumberFormatMode = "none",
 ) -> str:
     """Serialize a TableGroup to an RFC 4180 CSV string."""
     _validate_formula_guard(formula_guard)
+    _validate_csv_delimiter(delimiter)
+    _validate_number_format(normalize_numbers)
     buf = io.StringIO()
     if utf8_bom:
         buf.write("\ufeff")
     writer = csv.writer(
         buf,
-        delimiter=",",
+        delimiter=delimiter,
         quotechar='"',
         quoting=csv.QUOTE_MINIMAL,
         lineterminator="\n",
     )
-    writer.writerows(_guarded_csv_rows(group, formula_guard=formula_guard))
+    writer.writerows(
+        _guarded_csv_rows(
+            group,
+            formula_guard=formula_guard,
+            normalize_numbers=normalize_numbers,
+        )
+    )
     return buf.getvalue()
 
 
@@ -119,21 +261,86 @@ def write_group_csv(
     *,
     utf8_bom: bool = False,
     formula_guard: FormulaGuardMode = "none",
+    delimiter: str = ",",
+    normalize_numbers: NumberFormatMode = "none",
 ) -> Path:
     """Write a TableGroup to a UTF-8 CSV file with consistent LF line endings."""
     _validate_formula_guard(formula_guard)
+    _validate_csv_delimiter(delimiter)
+    _validate_number_format(normalize_numbers)
     path.parent.mkdir(parents=True, exist_ok=True)
     encoding = "utf-8-sig" if utf8_bom else "utf-8"
     with path.open("w", encoding=encoding, newline="") as fh:
         writer = csv.writer(
             fh,
-            delimiter=",",
+            delimiter=delimiter,
             quotechar='"',
             quoting=csv.QUOTE_MINIMAL,
             lineterminator="\n",
         )
-        writer.writerows(_guarded_csv_rows(group, formula_guard=formula_guard))
+        writer.writerows(
+            _guarded_csv_rows(
+                group,
+                formula_guard=formula_guard,
+                normalize_numbers=normalize_numbers,
+            )
+        )
     return path
+
+
+def compute_result_quality(result: ExtractionResult) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Compute OCR confidence quality metrics and row reconciliation counts for `result`."""
+    raw_rows_total = sum(
+        sum(1 for row in tbl.rows if any(c.strip() for c in row)) for tbl in result.raw_tables
+    )
+    merged_data_rows = sum(len(group.rows) for group in result.groups)
+    header_rows_extracted = sum(1 for group in result.groups if group.schema.has_header)
+    deduplicated_header_rows = sum(
+        1 for group in result.groups for src in group.sources if src.header_deduplicated
+    )
+
+    ocr_confs: list[float] = []
+    for group in result.groups:
+        if group.cell_confidences is not None:
+            for conf_row in group.cell_confidences:
+                for val in conf_row:
+                    if val is not None:
+                        ocr_confs.append(val)
+
+    low_confidence_cells = sum(1 for c in ocr_confs if c < 0.75)
+    mean_ocr_confidence = round(sum(ocr_confs) / len(ocr_confs), 4) if ocr_confs else None
+
+    geom_detected_cells = 0
+    geom_populated_cells = 0
+    dropped_empty_rows = 0
+    for tbl in result.raw_tables:
+        if tbl.detected_grid_cells is not None and tbl.ocr_populated_cells is not None:
+            geom_detected_cells += tbl.detected_grid_cells
+            geom_populated_cells += tbl.ocr_populated_cells
+            dropped_empty_rows += tbl.dropped_empty_rows
+    ocr_fill_ratio: float | None = (
+        round(geom_populated_cells / geom_detected_cells, 4) if geom_detected_cells > 0 else None
+    )
+
+    reconciliation: dict[str, Any] = {
+        "raw_tables": len(result.raw_tables),
+        "logical_tables": len(result.groups),
+        "raw_rows_total": raw_rows_total,
+        "header_rows_extracted": header_rows_extracted,
+        "deduplicated_header_rows": deduplicated_header_rows,
+        "merged_data_rows": merged_data_rows,
+        "dropped_empty_rows": dropped_empty_rows,
+    }
+    quality: dict[str, Any] = {
+        "low_confidence_cells": low_confidence_cells,
+        "mean_ocr_confidence": mean_ocr_confidence,
+        "detected_grid_cells": geom_detected_cells if geom_detected_cells > 0 else None,
+        "ocr_populated_cells": geom_populated_cells if geom_detected_cells > 0 else None,
+        "ocr_fill_ratio": ocr_fill_ratio,
+        "dropped_empty_rows": dropped_empty_rows,
+        "rotated_pages": dict(result.rotated_pages),
+    }
+    return quality, reconciliation
 
 
 def build_manifest(
@@ -142,6 +349,7 @@ def build_manifest(
 ) -> dict[str, Any]:
     """Create a JSON-serializable extraction manifest."""
     name_map = csv_filenames or {}
+    quality, reconciliation = compute_result_quality(result)
     payload: dict[str, Any] = {
         "source_pdf": str(result.source_pdf),
         "backend": result.backend,
@@ -153,6 +361,8 @@ def build_manifest(
         "ocr_pages": result.ocr_pages,
         "raw_table_count": len(result.raw_tables),
         "logical_table_count": len(result.groups),
+        "reconciliation": reconciliation,
+        "quality": quality,
         "tables": [
             group.to_dict(csv_filename=name_map.get(group.group_id)) for group in result.groups
         ],
@@ -161,6 +371,8 @@ def build_manifest(
     }
     if result.detected_ocr_lang is not None:
         payload["detected_ocr_lang"] = result.detected_ocr_lang
+    if result.rotated_pages:
+        payload["rotated_pages"] = dict(result.rotated_pages)
     return payload
 
 
@@ -171,10 +383,14 @@ def export_result(
     write_manifest: bool = True,
     utf8_bom: bool = False,
     formula_guard: FormulaGuardMode = "none",
+    delimiter: str = ",",
+    normalize_numbers: NumberFormatMode = "none",
     stem_override: str | None = None,
 ) -> dict[str, Any]:
     """Export all logical table groups in `result` to CSVs + optional manifest.json."""
     _validate_formula_guard(formula_guard)
+    _validate_csv_delimiter(delimiter)
+    _validate_number_format(normalize_numbers)
     output_dir.mkdir(parents=True, exist_ok=True)
     stem = _safe_export_stem(stem_override, result.source_pdf)
     csv_files: list[Path] = []
@@ -183,7 +399,14 @@ def export_result(
     for group in result.groups:
         filename = f"{stem}_{group.slug}.csv"
         dest = output_dir / filename
-        write_group_csv(group, dest, utf8_bom=utf8_bom, formula_guard=formula_guard)
+        write_group_csv(
+            group,
+            dest,
+            utf8_bom=utf8_bom,
+            formula_guard=formula_guard,
+            delimiter=delimiter,
+            normalize_numbers=normalize_numbers,
+        )
         csv_files.append(dest)
         csv_name_map[group.group_id] = filename
 
@@ -209,10 +432,14 @@ def export_result_zip_bytes(
     include_manifest: bool = True,
     utf8_bom: bool = False,
     formula_guard: FormulaGuardMode = "none",
+    delimiter: str = ",",
+    normalize_numbers: NumberFormatMode = "none",
     stem_override: str | None = None,
 ) -> bytes:
     """Create an in-memory ZIP archive containing all CSVs and optional manifest.json."""
     _validate_formula_guard(formula_guard)
+    _validate_csv_delimiter(delimiter)
+    _validate_number_format(normalize_numbers)
     stem = _safe_export_stem(stem_override, result.source_pdf)
     csv_name_map: dict[int, str] = {}
     buf = io.BytesIO()
@@ -221,7 +448,13 @@ def export_result_zip_bytes(
         for group in result.groups:
             filename = f"{stem}_{group.slug}.csv"
             csv_name_map[group.group_id] = filename
-            csv_text = render_group_csv_text(group, utf8_bom=utf8_bom, formula_guard=formula_guard)
+            csv_text = render_group_csv_text(
+                group,
+                utf8_bom=utf8_bom,
+                formula_guard=formula_guard,
+                delimiter=delimiter,
+                normalize_numbers=normalize_numbers,
+            )
             zf.writestr(filename, csv_text.encode("utf-8"))
 
         if include_manifest:
@@ -241,6 +474,8 @@ def export_result_zip(
     include_manifest: bool = True,
     utf8_bom: bool = False,
     formula_guard: FormulaGuardMode = "none",
+    delimiter: str = ",",
+    normalize_numbers: NumberFormatMode = "none",
     stem_override: str | None = None,
 ) -> Path:
     """Write a ZIP archive containing all CSVs and optional manifest.json to disk."""
@@ -251,6 +486,8 @@ def export_result_zip(
             include_manifest=include_manifest,
             utf8_bom=utf8_bom,
             formula_guard=formula_guard,
+            delimiter=delimiter,
+            normalize_numbers=normalize_numbers,
             stem_override=stem_override,
         )
     )

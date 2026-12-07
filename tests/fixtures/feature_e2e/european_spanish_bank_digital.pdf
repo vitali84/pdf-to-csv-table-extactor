@@ -1,0 +1,83 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [5 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 6 0 R >>
+endobj
+6 0 obj
+<< /Length 1990 >>
+stream
+0 0 0 rg 0.25 0.28 0.34 RG 0.8 w
+BT /F2 14 Tf 30.0 724.0 Td (Extracto Bancario - Diciembre 2026) Tj ET
+0.91 0.93 0.96 rg 30.0 672.0 552.0 28.0 re f
+0 0 0 rg
+30.0 700.0 m 582.0 700.0 l S
+BT /F2 9.5 Tf 36.0 681.0 Td (Fecha) Tj ET
+BT /F2 9.5 Tf 118.0 681.0 Td (Concepto) Tj ET
+BT /F2 9.5 Tf 293.0 681.0 Td (Referencia) Tj ET
+BT /F2 9.5 Tf 388.0 681.0 Td (Importe) Tj ET
+BT /F2 9.5 Tf 483.0 681.0 Td (Saldo) Tj ET
+30.0 672.0 m 582.0 672.0 l S
+BT /F1 9.5 Tf 36.0 653.0 Td (05.12.2026) Tj ET
+BT /F1 9.5 Tf 118.0 653.0 Td (Transferencia nomina) Tj ET
+BT /F1 9.5 Tf 293.0 653.0 Td (ES91-2100) Tj ET
+BT /F1 9.5 Tf 388.0 653.0 Td (1.234,56) Tj ET
+BT /F1 9.5 Tf 483.0 653.0 Td (12.500,00 \200) Tj ET
+30.0 644.0 m 582.0 644.0 l S
+BT /F1 9.5 Tf 36.0 625.0 Td (06.12.2026) Tj ET
+BT /F1 9.5 Tf 118.0 625.0 Td (Factura electricidad) Tj ET
+BT /F1 9.5 Tf 293.0 625.0 Td (FAC-2026.01) Tj ET
+BT /F1 9.5 Tf 388.0 625.0 Td (-45,00) Tj ET
+BT /F1 9.5 Tf 483.0 625.0 Td (12.455,00 \200) Tj ET
+30.0 616.0 m 582.0 616.0 l S
+BT /F1 9.5 Tf 36.0 597.0 Td (07.12.2026) Tj ET
+BT /F1 9.5 Tf 118.0 597.0 Td (Alquiler oficina) Tj ET
+BT /F1 9.5 Tf 293.0 597.0 Td (REF-2026.02) Tj ET
+BT /F1 9.5 Tf 388.0 597.0 Td (-1.234,56) Tj ET
+BT /F1 9.5 Tf 483.0 597.0 Td (11.220,44 \200) Tj ET
+30.0 588.0 m 582.0 588.0 l S
+BT /F1 9.5 Tf 36.0 569.0 Td (08.12.2026) Tj ET
+BT /F1 9.5 Tf 118.0 569.0 Td (Ajuste retencion) Tj ET
+BT /F1 9.5 Tf 293.0 569.0 Td (AJ-100) Tj ET
+BT /F1 9.5 Tf 388.0 569.0 Td (\(320,50\)) Tj ET
+BT /F1 9.5 Tf 483.0 569.0 Td (10.899,94 \200) Tj ET
+30.0 560.0 m 582.0 560.0 l S
+BT /F1 9.5 Tf 36.0 541.0 Td (09.12.2026) Tj ET
+BT /F1 9.5 Tf 118.0 541.0 Td (Comision 19,5%) Tj ET
+BT /F1 9.5 Tf 293.0 541.0 Td (COM-99) Tj ET
+BT /F1 9.5 Tf 388.0 541.0 Td (-19,5%) Tj ET
+BT /F1 9.5 Tf 483.0 541.0 Td (1.234.567) Tj ET
+30.0 532.0 m 582.0 532.0 l S
+30.0 700.0 m 30.0 532.0 l S
+112.0 700.0 m 112.0 532.0 l S
+287.0 700.0 m 287.0 532.0 l S
+382.0 700.0 m 382.0 532.0 l S
+477.0 700.0 m 477.0 532.0 l S
+582.0 700.0 m 582.0 532.0 l S
+
+endstream
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000212 00000 n 
+0000000314 00000 n 
+0000000450 00000 n 
+trailer
+<< /Size 7 /Root 1 0 R >>
+startxref
+2492
+%%EOF

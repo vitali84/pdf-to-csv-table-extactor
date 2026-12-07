@@ -23,20 +23,26 @@ _MAX_CLASSIFY_LEN = 128
 _NUMBER_PART = (
     r"(?:"
     r"\d{1,3}(?:,\d{3})+(?:\.\d+)?"
+    r"|\d{1,2}(?:,\d{2})+,\d{3}(?:\.\d+)?"
     r"|\d{1,3}(?:\.\d{3})+(?:,\d+)?"
-    r"|\d{1,3}(?: \d{3})+(?:[.,]\d+)?"
-    r"|\d+(?:[.,]\d+)?"
+    r"|\d{1,3}(?:['’]\d{3})+(?:[.,]\d+)?"
+    r"|\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:[.,]\d+)?"
+    r"|\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?"
     r")"
 )
-_CURR_SYM = r"(?:[$€£¥₹₪₽₴₩₺]|USD|EUR|GBP|CAD|AUD|CHF|ILS|NIS|RUB|UAH|PLN|zł)"
+_CURR_SYM = (
+    r"(?:[$€£¥₹₪₽₴₩₺]|USD|EUR|GBP|CAD|AUD|CHF|ILS|NIS|RUB|UAH|PLN|INR|JPY|KRW|BRL|"
+    r"SEK|NOK|DKK|CZK|HUF|RON|SAR|AED|MXN|SGD|HKD|NZD|ZAR|TRY|TWD|THB|IDR|MYR|PHP|"
+    r'zł|Rs\.?|руб\.?|ש["״]ח|원|円|元)'
+)
 # Linear-time patterns (inputs are whitespace-collapsed to single ASCII spaces first,
 # eliminating adjacent `\s*` backtracking).
 _CURRENCY_RE = re.compile(
-    rf"^(?:[\(\-\+] ?)?{_CURR_SYM} ?(?:[\-\+] ?)?{_NUMBER_PART} ?\)?$"
-    rf"|^(?:[\(\-\+] ?)?{_NUMBER_PART} ?{_CURR_SYM} ?\)?$",
+    rf"^(?:[\(\-\+] ?)?{_CURR_SYM} ?(?:[\-\+] ?)?{_NUMBER_PART}(?: ?[\-\+])? ?\)?$"
+    rf"|^(?:[\(\-\+] ?)?{_NUMBER_PART}(?: ?[\-\+])? ?{_CURR_SYM}(?: ?[\-\+])? ?\)?$",
     re.IGNORECASE,
 )
-_NUMERIC_RE = re.compile(rf"^(?:[\(\-\+#] ?)?{_NUMBER_PART}%? ?\)?$")
+_NUMERIC_RE = re.compile(rf"^(?:[\(\-\+#] ?)?{_NUMBER_PART}%?(?: ?[\-\+])? ?\)?$")
 _DATE_RE = re.compile(
     r"^(?:"
     r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
@@ -130,6 +136,15 @@ _HEADER_KEYWORDS: frozenset[str] = frozenset(
 )
 
 
+_SCI_EXP_SIGN_RE = re.compile(r"[eE][+-][0-9]+")
+
+
+def _has_multiple_non_exp_signs(text: str) -> bool:
+    """Return True when `text` has >1 `+`/`-` sign outside a scientific-notation exponent."""
+    stripped_exp = _SCI_EXP_SIGN_RE.sub("", text, count=1)
+    return (stripped_exp.count("+") + stripped_exp.count("-")) > 1
+
+
 def classify_cell(value: str) -> ColumnType:
     """Classify a single cell string into a coarse semantic type (linear-time)."""
     stripped = value.strip()
@@ -140,10 +155,11 @@ def classify_cell(value: str) -> ColumnType:
     text = _WS_RUN_RE.sub(" ", stripped)
     if _DATE_RE.match(text):
         return "date"
-    if _CURRENCY_RE.match(text):
-        return "currency"
-    if _NUMERIC_RE.match(text):
-        return "numeric"
+    if not _has_multiple_non_exp_signs(text):
+        if _CURRENCY_RE.match(text):
+            return "currency"
+        if _NUMERIC_RE.match(text):
+            return "numeric"
     return "text"
 
 
@@ -213,14 +229,15 @@ def infer_column_types(rows: list[list[str]], num_cols: int) -> tuple[ColumnType
     return _counts_to_column_types(_count_column_types(rows, num_cols))
 
 
-def normalize_table_grid(
+def _normalize_table_grid_with_confs(
     table: ExtractedTable,
 ) -> tuple[
     list[list[str]],
     tuple[tuple[float, float], ...] | None,
     list[tuple[int, int, int]],
+    list[list[float | None]] | None,
 ]:
-    """Rectify ragged rows, remove empty rows, prune empty ghost edge columns, and remap merges."""
+    """Rectify ragged rows, drop empty rows/ghost edges, remap merges, and align confidences."""
     orig_merges_by_row: dict[int, list[tuple[int, int]]] = {}
     for mr, c1, c2 in table.horizontal_merges or ():
         orig_merges_by_row.setdefault(mr, []).append((c1, c2))
@@ -229,10 +246,18 @@ def normalize_table_grid(
         (r_idx, row) for r_idx, row in enumerate(table.rows) if any(c.strip() for c in row)
     ]
     if not kept_rows:
-        return [], None, []
+        return [], None, [], None
 
     width = max(len(r) for _, r in kept_rows)
     rows = [[r[i].strip() if i < len(r) else "" for i in range(width)] for _, r in kept_rows]
+    orig_confs = table.cell_confidences
+    aligned_confs: list[list[float | None]] | None = None
+    if orig_confs is not None:
+        aligned_confs = []
+        for orig_r, _ in kept_rows:
+            src_c = orig_confs[orig_r] if orig_r < len(orig_confs) else []
+            aligned_confs.append([src_c[i] if i < len(src_c) else None for i in range(width)])
+
     remapped_merges: list[tuple[int, int, int]] = []
     for new_r, (orig_r, _) in enumerate(kept_rows):
         for c1, c2 in orig_merges_by_row.get(orig_r, ()):
@@ -262,10 +287,15 @@ def normalize_table_grid(
             keep_indices.append(col_idx)
 
     if not keep_indices:
-        return [], None, []
+        return [], None, [], None
 
     col_remap = {old_c: new_c for new_c, old_c in enumerate(keep_indices)}
     pruned_rows = [[row[i] for i in keep_indices] for row in rows]
+    pruned_confs = (
+        [[crow[i] for i in keep_indices] for crow in aligned_confs]
+        if aligned_confs is not None
+        else None
+    )
     pruned_spans = tuple(x_spans[i] for i in keep_indices) if x_spans is not None else None
 
     pruned_merges: list[tuple[int, int, int]] = []
@@ -274,7 +304,19 @@ def normalize_table_grid(
         if len(mapped) >= 2:
             pruned_merges.append((mr, min(mapped), max(mapped) + 1))
 
-    return pruned_rows, pruned_spans, pruned_merges
+    return pruned_rows, pruned_spans, pruned_merges, pruned_confs
+
+
+def normalize_table_grid(
+    table: ExtractedTable,
+) -> tuple[
+    list[list[str]],
+    tuple[tuple[float, float], ...] | None,
+    list[tuple[int, int, int]],
+]:
+    """Rectify ragged rows, remove empty rows, prune empty ghost edge columns, and remap merges."""
+    rows, spans, merges, _ = _normalize_table_grid_with_confs(table)
+    return rows, spans, merges
 
 
 def _row_has_data_values(
@@ -634,19 +676,21 @@ def relative_column_x_iou(
     return column_x_iou(rel_a, rel_b)
 
 
-def _strip_repeated_interior_headers(
+def _strip_repeated_interior_headers_with_confs(
     rows: list[list[str]],
+    confs: list[list[float | None]] | None,
     norm_headers: tuple[str, ...],
     config: ExtractionConfig,
-) -> tuple[list[list[str]], bool]:
-    """Remove any interior rows that repeat the table's column header."""
+) -> tuple[list[list[str]], list[list[float | None]] | None, bool]:
+    """Remove interior repeated header rows while keeping optional cell confidences aligned."""
     if not config.deduplicate_headers or not norm_headers or not rows:
-        return rows, False
+        return rows, confs, False
     kept: list[list[str]] = []
+    kept_confs: list[list[float | None]] | None = [] if confs is not None else None
     removed_any = False
     mean_thr = config.header_similarity
     min_col_thr = config.min_column_similarity
-    for row in rows:
+    for idx, row in enumerate(rows):
         if _raw_row_matches_headers(
             norm_headers,
             row,
@@ -656,7 +700,44 @@ def _strip_repeated_interior_headers(
             removed_any = True
             continue
         kept.append(row)
+        if kept_confs is not None and confs is not None:
+            kept_confs.append(confs[idx])
+    return kept, kept_confs, removed_any
+
+
+def _strip_repeated_interior_headers(
+    rows: list[list[str]],
+    norm_headers: tuple[str, ...],
+    config: ExtractionConfig,
+) -> tuple[list[list[str]], bool]:
+    """Remove any interior rows that repeat the table's column header."""
+    kept, _, removed_any = _strip_repeated_interior_headers_with_confs(
+        rows, None, norm_headers, config
+    )
     return kept, removed_any
+
+
+def _extend_group_rows_and_confs(
+    group: TableGroup,
+    new_rows: list[list[str]],
+    new_confs: list[list[float | None]] | None,
+) -> None:
+    """Append `new_rows` and aligned optional `new_confs` to `group` cleanly."""
+    num_cols = group.schema.num_columns
+    existing_len = len(group.rows)
+    group.rows.extend(list(r) for r in new_rows)
+    if group.cell_confidences is None and new_confs is None:
+        return
+    if group.cell_confidences is None:
+        group.cell_confidences = [[None] * num_cols for _ in range(existing_len)]
+    if new_confs is None:
+        group.cell_confidences.extend([[None] * num_cols for _ in range(len(new_rows))])
+    else:
+        for crow in new_confs:
+            padded = list(crow[:num_cols])
+            if len(padded) < num_cols:
+                padded.extend([None] * (num_cols - len(padded)))
+            group.cell_confidences.append(padded)
 
 
 def _column_types_compatible(
@@ -878,14 +959,16 @@ class _IncrementalTableGrouper:
         self.table_to_group: dict[tuple[int, int, int], int] = {}
 
     def add_table(self, table: ExtractedTable) -> int | None:
-        raw_rows, x_spans, raw_merges = normalize_table_grid(table)
+        raw_rows, x_spans, raw_merges, raw_confs = _normalize_table_grid_with_confs(table)
         if not raw_rows:
             return None
 
         stripped_rows, stripped_merges, table_title = strip_title_banner_rows(
             raw_rows, raw_merges, table.title
         )
-        banner_stripped = len(stripped_rows) < len(raw_rows)
+        banner_drop = len(raw_rows) - len(stripped_rows)
+        banner_stripped = banner_drop > 0
+        stripped_confs = raw_confs[banner_drop:] if raw_confs is not None else None
         num_cols = len(stripped_rows[0])
 
         # Tally body column types once per table so flatten_stacked_headers, score_header,
@@ -925,6 +1008,14 @@ class _IncrementalTableGrouper:
                 body_types_for_score = _counts_to_column_types(body_counts)
                 first_row_types = None
 
+        row_confs: list[list[float | None]] | None
+        if stripped_confs is None:
+            row_confs = None
+        elif stacked_header:
+            row_confs = [[None] * num_cols, *stripped_confs[2:]]
+        else:
+            row_confs = stripped_confs
+
         key = (table.page_number, table.image_index, table.table_index_on_page)
         assessment = score_header(
             rows,
@@ -946,17 +1037,19 @@ class _IncrementalTableGrouper:
             if repeated_match is not None:
                 matched_header_group, header_row_count = repeated_match
                 if self.config.deduplicate_headers:
-                    data_rows, _ = _strip_repeated_interior_headers(
+                    data_rows, data_confs, _ = _strip_repeated_interior_headers_with_confs(
                         rows[header_row_count:],
+                        row_confs[header_row_count:] if row_confs is not None else None,
                         matched_header_group.schema.normalized_headers,
                         self.config,
                     )
                     header_dedup = True
                 else:
                     data_rows = rows
+                    data_confs = row_confs
                     header_dedup = False
 
-                matched_header_group.rows.extend(list(r) for r in data_rows)
+                _extend_group_rows_and_confs(matched_header_group, data_rows, data_confs)
                 matched_header_group.sources.append(
                     TableSourceRef(
                         page_number=table.page_number,
@@ -1001,15 +1094,20 @@ class _IncrementalTableGrouper:
                 if cont_group is not None:
                     # Preserve leading 1-cell section divider rows on headerless continuations
                     # instead of discarding them as page-level title banners.
-                    cont_rows = raw_rows if (banner_stripped and not stacked_header) else rows
+                    use_raw_for_cont = banner_stripped and not stacked_header
+                    cont_rows = raw_rows if use_raw_for_cont else rows
+                    cont_confs = raw_confs if use_raw_for_cont else row_confs
                     interior_dedup = False
                     if cont_group.schema.has_header:
-                        cont_rows, interior_dedup = _strip_repeated_interior_headers(
-                            cont_rows,
-                            cont_group.schema.normalized_headers,
-                            self.config,
+                        cont_rows, cont_confs, interior_dedup = (
+                            _strip_repeated_interior_headers_with_confs(
+                                cont_rows,
+                                cont_confs,
+                                cont_group.schema.normalized_headers,
+                                self.config,
+                            )
                         )
-                    cont_group.rows.extend(list(r) for r in cont_rows)
+                    _extend_group_rows_and_confs(cont_group, cont_rows, cont_confs)
                     cont_group.sources.append(
                         TableSourceRef(
                             page_number=table.page_number,
@@ -1048,10 +1146,13 @@ class _IncrementalTableGrouper:
         )
         slug = make_table_slug(group_id, schema, self.used_slugs)
         raw_body = rows[1:] if has_header else rows
+        raw_body_confs = (
+            (row_confs[1:] if has_header else row_confs) if row_confs is not None else None
+        )
         interior_dedup = False
         if has_header:
-            raw_body, interior_dedup = _strip_repeated_interior_headers(
-                raw_body, schema.normalized_headers, self.config
+            raw_body, raw_body_confs, interior_dedup = _strip_repeated_interior_headers_with_confs(
+                raw_body, raw_body_confs, schema.normalized_headers, self.config
             )
         group = TableGroup(
             group_id=group_id,
@@ -1069,6 +1170,9 @@ class _IncrementalTableGrouper:
                     image_index=table.image_index,
                 )
             ],
+            cell_confidences=(
+                [list(c) for c in raw_body_confs] if raw_body_confs is not None else None
+            ),
         )
         self.groups.append(group)
         self.groups_by_id[group_id] = group
@@ -1127,6 +1231,7 @@ def _group_all(
         tuple[
             ExtractedTable,
             list[list[str]],
+            list[list[float | None]] | None,
             tuple[tuple[float, float], ...] | None,
             bool,
             str | None,
@@ -1134,20 +1239,25 @@ def _group_all(
     ] = []
 
     for table in ordered:
-        rows, x_spans, merges = normalize_table_grid(table)
+        rows, x_spans, merges, raw_confs = _normalize_table_grid_with_confs(table)
         if rows:
+            pre_len = len(rows)
             rows, merges, table_title = strip_title_banner_rows(rows, merges, table.title)
+            drop = pre_len - len(rows)
+            confs = raw_confs[drop:] if raw_confs is not None else None
             rows, stacked_header = flatten_stacked_headers(rows, merges)
-            normalized_items.append((table, rows, x_spans, stacked_header, table_title))
+            if confs is not None and stacked_header:
+                confs = [[None] * len(rows[0]), *confs[2:]]
+            normalized_items.append((table, rows, confs, x_spans, stacked_header, table_title))
 
     if not normalized_items:
         return [], table_to_group
 
-    _, first_rows, first_spans, first_stacked, first_title = normalized_items[0]
+    _, first_rows, _, first_spans, first_stacked, first_title = normalized_items[0]
     first_has_header = first_stacked or detect_header(first_rows)
     first_schema = _make_schema(first_rows, first_spans, first_has_header, title=first_title)
 
-    max_cols = max(len(rows[0]) for _, rows, _, _, _ in normalized_items)
+    max_cols = max(len(rows[0]) for _, rows, _, _, _, _ in normalized_items)
     padded_headers = list(first_schema.headers) + [
         f"col_{i + 1}" for i in range(len(first_schema.headers), max_cols)
     ]
@@ -1166,14 +1276,19 @@ def _group_all(
     slug = make_table_slug(1, merged_schema, used_slugs)
     group = TableGroup(group_id=1, slug=slug, schema=merged_schema)
 
-    for idx, (table, rows, _, _, _) in enumerate(normalized_items):
+    for idx, (table, rows, row_confs, _, _, _) in enumerate(normalized_items):
         key = (table.page_number, table.image_index, table.table_index_on_page)
         dedup = False
         if idx == 0:
             body = rows[1:] if first_has_header else rows
+            body_confs = (
+                (row_confs[1:] if first_has_header else row_confs)
+                if row_confs is not None
+                else None
+            )
             if first_has_header:
-                body, dedup = _strip_repeated_interior_headers(
-                    body, first_schema.normalized_headers, config
+                body, body_confs, dedup = _strip_repeated_interior_headers_with_confs(
+                    body, body_confs, first_schema.normalized_headers, config
                 )
             reason = "initial"
         else:
@@ -1185,24 +1300,29 @@ def _group_all(
                 min_col_threshold=config.min_column_similarity,
             ):
                 if config.deduplicate_headers:
-                    body, _ = _strip_repeated_interior_headers(
-                        rows[1:], first_schema.normalized_headers, config
+                    body, body_confs, _ = _strip_repeated_interior_headers_with_confs(
+                        rows[1:],
+                        row_confs[1:] if row_confs is not None else None,
+                        first_schema.normalized_headers,
+                        config,
                     )
                     dedup = True
                 else:
                     body = rows
+                    body_confs = row_confs
                     dedup = False
                 reason = "header_match"
             else:
                 body = rows
+                body_confs = row_confs
                 if first_has_header:
-                    body, dedup = _strip_repeated_interior_headers(
-                        body, first_schema.normalized_headers, config
+                    body, body_confs, dedup = _strip_repeated_interior_headers_with_confs(
+                        body, body_confs, first_schema.normalized_headers, config
                     )
                 reason = "forced_all"
 
         padded_body = [r + [""] * (max_cols - len(r)) for r in body]
-        group.rows.extend(padded_body)
+        _extend_group_rows_and_confs(group, padded_body, body_confs)
         group.sources.append(
             TableSourceRef(
                 page_number=table.page_number,

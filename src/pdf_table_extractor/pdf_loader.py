@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
@@ -154,6 +155,29 @@ def _to_opaque_rgb(img: Image.Image) -> Image.Image:
     return img.convert("RGB")
 
 
+def _downscale_if_oversized(img: Image.Image, max_image_dimension: int | None) -> Image.Image:
+    """Proportionally downscale oversized raw raster images to cap their longest side."""
+    if max_image_dimension is None or max_image_dimension <= 0:
+        return img
+    w, h = img.size
+    longest = max(w, h)
+    if longest <= max_image_dimension:
+        return img
+    scale = max_image_dimension / float(longest)
+    new_w = max(1, round(w * scale))
+    new_h = max(1, round(h * scale))
+    # OpenCV INTER_AREA is ~3x faster than Pillow LANCZOS on 12-48MP photos and avoids aliasing.
+    resized = cv2.resize(np.asarray(img), (new_w, new_h), interpolation=cv2.INTER_AREA)
+    return Image.fromarray(resized)
+
+
+def _owned_opaque_rgb(img: Image.Image, max_image_dimension: int | None) -> Image.Image:
+    """Convert to detached opaque RGB, downscaling oversized frames before copying."""
+    raw = _to_opaque_rgb(ImageOps.exif_transpose(img))
+    scaled = _downscale_if_oversized(raw, max_image_dimension)
+    return scaled if scaled is not img else raw.copy()
+
+
 def _bitmap_to_owned_rgb(bitmap: pdfium.PdfBitmap) -> Image.Image:
     """Extract an independent opaque RGB PIL image from a PDFium bitmap with minimal copies."""
     raw_pil: Image.Image = bitmap.to_pil()
@@ -195,6 +219,7 @@ def _open_image_frames(
     max_page_pixels: int | None = DEFAULT_MAX_PAGE_PIXELS,
     accumulated_pixels: int = 0,
     max_total_pixels: int | None = None,
+    max_image_dimension: int | None = None,
 ) -> list[tuple[int, Image.Image]]:
     """Load opaque RGB frame(s) from an image path, raw bytes, or PIL Image (handles EXIF & TIFF).
 
@@ -212,7 +237,8 @@ def _open_image_frames(
             accumulated_pixels=accumulated_pixels,
             max_total_pixels=max_total_pixels,
         )
-        return [(0, _to_opaque_rgb(ImageOps.exif_transpose(source)).copy())]
+        rgb = _owned_opaque_rgb(source, max_image_dimension)
+        return [(0, rgb)]
 
     try:
         cm = (
@@ -246,7 +272,7 @@ def _open_image_frames(
                         accumulated_pixels=acc_pixels,
                         max_total_pixels=max_total_pixels,
                     )
-                    rgb = _to_opaque_rgb(ImageOps.exif_transpose(im)).copy()
+                    rgb = _owned_opaque_rgb(im, max_image_dimension)
                     frames.append((idx, rgb))
             else:
                 for idx, frame in enumerate(ImageSequence.Iterator(im)):
@@ -260,8 +286,8 @@ def _open_image_frames(
                         accumulated_pixels=acc_pixels,
                         max_total_pixels=max_total_pixels,
                     )
-                    # Copy pixels before closing the underlying file handle.
-                    rgb = _to_opaque_rgb(ImageOps.exif_transpose(frame)).copy()
+                    # Detach pixels before closing the underlying file handle.
+                    rgb = _owned_opaque_rgb(frame, max_image_dimension)
                     frames.append((idx, rgb))
     except (UnidentifiedImageError, Image.DecompressionBombError, OSError, SyntaxError) as exc:
         label = "<bytes>" if isinstance(source, (bytes, bytearray)) else str(source)
@@ -754,6 +780,7 @@ def _extract_embedded_images(
     max_page_pixels: int | None = DEFAULT_MAX_PAGE_PIXELS,
     accumulated_pixels: int = 0,
     max_total_pixels: int | None = None,
+    max_image_dimension: int | None = None,
 ) -> tuple[list[PageImage], int]:
     """Extract substantial embedded raster images from a PDF page via PDFium page objects."""
     with _PDFIUM_LOCK:
@@ -763,6 +790,7 @@ def _extract_embedded_images(
             max_page_pixels=max_page_pixels,
             accumulated_pixels=accumulated_pixels,
             max_total_pixels=max_total_pixels,
+            max_image_dimension=max_image_dimension,
         )
 
 
@@ -773,6 +801,7 @@ def _extract_embedded_images_locked(
     max_page_pixels: int | None = DEFAULT_MAX_PAGE_PIXELS,
     accumulated_pixels: int = 0,
     max_total_pixels: int | None = None,
+    max_image_dimension: int | None = None,
 ) -> tuple[list[PageImage], int]:
     extracted: list[PageImage] = []
     small_fallback: list[PageImage] = []
@@ -807,7 +836,7 @@ def _extract_embedded_images_locked(
             except Exception:
                 bitmap = obj.get_bitmap(render=False)
             # Copy pixels into an independent PIL buffer before releasing the PDFium bitmap.
-            pil_image = _bitmap_to_owned_rgb(bitmap)
+            pil_image = _downscale_if_oversized(_bitmap_to_owned_rgb(bitmap), max_image_dimension)
         except Exception:
             continue
         finally:
@@ -1122,6 +1151,7 @@ def _open_pdf_pages(
     max_page_pixels: int | None = DEFAULT_MAX_PAGE_PIXELS,
     accumulated_pixels: int = 0,
     max_total_pixels: int | None = None,
+    max_image_dimension: int | None = None,
     skip_ocr_estimate: bool = False,
     digital_fast_path: bool = False,
 ) -> tuple[Iterator[PageImage], int, int, int, list[str], Callable[[], None]]:
@@ -1214,6 +1244,7 @@ def _open_pdf_pages(
                                 max_page_pixels=max_page_pixels,
                                 accumulated_pixels=acc_pixels,
                                 max_total_pixels=max_total_pixels,
+                                max_image_dimension=max_image_dimension,
                             )
                             fallback_page_img: PageImage | None = None
                             if not embedded and fallback_render:
@@ -1262,6 +1293,7 @@ def load_pdf_pages(
     max_pages: int | None = None,
     max_page_pixels: int | None = DEFAULT_MAX_PAGE_PIXELS,
     max_total_pixels: int | None = None,
+    max_image_dimension: int | None = None,
 ) -> tuple[list[PageImage], int, list[str]]:
     """Load raster images from a PDF file path or raw in-memory PDF bytes.
 
@@ -1278,6 +1310,7 @@ def load_pdf_pages(
         max_pages=max_pages,
         max_page_pixels=max_page_pixels,
         max_total_pixels=max_total_pixels,
+        max_image_dimension=max_image_dimension,
     )
     try:
         return list(page_iter), total_pages, warnings
@@ -1296,6 +1329,7 @@ def _open_image_source_pages(
     max_page_pixels: int | None = DEFAULT_MAX_PAGE_PIXELS,
     accumulated_pixels: int = 0,
     max_total_pixels: int | None = None,
+    max_image_dimension: int | None = None,
 ) -> tuple[Iterator[PageImage], int, int, list[str], Callable[[], None] | None]:
     """Stream only the requested `--pages` frames from an image path, bytes, or PIL Image."""
     if isinstance(source, Image.Image):
@@ -1318,7 +1352,7 @@ def _open_image_source_pages(
                 accumulated_pixels=accumulated_pixels,
                 max_total_pixels=max_total_pixels,
             )
-            rgb = _to_opaque_rgb(ImageOps.exif_transpose(source)).copy()
+            rgb = _owned_opaque_rgb(source, max_image_dimension)
             yield PageImage(
                 page_number=1,
                 image_index=0,
@@ -1386,7 +1420,7 @@ def _open_image_source_pages(
                         accumulated_pixels=acc_pixels,
                         max_total_pixels=max_total_pixels,
                     )
-                    rgb = _to_opaque_rgb(ImageOps.exif_transpose(cm)).copy()
+                    rgb = _owned_opaque_rgb(cm, max_image_dimension)
                 except ValueError:
                     raise
                 except (
@@ -1477,6 +1511,7 @@ def _open_input_pages(
     max_page_pixels: int | None = DEFAULT_MAX_PAGE_PIXELS,
     accumulated_pixels: int = 0,
     max_total_pixels: int | None = None,
+    max_image_dimension: int | None = None,
     skip_pdf_ocr_estimate: bool = False,
     digital_fast_path: bool = False,
 ) -> OpenedInputPages:
@@ -1489,6 +1524,7 @@ def _open_input_pages(
             max_page_pixels=max_page_pixels,
             accumulated_pixels=accumulated_pixels,
             max_total_pixels=max_total_pixels,
+            max_image_dimension=max_image_dimension,
         )
         return OpenedInputPages(
             total_pages=total,
@@ -1514,6 +1550,7 @@ def _open_input_pages(
                 max_page_pixels=max_page_pixels,
                 accumulated_pixels=accumulated_pixels,
                 max_total_pixels=max_total_pixels,
+                max_image_dimension=max_image_dimension,
                 skip_ocr_estimate=skip_pdf_ocr_estimate,
                 digital_fast_path=digital_fast_path,
             )
@@ -1533,6 +1570,7 @@ def _open_input_pages(
             max_page_pixels=max_page_pixels,
             accumulated_pixels=accumulated_pixels,
             max_total_pixels=max_total_pixels,
+            max_image_dimension=max_image_dimension,
         )
         return OpenedInputPages(
             total_pages=total,
@@ -1586,6 +1624,7 @@ def _open_input_pages(
                                 max_page_pixels=max_page_pixels,
                                 accumulated_pixels=acc_pixels,
                                 max_total_pixels=max_total_pixels,
+                                max_image_dimension=max_image_dimension,
                             )
                             try:
                                 for frame_page in sub_iter:
@@ -1611,6 +1650,7 @@ def _open_input_pages(
                                 max_page_pixels=max_page_pixels,
                                 accumulated_pixels=acc_pixels,
                                 max_total_pixels=max_total_pixels,
+                                max_image_dimension=max_image_dimension,
                             ):
                                 acc_pixels += rgb.width * rgb.height
                                 yield PageImage(
@@ -1644,6 +1684,7 @@ def _open_input_pages(
                 max_page_pixels=max_page_pixels,
                 accumulated_pixels=accumulated_pixels,
                 max_total_pixels=max_total_pixels,
+                max_image_dimension=max_image_dimension,
                 skip_ocr_estimate=skip_pdf_ocr_estimate,
                 digital_fast_path=digital_fast_path,
             )
@@ -1664,6 +1705,7 @@ def _open_input_pages(
             max_page_pixels=max_page_pixels,
             accumulated_pixels=accumulated_pixels,
             max_total_pixels=max_total_pixels,
+            max_image_dimension=max_image_dimension,
         )
         return OpenedInputPages(
             total_pages=total,
@@ -1745,6 +1787,7 @@ def _open_input_pages(
                         max_page_pixels=max_page_pixels,
                         accumulated_pixels=acc_pixels,
                         max_total_pixels=max_total_pixels,
+                        max_image_dimension=max_image_dimension,
                         skip_pdf_ocr_estimate=True,
                         digital_fast_path=digital_fast_path,
                     )
@@ -1760,6 +1803,7 @@ def _open_input_pages(
                                 height=sp.height,
                                 source_mode=sp.source_mode,
                                 skew_angle=sp.skew_angle,
+                                rotation_angle=sp.rotation_angle,
                                 native_tokens=sp.native_tokens,
                                 has_native_text=sp.has_native_text,
                                 has_raster_scan=sp.has_raster_scan,
@@ -1798,6 +1842,7 @@ def open_input_pages(
     max_pages: int | None = None,
     max_page_pixels: int | None = DEFAULT_MAX_PAGE_PIXELS,
     max_total_pixels: int | None = None,
+    max_image_dimension: int | None = None,
     digital_fast_path: bool = False,
 ) -> OpenedInputPages:
     """Open any supported input and stream one `PageImage` at a time.
@@ -1821,6 +1866,7 @@ def open_input_pages(
         max_page_pixels=max_page_pixels,
         accumulated_pixels=0,
         max_total_pixels=max_total_pixels,
+        max_image_dimension=max_image_dimension,
         digital_fast_path=digital_fast_path,
     )
 
@@ -1836,6 +1882,7 @@ def load_input_pages(
     max_pages: int | None = None,
     max_page_pixels: int | None = DEFAULT_MAX_PAGE_PIXELS,
     max_total_pixels: int | None = None,
+    max_image_dimension: int | None = None,
 ) -> tuple[list[PageImage], int, list[str], Path]:
     """Load pages uniformly from a PDF, image, folder of images, or sequence of inputs.
 
@@ -1852,6 +1899,7 @@ def load_input_pages(
         max_pages=max_pages,
         max_page_pixels=max_page_pixels,
         max_total_pixels=max_total_pixels,
+        max_image_dimension=max_image_dimension,
     ) as opened:
         loaded_pages = list(opened.pages)
     return loaded_pages, opened.total_pages, opened.warnings, opened.source_path

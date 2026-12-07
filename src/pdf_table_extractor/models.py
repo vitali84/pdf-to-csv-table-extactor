@@ -21,7 +21,9 @@ DeviceMode = Literal["auto", "cpu", "cuda", "rocm"]
 ColumnType = Literal["empty", "numeric", "currency", "date", "text", "mixed"]
 MatchReason = Literal["initial", "header_match", "continuation", "forced_all"]
 FormulaGuardMode = Literal["none", "non_numeric", "strict"]
+NumberFormatMode = Literal["none", "european"]
 DebugImageFormat = Literal["png", "jpeg"]
+VALID_CSV_DELIMITERS: tuple[str, ...] = (",", ";", "\t", "|")
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +124,7 @@ class PageImage:
     height: int
     source_mode: PageSourceMode
     skew_angle: float = 0.0
+    rotation_angle: int = 0
     native_tokens: tuple[OcrToken, ...] | None = None
     has_native_text: bool = False
     has_raster_scan: bool = False
@@ -143,8 +146,13 @@ class ExtractedTable:
     horizontal_merges: list[tuple[int, int, int]] | None = None
     backend: str = "opencv"
     confidence: float | None = None
+    cell_confidences: list[list[float | None]] | None = None
     title: str | None = None
     image_index: int = 0
+    detected_grid_rows: int | None = None
+    detected_grid_cells: int | None = None
+    ocr_populated_cells: int | None = None
+    dropped_empty_rows: int = 0
 
     @property
     def num_rows(self) -> int:
@@ -244,6 +252,7 @@ class TableGroup:
     schema: TableSchema
     rows: list[list[str]] = field(default_factory=list)
     sources: list[TableSourceRef] = field(default_factory=list)
+    cell_confidences: list[list[float | None]] | None = None
 
     @property
     def headers(self) -> tuple[str, ...]:
@@ -301,11 +310,19 @@ class TableGroup:
         *,
         utf8_bom: bool = False,
         formula_guard: FormulaGuardMode = "none",
+        delimiter: str = ",",
+        normalize_numbers: NumberFormatMode = "none",
     ) -> str:
         """Serialize this logical table group to an in-memory RFC 4180 CSV string."""
         from pdf_table_extractor.exporter import render_group_csv_text
 
-        return render_group_csv_text(self, utf8_bom=utf8_bom, formula_guard=formula_guard)
+        return render_group_csv_text(
+            self,
+            utf8_bom=utf8_bom,
+            formula_guard=formula_guard,
+            delimiter=delimiter,
+            normalize_numbers=normalize_numbers,
+        )
 
     def to_json(self, *, indent: int | None = None) -> str:
         """Serialize table records as a UTF-8 JSON array of objects."""
@@ -364,11 +381,20 @@ class TableGroup:
         *,
         utf8_bom: bool = False,
         formula_guard: FormulaGuardMode = "none",
+        delimiter: str = ",",
+        normalize_numbers: NumberFormatMode = "none",
     ) -> Path:
         """Write this logical table group to a CSV file."""
         from pdf_table_extractor.exporter import write_group_csv
 
-        return write_group_csv(self, Path(path), utf8_bom=utf8_bom, formula_guard=formula_guard)
+        return write_group_csv(
+            self,
+            Path(path),
+            utf8_bom=utf8_bom,
+            formula_guard=formula_guard,
+            delimiter=delimiter,
+            normalize_numbers=normalize_numbers,
+        )
 
     def to_dict(self, csv_filename: str | None = None) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -380,6 +406,11 @@ class TableGroup:
             "pages": self.page_numbers,
             "sources": [src.to_dict() for src in self.sources],
         }
+        if self.cell_confidences is not None:
+            flat_confs = [c for row in self.cell_confidences for c in row if c is not None]
+            if flat_confs:
+                data["mean_ocr_confidence"] = round(sum(flat_confs) / len(flat_confs), 4)
+                data["low_confidence_cells"] = sum(1 for c in flat_confs if c < 0.75)
         if csv_filename is not None:
             data["csv_file"] = csv_filename
         return data
@@ -407,6 +438,7 @@ class ExtractionConfig:
     text_source: TextSourceMode = "auto"
     dpi: int = 250
     pages: str | None = None
+    auto_rotate: bool = True
     deskew: bool = True
     denoise: bool = False
     borderless_tables: bool = True
@@ -426,9 +458,13 @@ class ExtractionConfig:
     workers: int = 0
     utf8_bom: bool = False
     formula_guard: FormulaGuardMode = "none"
+    csv_delimiter: str = ","
+    normalize_numbers: NumberFormatMode = "none"
+    strict_verification: bool = False
     max_pages: int | None = None
     max_page_pixels: int | None = 85_000_000
     max_total_pixels: int | None = None
+    max_image_dimension: int | None = 3200
     debug_dir: Path | None = None
     max_debug_pages: int | None = None
     debug_image_format: DebugImageFormat = "png"
@@ -498,6 +534,20 @@ class ExtractionConfig:
                 f"Unsupported formula_guard: {self.formula_guard!r}. "
                 "Expected 'none', 'non_numeric', or 'strict'."
             )
+        if self.csv_delimiter not in VALID_CSV_DELIMITERS:
+            raise ValueError(
+                f"Unsupported csv_delimiter: {self.csv_delimiter!r}. "
+                f"Expected one of {VALID_CSV_DELIMITERS!r}."
+            )
+        if self.normalize_numbers not in ("none", "european"):
+            raise ValueError(
+                f"Unsupported normalize_numbers: {self.normalize_numbers!r}. "
+                "Expected 'none' or 'european'."
+            )
+        if self.max_image_dimension is not None:
+            max_img_dim = _require_int(self.max_image_dimension, "max_image_dimension")
+            if max_img_dim < 256:
+                raise ValueError(f"max_image_dimension must be >= 256 when set, got {max_img_dim}")
         if self.max_debug_pages is not None:
             max_debug_pages = _require_int(self.max_debug_pages, "max_debug_pages")
             if max_debug_pages < 1:
@@ -529,9 +579,12 @@ class ExtractionResult:
     debug_images: list[Path] = field(default_factory=list)
     default_utf8_bom: bool = False
     default_formula_guard: FormulaGuardMode = "none"
+    default_csv_delimiter: str = ","
+    default_normalize_numbers: NumberFormatMode = "none"
     native_text_pages: int = 0
     ocr_pages: int = 0
     detected_ocr_lang: str | None = None
+    rotated_pages: dict[int, int] = field(default_factory=dict)
 
     @property
     def source(self) -> Path:
@@ -576,6 +629,9 @@ class ExtractionResult:
 
     def to_dict(self) -> dict[str, Any]:
         """Return a complete Python dict representation including metadata and table records."""
+        from pdf_table_extractor.exporter import compute_result_quality
+
+        quality, reconciliation = compute_result_quality(self)
         data: dict[str, Any] = {
             "source_pdf": str(self.source_pdf),
             "backend": self.backend,
@@ -586,6 +642,8 @@ class ExtractionResult:
             "native_text_pages": self.native_text_pages,
             "ocr_pages": self.ocr_pages,
             "warnings": list(self.warnings),
+            "reconciliation": reconciliation,
+            "quality": quality,
             "tables": [
                 {
                     **group.to_dict(),
@@ -596,6 +654,8 @@ class ExtractionResult:
         }
         if self.detected_ocr_lang is not None:
             data["detected_ocr_lang"] = self.detected_ocr_lang
+        if self.rotated_pages:
+            data["rotated_pages"] = dict(self.rotated_pages)
         return data
 
     def to_json(self, *, indent: int | None = 2) -> str:
@@ -625,6 +685,8 @@ class ExtractionResult:
         write_manifest: bool = True,
         utf8_bom: bool | None = None,
         formula_guard: FormulaGuardMode | None = None,
+        delimiter: str | None = None,
+        normalize_numbers: NumberFormatMode | None = None,
         stem_override: str | None = None,
     ) -> dict[str, Any]:
         """Export all grouped tables to CSV files (and optional manifest.json)."""
@@ -632,12 +694,18 @@ class ExtractionResult:
 
         use_bom = self.default_utf8_bom if utf8_bom is None else utf8_bom
         use_guard = self.default_formula_guard if formula_guard is None else formula_guard
+        use_delim = self.default_csv_delimiter if delimiter is None else delimiter
+        use_norm = (
+            self.default_normalize_numbers if normalize_numbers is None else normalize_numbers
+        )
         return export_result(
             self,
             Path(output_dir),
             write_manifest=write_manifest,
             utf8_bom=use_bom,
             formula_guard=use_guard,
+            delimiter=use_delim,
+            normalize_numbers=use_norm,
             stem_override=stem_override,
         )
 
@@ -648,6 +716,8 @@ class ExtractionResult:
         include_manifest: bool = True,
         utf8_bom: bool | None = None,
         formula_guard: FormulaGuardMode | None = None,
+        delimiter: str | None = None,
+        normalize_numbers: NumberFormatMode | None = None,
         stem_override: str | None = None,
     ) -> Path:
         """Bundle all exported CSVs (and optional manifest.json) into a ZIP archive."""
@@ -655,11 +725,26 @@ class ExtractionResult:
 
         use_bom = self.default_utf8_bom if utf8_bom is None else utf8_bom
         use_guard = self.default_formula_guard if formula_guard is None else formula_guard
+        use_delim = self.default_csv_delimiter if delimiter is None else delimiter
+        use_norm = (
+            self.default_normalize_numbers if normalize_numbers is None else normalize_numbers
+        )
         return export_result_zip(
             self,
             Path(zip_path),
             include_manifest=include_manifest,
             utf8_bom=use_bom,
             formula_guard=use_guard,
+            delimiter=use_delim,
+            normalize_numbers=use_norm,
             stem_override=stem_override,
         )
+
+
+class VerificationError(RuntimeError):
+    """Raised in `strict_verification=True` mode when OCR quality or geometry checks fail."""
+
+    def __init__(self, message: str, *, result: ExtractionResult, warnings: list[str]) -> None:
+        super().__init__(message)
+        self.result = result
+        self.warnings = list(warnings)

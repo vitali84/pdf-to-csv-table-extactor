@@ -52,6 +52,32 @@ def test_classify_cell_no_quadratic_redos() -> None:
     assert classify_cell("2026-11-28") == "date"
 
 
+def test_v107_currency_and_european_regexes_linear_time_no_redos() -> None:
+    """Adversarial inputs must complete in linear time (<25ms) in exporter & OCR currency repair."""
+    from PIL import Image
+
+    from pdf_table_extractor.backends.opencv_backend import _repair_ocr_currency_tokens
+    from pdf_table_extractor.cv_tables import OcrToken
+    from pdf_table_extractor.exporter import normalize_european_number
+
+    adv_payloads = [
+        "1" + " " * 5000 + "P",
+        "1" + "." * 5000 + "X",
+        "-" + " " * 5000 + "€",
+        "(" + " " * 5000 + "1.234,56" + " " * 5000,
+    ]
+    dummy_img = Image.new("RGB", (64, 64), (255, 255, 255))
+    for payload in adv_payloads:
+        t0 = time.perf_counter()
+        normalize_european_number(payload)
+        sanitize_csv_cell(payload, formula_guard="non_numeric")
+        _repair_ocr_currency_tokens(
+            [OcrToken(text=payload, x1=0, y1=0, x2=50, y2=20, confidence=0.9)], dummy_img
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        assert elapsed_ms < 25.0, f"Adversarial regex took {elapsed_ms:.1f}ms"
+
+
 def test_csv_formula_guard_modes() -> None:
     schema = TableSchema(
         has_header=True,

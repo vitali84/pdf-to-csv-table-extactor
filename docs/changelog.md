@@ -2,6 +2,12 @@
 
 See [CHANGELOG.md on GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/CHANGELOG.md) for the full release history.
 
+## 1.0.7 — 2026-12-07
+
+- **CSV delimiters, European normalization & global number parity:** Added `csv_delimiter` (`--delimiter ","|";"|tab|"|"`), opt-in `normalize_numbers="european"` (`--normalize-numbers european`, `normalize_european_number()`), unified global currency & number-format support across `schema.classify_cell` and CWE-1236 `formula_guard="non_numeric"`, and pixel-verified post-OCR rare currency recovery (`₩`, `₪`, `₽`, `₹`) for 100% digital vs. OCR parity.
+- **Per-page 90°/180°/270° scan auto-rotation & oversized photo downscaling:** Added `auto_rotate=True` (`--auto-rotate / --no-auto-rotate`) with per-page orientation detection (including mixed-rotation and Bates-stamped scans), post-rotation deskew, `result.rotated_pages`, and `max_image_dimension=3200` (`--max-image-dim`) OpenCV `INTER_AREA` downscaling for oversized camera photos.
+- **OCR confidence, geometry verification & `--strict` mode:** Tracks per-cell OCR confidences (`table.cell_confidences`), reconciles bordered grid rows/cells against OCR output in `result.to_dict()["quality"]` / `manifest.json`, emits warnings via Python's `logging` (`pdf_table_extractor` with `NullHandler`), and adds `strict_verification=True` (`VerificationError`) / CLI `--strict` (exit code `3`).
+
 ## 1.0.6 — 2026-12-06
 
 - **Faster OCR & auto-language detection (1.8×–6.7× faster, zero accuracy loss across 51 languages):** Splits RapidOCR into shared decoupled Det + bounded LRU Rec-only caches (deduplicating `PP-OCRv6` across `en`/`ja`/`zh`/`zh_tw`), adds Smart Table-ROI cropped Det and direct float32 Det with single-step 32-aligned resize, `+2 px` narrow-box padding, dynamic Rec `min_w=160` (`320` for Thai), single-pass CTC decoding, Signal-0 deferred default Rec loading, Greek promotion, and Hebrew SVTRv2 arena-free + `<= 3.0×` width-ratio batching (`-300 MiB` RSS).

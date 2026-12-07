@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 from importlib import metadata as _importlib_metadata
 
 from pdf_table_extractor.backends import BACKEND_NAMES, TableExtractionBackend, get_backend
+from pdf_table_extractor.exporter import normalize_european_number
 from pdf_table_extractor.hardware import (
     HardwareReport,
     ResolvedAccelerator,
@@ -29,14 +31,17 @@ from pdf_table_extractor.languages import (
     unregister_language,
 )
 from pdf_table_extractor.models import (
+    VALID_CSV_DELIMITERS,
     BoundingBox,
     ExtractedTable,
     ExtractionConfig,
     ExtractionResult,
+    NumberFormatMode,
     PageImage,
     TableGroup,
     TableSchema,
     TableSourceRef,
+    VerificationError,
 )
 from pdf_table_extractor.pdf_loader import (
     SUPPORTED_IMAGE_EXTENSIONS,
@@ -55,10 +60,13 @@ try:
 except _importlib_metadata.PackageNotFoundError:  # pragma: no cover
     __version__ = "0.0.0+unknown"
 
+logging.getLogger("pdf_table_extractor").addHandler(logging.NullHandler())
+
 __all__ = [
     "BACKEND_NAMES",
     "LANGUAGE_ENTRY_POINT_GROUP",
     "SUPPORTED_IMAGE_EXTENSIONS",
+    "VALID_CSV_DELIMITERS",
     "BoundingBox",
     "ExtractedTable",
     "ExtractionConfig",
@@ -68,6 +76,7 @@ __all__ = [
     "LanguagePack",
     "LanguageSpec",
     "LanguageStatus",
+    "NumberFormatMode",
     "OpenedInputPages",
     "PageImage",
     "ResolvedAccelerator",
@@ -75,6 +84,7 @@ __all__ = [
     "TableGroup",
     "TableSchema",
     "TableSourceRef",
+    "VerificationError",
     "__version__",
     "add_custom_language",
     "extract_pdf_tables",
@@ -90,6 +100,7 @@ __all__ = [
     "list_languages",
     "load_input_pages",
     "load_pdf_pages",
+    "normalize_european_number",
     "open_input_pages",
     "parse_language_spec",
     "probe_hardware",

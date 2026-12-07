@@ -536,7 +536,7 @@ def _try_split_implicit_subrows(
     page_h: int,
     *,
     rtl: bool = False,
-) -> list[tuple[list[str], list[BoundingBox | None]]] | None:
+) -> list[tuple[list[str], list[BoundingBox | None], list[float | None]]] | None:
     """Split a tall bordered row band into implicit sub-rows when it holds stacked data records.
 
     Distinguishes true unruled data bands (e.g. 5-row visual blocks in statistical tables)
@@ -639,7 +639,7 @@ def _try_split_implicit_subrows(
         sub_y_bounds.append(max(sub_y_bounds[-1], min(y_bot, mid_y)))
     sub_y_bounds.append(max(sub_y_bounds[-1], y_bot))
 
-    expanded: list[tuple[list[str], list[BoundingBox | None]]] = []
+    expanded: list[tuple[list[str], list[BoundingBox | None], list[float | None]]] = []
     for k, col_map in enumerate(line_col_maps):
         sy1, sy2 = sub_y_bounds[k], sub_y_bounds[k + 1]
         sub_row = [
@@ -652,8 +652,15 @@ def _try_split_implicit_subrows(
             BoundingBox.from_pixels(col_bounds[c], sy1, col_bounds[c + 1], sy2, page_w, page_h)
             for c in range(num_cols)
         ]
+        sub_confs: list[float | None] = []
+        for c in range(num_cols):
+            toks = col_map.get(c)
+            if sub_row[c] and toks:
+                sub_confs.append(round(min(t.confidence for t in toks), 4))
+            else:
+                sub_confs.append(None)
         if any(sub_row):
-            expanded.append((sub_row, sub_boxes))
+            expanded.append((sub_row, sub_boxes, sub_confs))
 
     return expanded if len(expanded) >= 2 else None
 
@@ -668,6 +675,7 @@ def map_tokens_to_table(
     min_confidence: float = 0.4,
     implicit_rows: bool = True,
     rtl: bool = False,
+    track_cell_confidences: bool = False,
 ) -> ExtractedTable | None:
     """Populate a DetectedGrid's cells from full-page OCR tokens."""
     cell_tokens: list[list[list[OcrToken]]] = [
@@ -693,6 +701,7 @@ def map_tokens_to_table(
 
     rows: list[list[str]] = []
     cell_bboxes: list[list[BoundingBox | None]] = []
+    cell_confs: list[list[float | None]] | None = [] if track_cell_confidences else None
     remapped_merges: list[tuple[int, int, int]] = []
 
     for r in range(grid.num_rows):
@@ -725,9 +734,11 @@ def map_tokens_to_table(
             )
 
         if subrows is not None:
-            for sub_vals, sub_boxes in subrows:
+            for sub_vals, sub_boxes, sub_confs in subrows:
                 rows.append(sub_vals)
                 cell_bboxes.append(sub_boxes)
+                if cell_confs is not None:
+                    cell_confs.append(sub_confs)
         else:
             new_row_idx = len(rows)
             row_vals = [_join_cell_tokens(cell_tokens[r][c], rtl=rtl) for c in range(grid.num_cols)]
@@ -739,6 +750,15 @@ def map_tokens_to_table(
             ]
             rows.append(row_vals)
             cell_bboxes.append(row_boxes)
+            if cell_confs is not None:
+                row_confs: list[float | None] = []
+                for c in range(grid.num_cols):
+                    toks = cell_tokens[r][c]
+                    if row_vals[c] and toks:
+                        row_confs.append(round(min(t.confidence for t in toks), 4))
+                    else:
+                        row_confs.append(None)
+                cell_confs.append(row_confs)
             for c_start, c_end in row_merges:
                 remapped_merges.append((new_row_idx, c_start, c_end))
 
@@ -751,6 +771,83 @@ def map_tokens_to_table(
     )
     avg_conf = (sum(matched_confs) / len(matched_confs)) if matched_confs else None
 
+    detected_grid_rows: int | None = None
+    detected_grid_cells: int | None = None
+    ocr_populated_cells: int | None = None
+    dropped_empty_rows = 0
+    if not grid.is_borderless and track_cell_confidences:
+        # Exclude empty outer ghost columns, ultra-narrow border slivers (mirroring
+        # `schema._normalize_table_grid_with_confs`), and thin empty decorative horizontal
+        # border/double-rule slivers so double-bordered frames don't trigger false-positive
+        # OCR fill-ratio or dropped-empty-row warnings.
+        width = max((len(r) for r in rows), default=0)
+        merged_cols: set[int] = set()
+        for mr, c1, c2 in remapped_merges:
+            if 0 <= mr < len(rows) and 0 <= c1 < len(rows[mr]) and rows[mr][c1].strip():
+                merged_cols.update(range(c1, min(c2, width)))
+        eff_cols: list[int] = []
+        for col_idx in range(width):
+            col_empty = all(col_idx >= len(r) or not r[col_idx].strip() for r in rows)
+            if not col_empty or col_idx in merged_cols:
+                eff_cols.append(col_idx)
+                continue
+            is_edge = col_idx == 0 or col_idx == width - 1
+            is_tiny = (
+                col_spans is not None
+                and col_idx < len(col_spans)
+                and (col_spans[col_idx][1] - col_spans[col_idx][0]) < 0.025
+            )
+            if not is_edge and not is_tiny:
+                eff_cols.append(col_idx)
+        eff_col_set = set(eff_cols)
+
+        row_heights_norm: list[float] = []
+        row_heights_px: list[float] = []
+        for r_boxes in cell_bboxes:
+            first_box = next((b for b in r_boxes if b is not None), None)
+            norm_h = max(0.0, first_box.y2 - first_box.y1) if first_box is not None else 0.0
+            row_heights_norm.append(norm_h)
+            row_heights_px.append(norm_h * float(page.height))
+        pop_heights = sorted(
+            h
+            for r, h in zip(rows, row_heights_px, strict=False)
+            if any(cell.strip() for cell in r) and h > 0.0
+        )
+        median_pop_h = pop_heights[len(pop_heights) // 2] if pop_heights else 0.0
+        eff_rows: list[int] = []
+        for r_idx, row in enumerate(rows):
+            if any(cell.strip() for cell in row):
+                eff_rows.append(r_idx)
+                continue
+            is_row_edge = r_idx == 0 or r_idx == len(rows) - 1
+            rel_limit = 0.45 if is_row_edge else 0.40
+            is_thin_sliver = (
+                median_pop_h > 0.0
+                and row_heights_px[r_idx] > 0.0
+                and row_heights_px[r_idx] < rel_limit * median_pop_h
+                and row_heights_norm[r_idx] < 0.025
+            )
+            if not is_thin_sliver:
+                eff_rows.append(r_idx)
+        eff_row_set = set(eff_rows)
+
+        merged_skip = sum(
+            max(0, sum(1 for c in range(c1, min(c2, width)) if c in eff_col_set) - 1)
+            for mr, c1, c2 in remapped_merges
+            if mr in eff_row_set
+        )
+        detected_grid_rows = len(eff_rows)
+        detected_grid_cells = max(0, len(eff_rows) * len(eff_cols) - merged_skip)
+        ocr_populated_cells = sum(
+            1
+            for r_idx in eff_rows
+            for c_idx in eff_cols
+            if c_idx < len(rows[r_idx]) and rows[r_idx][c_idx].strip()
+        )
+        dropped_empty_rows = sum(
+            1 for r_idx in eff_rows if not any(cell.strip() for cell in rows[r_idx])
+        )
+
     return ExtractedTable(
         page_number=page.page_number,
         image_index=page.image_index,
@@ -762,4 +859,9 @@ def map_tokens_to_table(
         horizontal_merges=remapped_merges or None,
         backend=backend_name,
         confidence=round(avg_conf, 4) if avg_conf is not None else None,
+        cell_confidences=cell_confs,
+        detected_grid_rows=detected_grid_rows,
+        detected_grid_cells=detected_grid_cells,
+        ocr_populated_cells=ocr_populated_cells,
+        dropped_empty_rows=dropped_empty_rows,
     )
