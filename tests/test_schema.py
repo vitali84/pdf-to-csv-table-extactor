@@ -708,3 +708,71 @@ def test_incremental_grouper_parity_and_header_match_short_circuit() -> None:
         )
         is True
     )
+
+
+def test_partial_superheader_merged_2col_banner_and_single_cell_drop() -> None:
+    """Partial-width super-headers flatten instead of becoming titles; merged 2-col banners
+    promote cleanly; single-populated-cell noise tables are dropped during normalization.
+    """
+    # 1. Partial-width super-header "RCH" spanning cols 2..4 (with cols 0..1 vertically merged)
+    #    must NOT be stripped as a full-width title banner; flatten_stacked_headers combines it.
+    rch_tbl = ExtractedTable(
+        page_number=13,
+        table_index_on_page=1,
+        horizontal_merges=[(0, 2, 4)],
+        rows=[
+            ["", "", "RCH", ""],
+            ["TSR", "Sample", "Past", "Deformation"],
+            ["1.40%", "75%", "3800", "10 mm"],
+            ["1.60%", "66%", "6100", "10 mm"],
+            ["1.80%", "65%", "6100", "8 mm"],
+        ],
+    )
+    rch_groups, _ = group_tables([rch_tbl], ExtractionConfig(merge="schema"))
+    assert len(rch_groups) == 1
+    assert rch_groups[0].schema.title is None
+    assert rch_groups[0].schema.has_header is True
+    assert rch_groups[0].schema.headers == ("TSR", "Sample", "RCH - Past", "RCH - Deformation")
+    assert len(rch_groups[0].rows) == 3
+
+    # 2. 2-column table with explicit full-width merge (0, 0, 2) promotes row 0 to schema.title.
+    kv_merged = ExtractedTable(
+        page_number=3,
+        table_index_on_page=2,
+        horizontal_merges=[(0, 0, 2)],
+        rows=[
+            ["Binder Content", ""],
+            ["Initial Mass", "1040"],
+            ["Final Mass", "984.6"],
+            ["Difference", "55.4"],
+        ],
+    )
+    kv_groups, _ = group_tables([kv_merged], ExtractionConfig(merge="schema"))
+    assert len(kv_groups) == 1
+    assert kv_groups[0].schema.title == "Binder Content"
+    assert kv_groups[0].schema.has_header is False
+    assert kv_groups[0].rows == [
+        ["Initial Mass", "1040"],
+        ["Final Mass", "984.6"],
+        ["Difference", "55.4"],
+    ]
+
+    # 3. Unmerged 2-column table with an empty right cell in row 0 must NOT strip row 0 as title.
+    kv_unmerged = ExtractedTable(
+        page_number=3,
+        table_index_on_page=3,
+        rows=[
+            ["Metric", ""],
+            ["Initial Mass", "1040"],
+            ["Final Mass", "984.6"],
+        ],
+    )
+    unmerged_groups, _ = group_tables([kv_unmerged], ExtractionConfig(merge="schema"))
+    assert len(unmerged_groups) == 1
+    assert unmerged_groups[0].schema.title is None
+
+    # 4. Single-populated-cell garbage tables (e.g. ["ARIS", "", ""] or [["8"]]) are dropped.
+    junk_1x1 = ExtractedTable(page_number=1, table_index_on_page=1, rows=[["8"]])
+    junk_1x3 = ExtractedTable(page_number=8, table_index_on_page=1, rows=[["ARIS", "", ""]])
+    junk_groups, _ = group_tables([junk_1x1, junk_1x3], ExtractionConfig(merge="schema"))
+    assert junk_groups == []

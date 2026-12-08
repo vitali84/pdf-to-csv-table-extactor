@@ -2,6 +2,14 @@
 
 All notable changes to `pdf-to-csv-table-extractor` are listed here.
 
+## [1.0.8] - 2026-12-08
+
+### Fixed & Improved
+- **Colored status columns & photo/chart false-positive rejection (`cv_tables.py`):** Strips thick solid dark interiors (`15×15` morphological open) from Otsu thresholding before building ruled-line masks so solid colored status columns (e.g., green `OK` / red `NC`) keep exact column dividers instead of shifting boundaries into cell centers. Rejects embedded high-contrast photo false positives (high solid-fill ratio with lines hugging solid blocks), dense graph-paper plot grids, single-cell (`< 2` populated cells) outputs, and ultra-sparse low-confidence bordered noise grids.
+- **Partial-width super-headers & merged 2-column titles (`schema.py`):** Prevents `strip_title_banner_rows` from promoting partial-width column-group super-headers (e.g., a spanning group label over the last 2 columns alongside vertically merged left headers) to table titles so `flatten_stacked_headers` combines them cleanly; promotes leading full-width merged title banners on 2-column tables (`(0, 0, 2)`), and drops degenerate single-populated-cell tables during normalization.
+- **Border-straddling overflow token rebalancing (`cv_tables.py`):** Rebalances single-line multi-token cells whose trailing or leading token physically crosses a vertical column rule (`>= max(6 px, 20% width)`) into an empty active neighbor cell (recovering machine-translated PDF tables where text runs overflow column borders) while guarding merges, wrapped prose cells, and unused columns.
+- **Synthetic mixed-report E2E fixture:** Added a non-confidential 4-page hybrid lab report fixture (`tests/fixtures/feature_e2e/lab_report_photos_charts_tables.pdf`) and regression suite covering embedded photos, colored status columns, 2-col merged titles, gridded charts, and border-straddling native tables.
+
 ## [1.0.7] - 2026-12-07
 
 ### Added

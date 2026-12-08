@@ -291,6 +291,8 @@ def _normalize_table_grid_with_confs(
 
     col_remap = {old_c: new_c for new_c, old_c in enumerate(keep_indices)}
     pruned_rows = [[row[i] for i in keep_indices] for row in rows]
+    if sum(1 for row in pruned_rows for cell in row if cell) < 2:
+        return [], None, [], None
     pruned_confs = (
         [[crow[i] for i in keep_indices] for crow in aligned_confs]
         if aligned_confs is not None
@@ -343,7 +345,7 @@ def strip_title_banner_rows(
     existing_title: str | None = None,
 ) -> tuple[list[list[str]], list[tuple[int, int, int]], str | None]:
     """Promote leading single-cell full-width title banner row(s) out of table rows into title."""
-    if len(rows) < 3 or len(rows[0]) < 3:
+    if len(rows) < 3 or len(rows[0]) < 2:
         return rows, merges, existing_title
 
     num_cols = len(rows[0])
@@ -354,9 +356,24 @@ def strip_title_banner_rows(
     start_idx = 0
     while start_idx < 2 and (len(rows) - start_idx) >= 3:
         cand = rows[start_idx]
-        non_empty = [c for c in cand if c.strip()]
-        if len(non_empty) != 1:
+        non_empty_indices = [idx for idx, c in enumerate(cand) if c.strip()]
+        if len(non_empty_indices) != 1:
             break
+        col_idx = non_empty_indices[0]
+        row_merges = [(c1, c2) for mr, c1, c2 in merges if mr == start_idx]
+        has_full_width_merge = any(c1 == 0 and c2 >= num_cols for c1, c2 in row_merges)
+        if num_cols == 2:
+            # For 2-column tables, only promote Row 0 when an explicit full-width merge (0, 2)
+            # proves it spans the full table rather than being a normal row with a blank cell.
+            if not has_full_width_merge:
+                break
+        else:
+            # Never steal partial-width column-group super-headers (e.g. "RCH" spanning cols
+            # 2..4 while cols 0..1 are vertically merged) so flatten_stacked_headers can run.
+            if any(c1 <= col_idx < c2 and (c1 > 0 or c2 < num_cols) for c1, c2 in row_merges):
+                break
+            if not row_merges and col_idx > 0 and rows[start_idx + 1][0].strip():
+                break
         next_non_empty = sum(1 for c in rows[start_idx + 1] if c.strip())
         later_max = max(
             (sum(1 for c in r if c.strip()) for r in rows[start_idx + 1 : start_idx + 4]),
@@ -364,9 +381,10 @@ def strip_title_banner_rows(
         )
         if later_max < max(2, num_cols // 2) and next_non_empty < 2:
             break
-        if classify_cell(non_empty[0]) in ("numeric", "currency", "date"):
+        cell_text = cand[col_idx].strip()
+        if classify_cell(cell_text) in ("numeric", "currency", "date"):
             break
-        banner_parts.append(non_empty[0].strip())
+        banner_parts.append(cell_text)
         start_idx += 1
 
     if start_idx == 0:

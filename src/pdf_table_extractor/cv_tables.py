@@ -19,6 +19,8 @@ from pdf_table_extractor.preprocess import clean_cell_text
 from pdf_table_extractor.schema import classify_cell
 
 _KERNEL_3X3 = np.ones((3, 3), dtype=np.uint8)
+_KERNEL_7X7 = np.ones((7, 7), dtype=np.uint8)
+_KERNEL_SOLID_BLOCK = np.ones((15, 15), dtype=np.uint8)
 _KERNEL_H_CLOSE = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 1))
 _KERNEL_V_CLOSE = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 9))
 _KERNEL_H_PROJ_BAND = np.ones((5, 1), dtype=np.uint8)
@@ -86,8 +88,10 @@ def _filter_close_coords(coords: list[int], min_gap: int = 10) -> list[int]:
     return kept
 
 
-def _build_line_masks(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Extract horizontal and vertical ruled line binary masks via adaptive thresholding."""
+def _extract_line_masks_with_solid(
+    gray: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extract horizontal/vertical ruled line masks and the stripped solid-block fill mask."""
     h, w = gray.shape[:2]
 
     adaptive = cv2.adaptiveThreshold(
@@ -99,10 +103,15 @@ def _build_line_masks(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         C=10,
     )
     _, otsu_bin = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    # Strip thick solid dark interiors (colored status columns, shaded banners, embedded photos)
+    # from Otsu before combining with adaptive edges so solid fills cannot shift column dividers
+    # or masquerade as intersecting table rules.
+    solid_fill = cv2.morphologyEx(otsu_bin, cv2.MORPH_OPEN, _KERNEL_SOLID_BLOCK)
+    otsu_thin = cv2.subtract(otsu_bin, solid_fill)
     # Threshold at 238 (< 238 <=> <= 237) preserves standard light-gray table borders
     # (#D9D9D9/#E0E0E0) while suppressing pure-white background noise.
     _, dark_mask = cv2.threshold(gray, 237, 255, cv2.THRESH_BINARY_INV)
-    cv2.bitwise_or(adaptive, otsu_bin, dst=adaptive)
+    cv2.bitwise_or(adaptive, otsu_thin, dst=adaptive)
     binary = cv2.bitwise_and(adaptive, dark_mask, dst=adaptive)
 
     min_h_len = max(25, int(w * 0.04))
@@ -116,7 +125,16 @@ def _build_line_masks(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
     h_mask = cv2.morphologyEx(h_raw, cv2.MORPH_CLOSE, _KERNEL_H_CLOSE)
     v_mask = cv2.morphologyEx(v_raw, cv2.MORPH_CLOSE, _KERNEL_V_CLOSE)
+    return h_mask, v_mask, solid_fill
+
+
+def _build_line_masks(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Extract horizontal and vertical ruled line binary masks via adaptive thresholding."""
+    h_mask, v_mask, _ = _extract_line_masks_with_solid(gray)
     return h_mask, v_mask
+
+
+_DEFAULT_BUILD_LINE_MASKS = _build_line_masks
 
 
 def _detect_horizontal_merges(
@@ -172,6 +190,8 @@ def _extract_grid_in_roi(
     ty: int,
     tw: int,
     th: int,
+    *,
+    solid_mask: np.ndarray | None = None,
 ) -> DetectedGrid | None:
     """Resolve row and column dividers inside one connected grid component ROI."""
     if tw < 60 or th < 30:
@@ -185,6 +205,22 @@ def _extract_grid_in_roi(
 
     h_roi = cv2.bitwise_and(h_mask[ty : ty + th, tx : tx + tw], comp_roi)
     v_roi = cv2.bitwise_and(v_mask[ty : ty + th, tx : tx + tw], comp_roi)
+
+    # Reject high-contrast embedded photographs / graphics whose "grid lines" are merely
+    # adaptive edges wrapping thick solid dark blocks (e.g. equipment frames or dark panels).
+    if solid_mask is not None and tw >= 120 and th >= 100:
+        solid_roi = solid_mask[ty : ty + th, tx : tx + tw]
+        solid_ratio = float(np.count_nonzero(solid_roi)) / float(tw * th)
+        if solid_ratio >= 0.35:
+            solid_dil = cv2.dilate(solid_roi, _KERNEL_7X7, iterations=1)
+            line_union = cv2.bitwise_or(h_roi, v_roi)
+            line_px = int(np.count_nonzero(line_union))
+            if line_px > 0:
+                on_solid = float(np.count_nonzero(cv2.bitwise_and(line_union, solid_dil))) / float(
+                    line_px
+                )
+                if on_solid >= 0.70:
+                    return None
 
     # Projection coverage >= 35% detects dividers even when tables include merged cells.
     # A symmetric +/-2px vertical band keeps slightly skewed (~0.4 deg) full-width horizontal
@@ -210,6 +246,14 @@ def _extract_grid_in_roi(
     num_cols = len(x_rel) - 1
     if num_rows < 1 or num_cols < 2:
         return None
+
+    # Reject dense graph-paper / engineering plot grids whose cells are far too small for text.
+    page_h, page_w = h_mask.shape[:2]
+    if num_rows >= 8 and num_cols >= 15:
+        med_rh = float(np.median([y_rel[i + 1] - y_rel[i] for i in range(num_rows)]))
+        med_cw = float(np.median([x_rel[i + 1] - x_rel[i] for i in range(num_cols)]))
+        if med_rh <= max(18.0, page_h * 0.011) and med_cw <= max(28.0, page_w * 0.020):
+            return None
 
     h_merges = _detect_horizontal_merges(v_roi, y_rel, x_rel)
     row_bounds = tuple(ty + y for y in y_rel)
@@ -245,7 +289,11 @@ def detect_bordered_tables(
     if h < 60 or w < 60:
         return []
 
-    h_mask, v_mask = _build_line_masks(gray)
+    if _build_line_masks is _DEFAULT_BUILD_LINE_MASKS:
+        h_mask, v_mask, solid_mask = _extract_line_masks_with_solid(gray)
+    else:
+        h_mask, v_mask = _build_line_masks(gray)
+        solid_mask = None
     h_dil = cv2.dilate(h_mask, _KERNEL_3X3, iterations=1)
     v_dil = cv2.dilate(v_mask, _KERNEL_3X3, iterations=1)
     joints = cv2.bitwise_and(h_dil, v_dil)
@@ -283,7 +331,9 @@ def detect_bordered_tables(
             continue
 
         comp_roi = cv2.compare(labels[ty : ty + th, tx : tx + tw], cast(Any, label_id), cv2.CMP_EQ)
-        grid = _extract_grid_in_roi(h_mask, v_mask, joints, comp_roi, tx, ty, tw, th)
+        grid = _extract_grid_in_roi(
+            h_mask, v_mask, joints, comp_roi, tx, ty, tw, th, solid_mask=solid_mask
+        )
         if grid is not None:
             grids.append(grid)
 
@@ -665,6 +715,80 @@ def _try_split_implicit_subrows(
     return expanded if len(expanded) >= 2 else None
 
 
+def _rebalance_border_straddling_tokens(
+    cell_tokens: list[list[list[OcrToken]]],
+    grid: DetectedGrid,
+) -> None:
+    """Rebalance overflow tokens that physically cross a vertical rule into an empty neighbor.
+
+    Handles machine-translated or tightly typeset PDFs where two adjacent cells were emitted as
+    a single left-aligned run whose trailing token straddles the vertical column divider while
+    its center still lies slightly inside the left cell (leaving the right cell empty).
+    Never moves tokens across horizontal merges, wrapped multi-line prose cells, single-token
+    cells, slight (< 20%) border touches, or into completely unused columns.
+    """
+    num_cols = grid.num_cols
+    if grid.is_borderless or num_cols < 2:
+        return
+
+    merged_dividers: set[tuple[int, int]] = set()
+    for mr, c_start, c_end in grid.horizontal_merges:
+        for c in range(c_start, min(c_end, num_cols) - 1):
+            merged_dividers.add((mr, c))
+
+    populated_cols: set[int] = {c for row in cell_tokens for c in range(num_cols) if row[c]}
+    candidates: list[tuple[int, int, int, OcrToken]] = []
+    dst_counts: dict[int, int] = {}
+    col_bounds = grid.col_bounds
+
+    for r, row in enumerate(cell_tokens):
+        for c in range(num_cols):
+            toks = row[c]
+            if len(toks) < 2:
+                continue
+            lines = _group_tokens_into_lines(toks)
+            if len(lines) != 1 or len(lines[0]) < 2:
+                continue
+            ln = lines[0]
+
+            # Check trailing token straddling the right divider into an empty neighbor cell.
+            if c + 1 < num_cols and (r, c) not in merged_dividers and not row[c + 1]:
+                x_div = float(col_bounds[c + 1])
+                next_right = float(col_bounds[c + 2])
+                prev_tok = ln[-2]
+                last_tok = ln[-1]
+                if (
+                    prev_tok.x2 <= x_div + 4.0
+                    and (last_tok.x2 - x_div) >= max(6.0, 0.20 * last_tok.width)
+                    and last_tok.x2 <= next_right + 6.0
+                ):
+                    candidates.append((r, c, c + 1, last_tok))
+                    dst_counts[c + 1] = dst_counts.get(c + 1, 0) + 1
+                    continue
+
+            # Mirror check: leading token straddling the left divider into an empty left cell.
+            if c > 0 and (r, c - 1) not in merged_dividers and not row[c - 1]:
+                x_div = float(col_bounds[c])
+                prev_left = float(col_bounds[c - 1])
+                first_tok = ln[0]
+                next_tok = ln[1]
+                if (
+                    next_tok.x1 >= x_div - 4.0
+                    and (x_div - first_tok.x1) >= max(6.0, 0.20 * first_tok.width)
+                    and first_tok.x1 >= prev_left - 6.0
+                ):
+                    candidates.append((r, c, c - 1, first_tok))
+                    dst_counts[c - 1] = dst_counts.get(c - 1, 0) + 1
+
+    for r, src_c, dst_c, tok in candidates:
+        if dst_c not in populated_cols and dst_counts.get(dst_c, 0) < 2:
+            continue
+        if cell_tokens[r][dst_c] or tok not in cell_tokens[r][src_c]:
+            continue
+        cell_tokens[r][src_c].remove(tok)
+        cell_tokens[r][dst_c].append(tok)
+
+
 def map_tokens_to_table(
     grid: DetectedGrid,
     tokens: list[OcrToken],
@@ -693,6 +817,8 @@ def map_tokens_to_table(
         if row_idx is not None and col_idx is not None:
             cell_tokens[row_idx][col_idx].append(tok)
             matched_confs.append(tok.confidence)
+
+    _rebalance_border_straddling_tokens(cell_tokens, grid)
 
     # Index horizontal merges by original grid row so row numbers stay aligned after splitting.
     merges_by_orig_row: dict[int, list[tuple[int, int]]] = {}
@@ -762,7 +888,8 @@ def map_tokens_to_table(
             for c_start, c_end in row_merges:
                 remapped_merges.append((new_row_idx, c_start, c_end))
 
-    if not any(cell for row in rows for cell in row):
+    populated_cells = sum(1 for row in rows for cell in row if cell.strip())
+    if populated_cells < 2:
         return None
 
     col_spans = compute_column_x_spans(cell_bboxes)
@@ -770,6 +897,19 @@ def map_tokens_to_table(
         grid.x1, grid.y1, grid.x2, grid.y2, page.width, page.height
     )
     avg_conf = (sum(matched_confs) / len(matched_confs)) if matched_confs else None
+
+    # Reject ultra-sparse low-confidence bordered noise grids (e.g. a coarse chart or graphic
+    # frame where OCR hallucinated 1-2 stray tokens across dozens of empty grid cells).
+    total_grid_cells = grid.num_rows * grid.num_cols
+    if (
+        not grid.is_borderless
+        and total_grid_cells >= 12
+        and populated_cells <= 2
+        and (populated_cells / total_grid_cells) < 0.10
+        and avg_conf is not None
+        and avg_conf < 0.75
+    ):
+        return None
 
     detected_grid_rows: int | None = None
     detected_grid_cells: int | None = None

@@ -440,3 +440,194 @@ def test_detect_bordered_tables_cv16u_overflow_falls_back_to_cv32s(
     assert len(grids) == 1
     assert len(grids[0].row_bounds) - 1 == 3
     assert len(grids[0].col_bounds) - 1 == 3
+
+
+def test_colored_status_column_preserves_exact_column_boundary() -> None:
+    """Solid dark green/red filled cells must not shift column dividers into the cell center."""
+    w, h = 1600, 2000
+    img = Image.new("RGB", (w, h), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    xs = [460, 560, 700, 820, 920, 1020, 1120, 1220]
+    ys = [300 + i * 40 for i in range(11)]
+    draw.rectangle([xs[0], ys[0], xs[-1], ys[1]], fill=(189, 215, 238))
+    for r in range(3, 8):
+        draw.rectangle([xs[6], ys[r], xs[7], ys[r + 1]], fill=(0, 155, 58))
+    for r in range(8, 10):
+        draw.rectangle([xs[6], ys[r], xs[7], ys[r + 1]], fill=(215, 0, 0))
+    for y in ys:
+        draw.line([(xs[0], y), (xs[-1], y)], fill=(120, 120, 120), width=2)
+    for x in xs:
+        draw.line([(x, ys[0]), (x, ys[-1])], fill=(120, 120, 120), width=2)
+
+    page = PageImage(1, 0, img, w, h, "render")
+    grids = detect_bordered_tables(page)
+    assert len(grids) == 1
+    g = grids[0]
+    assert g.num_cols == 7
+    assert g.num_rows == 10
+    # Divider between Col 5 and Col 6 must stay at the real border (~1120), not center (~1171).
+    assert abs(g.col_bounds[6] - xs[6]) <= 8
+    assert (0, 5, 7) not in g.horizontal_merges
+
+
+def test_rejects_photo_and_dense_chart_false_positive_grids() -> None:
+    """High-contrast photos and dense graph-paper plots must not be detected as bordered tables."""
+    import numpy as np
+
+    # 1. Equipment-style photo with dark chassis bars and bright interior panels.
+    page_arr = np.full((2200, 1700, 3), 255, dtype=np.uint8)
+    px, py, pw, ph = 300, 900, 500, 500
+    photo = np.full((ph, pw, 3), 50, dtype=np.uint8)
+    for r0, r1 in ((28, 150), (180, 320), (350, 472)):
+        for c0, c1 in ((28, 150), (180, 320), (350, 472)):
+            photo[r0:r1, c0:c1] = 225
+    page_arr[py : py + ph, px : px + pw] = photo
+    photo_page = PageImage(1, 0, Image.fromarray(page_arr), 1700, 2200, "render")
+    assert detect_bordered_tables(photo_page) == []
+
+    # 2. Dense 20x50 gridded chart plot (e.g. Hamburg Wheel-Tracking curve).
+    chart_img = Image.new("RGB", (1700, 2200), (255, 255, 255))
+    cd = ImageDraw.Draw(chart_img)
+    gx1, gy1, gx2, gy2 = 250, 500, 1450, 820
+    for x in range(gx1, gx2 + 1, 24):
+        cd.line([(x, gy1), (x, gy2)], fill=(200, 200, 200), width=1)
+    for y in range(gy1, gy2 + 1, 16):
+        cd.line([(gx1, y), (gx2, y)], fill=(200, 200, 200), width=1)
+    cd.rectangle([gx1, gy1, gx2, gy2], outline=(40, 40, 40), width=2)
+    chart_page = PageImage(2, 0, chart_img, 1700, 2200, "render")
+    assert detect_bordered_tables(chart_page) == []
+
+
+def test_map_tokens_rejects_single_cell_and_sparse_noise_grids() -> None:
+    """Degenerate 1-cell and ultra-sparse low-confidence noise grids return None."""
+    from pdf_table_extractor.cv_tables import DetectedGrid
+
+    blank = PageImage(1, 0, Image.new("RGB", (1200, 1000), (255, 255, 255)), 1200, 1000, "render")
+    grid_5x5 = DetectedGrid(
+        x1=100,
+        y1=100,
+        x2=600,
+        y2=400,
+        row_bounds=(100, 160, 220, 280, 340, 400),
+        col_bounds=(100, 200, 300, 400, 500, 600),
+    )
+
+    # Single stray OCR token in a 5x5 grid -> rejected as false positive.
+    assert (
+        map_tokens_to_table(
+            grid_5x5,
+            [OcrToken("ARIS", 120, 120, 180, 145, 0.62)],
+            blank,
+            table_index=1,
+            backend_name="opencv",
+        )
+        is None
+    )
+
+    # 2 low-confidence noise tokens in a 25-cell coarse chart grid (8% fill, conf < 0.75) -> None.
+    assert (
+        map_tokens_to_table(
+            grid_5x5,
+            [
+                OcrToken("883", 120, 120, 160, 142, 0.55),
+                OcrToken("O", 520, 355, 540, 378, 0.52),
+            ],
+            blank,
+            table_index=1,
+            backend_name="opencv",
+        )
+        is None
+    )
+
+    # Legitimate 1-row multi-column spillover continuation (2+ populated cells) -> preserved.
+    grid_1x3 = DetectedGrid(
+        x1=100,
+        y1=100,
+        x2=700,
+        y2=160,
+        row_bounds=(100, 160),
+        col_bounds=(100, 300, 500, 700),
+    )
+    tbl = map_tokens_to_table(
+        grid_1x3,
+        [
+            OcrToken("2026-01-06", 120, 118, 250, 142, 0.98),
+            OcrToken("Pharmacy", 320, 118, 450, 142, 0.97),
+            OcrToken("$12.75", 520, 118, 620, 142, 0.99),
+        ],
+        blank,
+        table_index=1,
+        backend_name="opencv",
+    )
+    assert tbl is not None
+    assert tbl.rows == [["2026-01-06", "Pharmacy", "$12.75"]]
+
+
+def test_map_tokens_rebalances_border_straddling_overflow_tokens() -> None:
+    """Tokens physically crossing a vertical divider into an empty active cell rebalance cleanly."""
+    from pdf_table_extractor.cv_tables import DetectedGrid
+
+    blank = PageImage(1, 0, Image.new("RGB", (1000, 800), (255, 255, 255)), 1000, 800, "render")
+    grid = DetectedGrid(
+        x1=100,
+        y1=100,
+        x2=700,
+        y2=400,
+        row_bounds=(100, 160, 220, 280, 340, 400),
+        col_bounds=(100, 220, 340, 500, 700),
+        horizontal_merges=((0, 2, 4),),
+    )
+    tokens = [
+        # Row 0: merged super-header "RCH" spanning cols 2..4
+        OcrToken("RCH", 480, 118, 540, 142, 1.0),
+        # Row 1: "TSR Sample" overflows Col 0->1 ("Sample" crosses x=220 by 35% with cx=210 < 220)
+        OcrToken("TSR", 110, 178, 160, 202, 1.0),
+        OcrToken("Sample", 168, 178, 252, 202, 1.0),
+        OcrToken("Past", 355, 178, 415, 202, 1.0),
+        OcrToken("Deformation", 520, 178, 660, 202, 1.0),
+        # Rows 2-4: "75% 3800" overflows Col 1->2 ("3800" crosses x=340 by 38% with cx=330 < 340)
+        OcrToken("1.40%", 120, 238, 195, 262, 1.0),
+        OcrToken("75%", 228, 238, 278, 262, 1.0),
+        OcrToken("3800", 290, 238, 370, 262, 1.0),
+        OcrToken("10 mm", 540, 238, 620, 262, 1.0),
+        OcrToken("1.60%", 120, 298, 195, 322, 1.0),
+        OcrToken("66%", 228, 298, 278, 322, 1.0),
+        OcrToken("6100", 290, 298, 370, 322, 1.0),
+        OcrToken("10 mm", 540, 298, 620, 322, 1.0),
+        OcrToken("1.80%", 120, 358, 195, 382, 1.0),
+        OcrToken("65%", 228, 358, 278, 382, 1.0),
+        OcrToken("6100", 290, 358, 370, 382, 1.0),
+        OcrToken("8 mm", 545, 358, 615, 382, 1.0),
+    ]
+    tbl = map_tokens_to_table(grid, tokens, blank, table_index=1, backend_name="opencv")
+    assert tbl is not None
+    assert tbl.rows == [
+        ["", "", "RCH", ""],
+        ["TSR", "Sample", "Past", "Deformation"],
+        ["1.40%", "75%", "3800", "10 mm"],
+        ["1.60%", "66%", "6100", "10 mm"],
+        ["1.80%", "65%", "6100", "8 mm"],
+    ]
+
+    # Guardrail: slight 3px border touch or wrapped multi-line prose cell must NOT spill!
+    guard_grid = DetectedGrid(
+        x1=100,
+        y1=100,
+        x2=600,
+        y2=280,
+        row_bounds=(100, 160, 280),
+        col_bounds=(100, 350, 600),
+    )
+    guard_tokens = [
+        OcrToken("Item", 115, 118, 175, 140, 1.0),
+        OcrToken("Notes", 370, 118, 440, 140, 1.0),
+        # Row 1: two wrapped lines where line 1 slightly touches border (+3px) and col 1 is empty
+        OcrToken("Widget", 115, 178, 220, 200, 1.0),
+        OcrToken("ProMax", 230, 178, 353, 200, 1.0),
+        OcrToken("Details", 115, 220, 210, 242, 1.0),
+    ]
+    guard_tbl = map_tokens_to_table(
+        guard_grid, guard_tokens, blank, table_index=1, backend_name="opencv"
+    )
+    assert guard_tbl is not None
+    assert guard_tbl.rows[1] == ["Widget ProMax Details", ""]

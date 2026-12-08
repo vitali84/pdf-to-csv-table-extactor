@@ -2,6 +2,11 @@
 
 See [CHANGELOG.md on GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/CHANGELOG.md) for the full release history.
 
+## 1.0.8 — 2026-12-08
+
+- **Colored-column boundary accuracy & photo/chart false-positive rejection:** Strips thick solid dark fills before line-mask extraction so dark colored status columns keep accurate dividers (no more merging adjacent values with status cells), rejects embedded photo and dense gridded-plot false positives before OCR, and drops degenerate single-cell / ultra-sparse low-confidence noise grids.
+- **Partial-width super-headers, merged 2-col titles & border-straddling text:** Preserves partial-width column-group super-headers for stacked header flattening, promotes explicitly full-width-merged 2-column banner titles, and rebalances border-straddling overflow tokens on machine-translated / tightly typeset bordered tables.
+
 ## 1.0.7 — 2026-12-07
 
 - **CSV delimiters, European normalization & global number parity:** Added `csv_delimiter` (`--delimiter ","|";"|tab|"|"`), opt-in `normalize_numbers="european"` (`--normalize-numbers european`, `normalize_european_number()`), unified global currency & number-format support across `schema.classify_cell` and CWE-1236 `formula_guard="non_numeric"`, and pixel-verified post-OCR rare currency recovery (`₩`, `₪`, `₽`, `₹`) for 100% digital vs. OCR parity.
