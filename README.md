@@ -47,6 +47,8 @@ If a document has multiple tables across pages, tables with matching columns are
 | **Lightweight install & CPU / CUDA / ROCm** | **Yes** *(ONNX Runtime / PyTorch)* | CPU | CPU | CPU | PyTorch / heavy |
 | **Outputs** | CSV, ZIP, JSON, Markdown, DataFrame, Polars | CSV, JSON, DataFrame | CSV, JSON, DataFrame | Lists / dicts | Markdown, JSON, DocTags |
 
+See the full feature breakdown and reproducible CPU/GPU timings at [tablecsv.com/compare](https://tablecsv.com/compare) (or test image/scan extraction directly in the browser at [tablecsv.com/image-to-csv](https://tablecsv.com/image-to-csv)).
+
 ---
 
 ## How the Pipeline Works
