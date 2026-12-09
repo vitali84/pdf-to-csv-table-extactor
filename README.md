@@ -295,11 +295,11 @@ result = extract_tables("samples/foo.pdf")
 print(len(result), f"native={result.native_text_pages}p, ocr={result.ocr_pages}p")
 
 for table in result:
-    records = table.to_records()      # list[dict[str, str]]
-    columns = table.to_columns()      # dict[str, list[str]]
-    rows = table.to_rows()            # list[list[str]]
+    records = table.to_records()  # list[dict[str, str]]
+    columns = table.to_columns()  # dict[str, list[str]]
+    rows = table.to_rows()  # list[list[str]]
     csv_str = table.to_csv_string()
-    md = table.to_markdown()          # GFM table
+    md = table.to_markdown()  # GFM table
     js = table.to_json()
     # Optional DataFrames (lazy import when pandas / polars is installed):
     # df = table.to_dataframe()
