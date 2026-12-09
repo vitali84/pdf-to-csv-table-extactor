@@ -2,7 +2,7 @@
 
 ## Built-In OCR Languages
 
-OCR defaults to English (`en`). Built-in packs cover **51 languages** across 15 RapidOCR script models plus built-in Hebrew (along with ~40 regional aliases):
+OCR defaults to English (`en`). Built-in packs cover 51 languages across 15 RapidOCR script models plus built-in Hebrew (along with ~40 regional aliases):
 
 | Script group | Built-in language codes | Notes |
 | :--- | :--- | :--- |
@@ -15,22 +15,25 @@ OCR defaults to English (`en`). Built-in packs cover **51 languages** across 15 
 | Devanagari | `devanagari`, `hi`, `mr`, `ne` | Dedicated Devanagari model |
 | Other scripts | `th` (Thai), `el` (Greek), `ta` (Tamil), `te` (Telugu), `ka` (Kannada) | Dedicated per-script recognition models |
 
-You can browse the full searchable table at [TableCSV 51 OCR Languages](https://tablecsv.com/languages).
+Full searchable list: [tablecsv.com/languages](https://tablecsv.com/languages).
 
 ### Auto-Detection (`--lang auto`)
 
-Pass `--lang auto` (or `ExtractionConfig(ocr_lang="auto")`) when you don't know the document's language ahead of time:
+Pass `--lang auto` (or `ExtractionConfig(ocr_lang="auto")`) when the document language is unknown:
 
-1. The first pass runs `PP-OCRv6`, which already covers English, Latin languages, Chinese, and Japanese with zero extra overhead.
-2. If recognition confidence is low, it probes only the non-v6 script packs **already installed locally** (never downloading models behind your back).
-3. You can pass `ocr_lang_hint="he"` (or `"ru"`, `"ar"`, etc.) in Python to test a likely script first and short-circuit early.
-4. On multi-page scans that start with a cover page, blank page, or numeric-only table, locking is deferred until the first text-bearing table page, then reused across the rest of the document.
+1. The first pass runs `PP-OCRv6`, covering English, Latin languages, Chinese, and Japanese.
+2. If recognition confidence is low, it probes only the non-v6 script packs already installed locally (never downloading models during extraction).
+3. Pass `ocr_lang_hint="he"` (or `"ru"`, `"ar"`, etc.) in Python to test a likely script first and short-circuit early.
+4. On multi-page scans starting with a cover page, blank page, or numeric-only table, locking waits until the first text-bearing table page, then reuses the winner on the rest of the document.
 
 ### Managing Language Packs
 
 ```bash
 # Pre-download models for offline use or --lang auto
 pdf2csv-tables languages install de ru he ar ja
+
+# For offline ROCm PyTorch HIP runs, pre-download both ONNX and Torch weights
+pdf2csv-tables languages install de ru --engine both
 
 # Add a custom ONNX model + character dict
 pdf2csv-tables languages add hy --model ./armenian_rec.onnx --dict ./armenian_keys.txt
@@ -39,13 +42,11 @@ pdf2csv-tables languages add hy --model ./armenian_rec.onnx --dict ./armenian_ke
 pdf2csv-tables languages
 ```
 
-Third-party Python packages can also register language packs via the `pdf_table_extractor.languages` entry-point group.
-
----
+Third-party packages can register language packs via the `pdf_table_extractor.languages` entry-point group.
 
 ## GPU Acceleration
 
-Digital PDFs already run in milliseconds on CPU via the native PDF text layer. GPU acceleration helps with **scanned PDFs, image folders, and `--text-source ocr`**, where OCR takes most of the time (~1.3×–2.1× faster than tuned multi-core CPU, and ~3×–6× faster than single-core CPU).
+Digital PDFs run in milliseconds on CPU via the native PDF text layer. GPU acceleration matters for scanned PDFs, image folders, and `--text-source ocr`, where OCR accounts for most of runtime (~1.2×–2.0× total speedup over multi-core CPU; up to ~2.1× on the OCR stage).
 
 ### NVIDIA CUDA
 
@@ -66,7 +67,7 @@ pip install torch --index-url https://download.pytorch.org/whl/rocm7.1
 pdf2csv-tables doctor
 ```
 
-Make sure your user belongs to the `render` and `video` groups (`sudo usermod -aG render,video "$USER"`). The very first run on a new AMD GPU spends ~15–20 s compiling MIOpen kernels into `~/.config/miopen/`; subsequent runs reuse the cache.
+Make sure your user is in the `render` and `video` groups (`sudo usermod -aG render,video "$USER"`). The first run on an AMD GPU spends ~15–20 s compiling MIOpen kernels into `~/.config/miopen/`; later runs reuse the cache.
 
 ### Docker (`cpu`, `cuda`, `rocm`)
 

@@ -1,6 +1,6 @@
 # Python API
 
-Call `extract_tables` (also aliased as `extract_pdf_tables`) with a PDF path, image path, folder of images, list of inputs, `PIL.Image`, or raw `bytes`.
+Call `extract_tables` (alias `extract_pdf_tables`) with a PDF path, image path, folder of images, list of inputs, `PIL.Image`, or raw `bytes`.
 
 ## Basic Extraction
 
@@ -31,10 +31,10 @@ print(
 )
 ```
 
-When `ocr_lang="auto"` is used:
-- `result.detected_ocr_lang` holds the canonical detected code (`"en"`, `"ru"`, `"he"`, `"ar"`, `"ja"`, `"ko"`, `"hi"`, `"th"`, `"el"`, etc.), or `None` if no OCR tables were found (for example on pure digital PDFs or prose-only scans).
-- Only models already installed locally are probed — extraction never silently downloads new models.
-- Pure digital PDFs skip the sequential auto-detect prefetch and run across all configured workers immediately.
+Behavior under `ocr_lang="auto"`:
+- `result.detected_ocr_lang` holds the canonical detected code (`"en"`, `"ru"`, `"he"`, `"ar"`, `"ja"`, `"ko"`, `"hi"`, `"th"`, `"el"`, etc.), or `None` if no OCR tables were found (pure digital PDFs or prose-only scans).
+- Only models already installed locally are probed; extraction never triggers network downloads.
+- Pure digital PDFs skip sequential auto-detect prefetch and run across configured workers right away.
 
 ## Working With Results
 
@@ -49,14 +49,14 @@ for table in result:
     markdown = table.to_markdown()  # GitHub-Flavored Markdown table
     json_str = table.to_json()  # JSON array of row objects
 
-    # Optional DataFrames (lazy import if pandas / polars is installed):
+    # Optional DataFrames (lazy import when pandas / polars is installed):
     # df = table.to_dataframe()
     # pl_df = table.to_polars()
 ```
 
 ### Exporting to Excel (`.xlsx`)
 
-Every extracted `TableGroup` converts directly to a pandas or Polars DataFrame, so exporting a multi-table PDF to a multi-sheet Excel `.xlsx` workbook takes three lines (or use **[TableCSV.com](https://tablecsv.com/pdf-to-excel-csv)** for one-click browser `.xlsx` downloads):
+Each `TableGroup` converts to a pandas or Polars DataFrame, which you can write to a multi-sheet `.xlsx` workbook with `pandas` and `openpyxl`. `to_dataframe()` produces string columns from `to_columns()`, so cast numeric or date columns with `pd.to_numeric()` / `pd.to_datetime()` if you want typed Excel cells (or use [tablecsv.com/pdf-to-excel-csv](https://tablecsv.com/pdf-to-excel-csv) for typed `.xlsx` in the browser):
 
 ```python
 import pandas as pd
@@ -84,7 +84,7 @@ full_json = result.to_json()
 all_markdown = result.to_markdown()
 ```
 
-You can also normalize standalone European number strings directly:
+Standalone European number helper:
 
 ```python
 from pdf_table_extractor import normalize_european_number
@@ -93,11 +93,11 @@ normalize_european_number("-1.234,56 €")  # "-1234.56 €"
 normalize_european_number("12 500,00")  # "12500.00"
 ```
 
-## OCR Quality Telemetry, Logging & Strict Verification
+## OCR Quality Metrics, Logging & Strict Verification
 
-OCR extractions record per-cell confidences on `table.cell_confidences`, surface document-level quality and row/grid reconciliation metrics in `result.to_dict()["quality"]` and `result.to_dict()["reconciliation"]` (also written to `manifest.json`), and emit structured `WARNING` logs through Python's standard `logging` module (`pdf_table_extractor`, attached to `NullHandler()` by default).
+OCR runs store per-cell confidences on `table.cell_confidences` and expose quality and row/grid reconciliation counts in `result.to_dict()["quality"]` and `result.to_dict()["reconciliation"]` (also written to `<stem>_manifest.json`). Warnings are logged via Python's `logging` module under `pdf_table_extractor` (attached to `NullHandler()` by default).
 
-Enable `strict_verification=True` in batch or CI pipelines to fail loudly with `VerificationError` if bordered-grid OCR drops empty rows, falls below the cell fill-ratio or mean OCR confidence thresholds, or finds 0 tables on a non-empty document:
+Set `strict_verification=True` in batch or CI jobs to raise `VerificationError` when bordered-grid OCR drops empty rows, cell fill or mean confidence falls below threshold, or 0 tables are found on a non-empty document:
 
 ```python
 import logging
@@ -112,13 +112,29 @@ try:
     )
 except VerificationError as exc:
     print("Verification failed:", exc.warnings)
-    # Inspect the partial result if needed:
     print(exc.result.to_dict()["quality"])
+```
+
+## Hardware Detection
+
+Inspect available ONNX Runtime / PyTorch GPU providers and fail fast on GPU initialization errors with `strict_device=True`:
+
+```python
+from pdf_table_extractor import ExtractionConfig, extract_tables, probe_hardware
+
+hw = probe_hardware()
+print("Recommended device:", hw.recommended_device)  # "cuda" | "rocm" | "cpu"
+
+result = extract_tables(
+    "report.pdf",
+    ExtractionConfig(device="auto", gpu_id=0, strict_device=True),
+)
+print(f"Ran on: {result.resolved_device} ({result.execution_provider})")
 ```
 
 ## Resource Limits & CSV Safety
 
-If you process untrusted uploads (for example inside a web service or batch worker), `ExtractionConfig` exposes built-in limits and CWE-1236 spreadsheet formula escaping:
+When processing untrusted uploads (in a web service or batch worker), `ExtractionConfig` exposes page/pixel limits and CWE-1236 spreadsheet formula escaping:
 
 ```python
 cfg = ExtractionConfig(
@@ -130,7 +146,7 @@ cfg = ExtractionConfig(
 )
 ```
 
-In `"non_numeric"` mode, plain signed numbers and global currencies (`-$42.50`, `-1.234,56 €`, `-12,500 원`, `-1 234,56 ₽`, `₹1,23,456.78`) stay numeric in Excel, while spreadsheet formulas and cell-reference lookalikes (`=SUM(...)`, `-EUR100`, `-$A$1`, `@CMD`) are safely escaped.
+In `"non_numeric"` mode, plain signed numbers and global currencies (`-$42.50`, `-1.234,56 €`, `-12,500 원`, `-1 234,56 ₽`, `₹1,23,456.78`) stay unprefixed, while formulas and cell-reference lookalikes (`=SUM(...)`, `-EUR100`, `-$A$1`, `@CMD`) are prefixed with a leading apostrophe to prevent formula evaluation.
 
 ## Installing or Registering Languages in Code
 

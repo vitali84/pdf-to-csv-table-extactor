@@ -1,106 +1,32 @@
-# PDF & Image to CSV Table Extractor
+# pdf-to-csv-table-extractor
 
-[![PyPI version](https://img.shields.io/pypi/v/pdf-to-csv-table-extractor)](https://pypi.org/project/pdf-to-csv-table-extractor/)
-[![Live Web App: tablecsv.com](https://img.shields.io/badge/Live_Web_App-tablecsv.com-4f46e5)](https://tablecsv.com)
-[![Python versions](https://img.shields.io/pypi/pyversions/pdf-to-csv-table-extractor)](https://pypi.org/project/pdf-to-csv-table-extractor/)
+[![PyPI](https://img.shields.io/pypi/v/pdf-to-csv-table-extractor)](https://pypi.org/project/pdf-to-csv-table-extractor/)
+[![Python](https://img.shields.io/pypi/pyversions/pdf-to-csv-table-extractor)](https://pypi.org/project/pdf-to-csv-table-extractor/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/LICENSE)
 [![CI](https://github.com/vitali84/pdf-to-csv-table-extactor/actions/workflows/ci.yml/badge.svg)](https://github.com/vitali84/pdf-to-csv-table-extactor/actions/workflows/ci.yml)
-[![PyPI Downloads](https://img.shields.io/pypi/dm/pdf-to-csv-table-extractor)](https://pypistats.org/packages/pdf-to-csv-table-extractor)
-[![PyPkgScore](https://pypkgscore.com/badge/pdf-to-csv-table-extractor.svg)](https://pypkgscore.com/p/pdf-to-csv-table-extractor/)
 
-Extract tables from PDFs, scanned pages, and images into clean CSVs or Python data structures — completely locally, with no Java, Ghostscript, Tesseract, or cloud APIs to install.
+Local Python library and CLI for extracting tables from digital PDFs, scanned PDFs, and images into CSV, JSON, Markdown, or DataFrames. No Java, Ghostscript, Poppler, or Tesseract required.
 
-If a document has multiple tables across pages, tables with matching columns are merged into one CSV (whether headers repeat on each page or not), while unrelated tables stay in separate files. Digital PDFs are read straight from the PDF text layer; scanned pages and images fall back to local RapidOCR automatically.
+Digital pages read word boxes directly from the PDF text layer via `pypdfium2`. Scanned pages, images, Bates-stamped hybrid PDFs, and broken font maps fall back to OpenCV grid detection and local RapidOCR (ONNX Runtime). Matching tables across pages merge into one CSV (whether headers repeat or not); unrelated tables stay in separate files.
 
-> **Runs offline:** Nothing leaves your machine. Once the OCR models you need are cached (or pre-installed with `pdf2csv-tables languages install`), extraction works completely air-gapped.
->
-> **Want to try it without installing Python?** Upload a file at **[TableCSV.com](https://tablecsv.com)** (runs this library in memory and exports native multi-sheet **Excel `.xlsx`**, CSV, Markdown, JSON, and ZIP). For commercial API access, custom layouts, or on-prem support, use the **[TableCSV Contact Form](https://tablecsv.com/?topic=api#contact)**.
+A free browser frontend built on this package runs at [tablecsv.com](https://tablecsv.com), with technical notes on the implementation at [tablecsv.com/blog](https://tablecsv.com/blog).
 
----
+## Install
 
-## What It Handles
-
-- **PDFs and images through one interface:** Pass a PDF, a single image (`.png`, `.jpg`, `.webp`, `.tif`, `.bmp`, including multi-frame TIFFs), a list of images, a folder of scans (naturally sorted `page_1.png`, `page_2.png`, ..., `page_10.png`), `PIL.Image`, or raw `bytes`.
-- **Fast on digital PDFs, automatic OCR on scans (`--text-source auto`):** Digital PDFs already contain exact word coordinates, so reading them via `pypdfium2` avoids OCR altogether (16-page `warn_report.pdf` finishes in ~0.26 s with zero OCR typos). Image-only scans, pasted raster tables on Bates-stamped PDFs, and broken font encodings automatically fall back to RapidOCR. You can force either mode with `--text-source ocr` or `--text-source native`.
-- **Multi-table layout detection & automatic scan orientation:** Finds all bordered tables on a page while ignoring surrounding text, logos, and decorative page frames. Automatically detects and corrects per-page 90°/180°/270° rotated scans (`--auto-rotate`, on by default, including Bates-stamped hybrid scans), straightens tilted scans (`--deskew`), downscales oversized 12–48 MP camera photos (`--max-image-dim 3200`), handles horizontally merged cells, splits tall unruled row bands without breaking wrapped multi-line cells, and detects whitespace-aligned borderless tables (`--borderless`).
-- **Global number formats, European Excel exports & OCR verification:** Supports configurable CSV delimiters (`--delimiter ',' | ';' | 'tab' | '|'`), opt-in European number normalization (`--normalize-numbers european`: `1.234,56` / `-45,00 €` → `1234.56` / `-45.00 €`), and CWE-1236 formula protection (`--sanitize-formulas non_numeric`) that preserves signed global currencies (`-$42.50`, `-1.234,56 €`, `-12,500 원`, `-1 234,56 ₽`, `₹1,23,456.78`) identically across digital and scanned PDFs. Tracks per-cell OCR confidence, logs geometry-vs-OCR verification warnings via Python's `logging` (`pdf_table_extractor`), and offers `--strict` / `strict_verification=True` (exit code `3` / `VerificationError`) for fail-loud batch pipelines.
-- **Multi-page merging without losing page order:**
-  - Merges tables whose headers repeat on every page (and strips the duplicate headers unless you pass `--keep-repeated-headers`).
-  - Merges headerless continuation pages by checking column count, column data types, and horizontal column alignment (including slightly shifted duplex scans).
-  - Flattens 2-row stacked spanning headers and moves full-width banner rows into `schema.title` in `manifest.json`.
-  - Keeps tables with different headers in separate CSVs, even when they happen to have the same number of columns.
-  - When running across multiple CPU workers (`--workers` / `-j`), pages are extracted in parallel and reassembled in strict page order before merging, so row order never scrambles.
-- **51 built-in OCR languages + `--lang auto`:** Includes English, 26 Latin languages, Cyrillic, Chinese, Japanese, Korean, Devanagari, Thai, Greek, Tamil, Telugu, Kannada, and four right-to-left scripts — Arabic, Persian, Urdu, and Hebrew (`he`). Passing `--lang auto` handles English, Latin, Chinese, and Japanese in one pass, and probes any other locally installed script packs automatically without downloading anything behind your back. You can also plug in your own ONNX recognition model + character dict.
-- **Bounded memory & hardware acceleration:** Streams pages lazily (`<= 1` rendered page in RAM with `--workers 1`, `<= N` pages in flight with `--workers N`). Supports CPU, NVIDIA CUDA, and AMD ROCm, plus ready-to-build Docker images.
-
----
-
-## How It Compares
-
-| Capability | `pdf-to-csv-table-extractor` | Camelot | Tabula-py | pdfplumber | Docling |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **No external OS binaries** *(no Java / Ghostscript / Tesseract / Poppler)* | **Yes** | No *(Ghostscript)* | No *(Java JVM)* | **Yes** | **Yes** |
-| **Digital PDFs (native text layer)** | **Yes** *(0.26 s / 16p)* | Yes | Yes | Yes | Yes |
-| **Scanned PDFs, rotated/tilted scans & image folders** | **Yes** *(auto-rotate + deskew + RapidOCR)* | No | No | No | Yes *(heavier DL models)* |
-| **Stamped / hybrid scans** *(vector text + raster scan)* | **Yes** *(auto fallback)* | No | No | No | Yes |
-| **Multi-page schema-matched CSV merging** *(repeated + headerless)* | **Yes** *(automatic)* | Manual | Manual | Manual | Manual |
-| **Lightweight install & CPU / CUDA / ROCm** | **Yes** *(ONNX Runtime / PyTorch)* | CPU | CPU | CPU | PyTorch / heavy |
-| **Outputs** | CSV, ZIP, JSON, Markdown, DataFrame, Polars | CSV, JSON, DataFrame | CSV, JSON, DataFrame | Lists / dicts | Markdown, JSON, DocTags |
-
-See the full feature breakdown and reproducible CPU/GPU timings at [tablecsv.com/compare](https://tablecsv.com/compare) (or test image/scan extraction directly in the browser at [tablecsv.com/image-to-csv](https://tablecsv.com/image-to-csv)).
-
----
-
-## How the Pipeline Works
-
-```text
-  Input: PDF / Image(s) / Folder / bytes
-                   │
-                   ▼
-   1. Streaming loader (pypdfium2 raster + native text boxes, or PIL w/ EXIF & 3200px cap)
-                   │
-                   ▼   [Bounded in-flight window via --workers / -j / PDF2CSV_WORKERS]
-   2. Preprocessing (per-page 90°/180°/270° auto-rotate + auto-deskew on scans)
-                   │
-                   ▼
-   3. OpenCV table detector (bordered grids, horizontal merges, sub-rows, borderless)
-                   │
-          ┌────────┴────────────────────────────┐
-          ▼ (--text-source auto: digital PDF)   ▼ (scans / images / --text-source ocr)
-   3a. Native PDF text layer             3b. RapidOCR (Adaptive Det + Selective table Rec)
-       (exact PDFium word boxes,             ◄── Built-in / custom ONNX language packs
-        ~11 ms/page, zero OCR typos)         ◄── CPU / NVIDIA CUDA / AMD ROCm
-          └────────┬────────────────────────────┘
-                   ▼   [Reassembled in strict page order before merging]
-   4. Schema & merge engine (header match, headerless continuations,
-                             banner strip, stacked header flatten)
-                   │
-                   ▼
-   5. Per-schema CSVs / Python objects + manifest.json + optional debug overlays
-```
-
----
-
-## Installation
-
-Requires **Python 3.11 – 3.14** on Linux, macOS, or Windows.
+Requires Python 3.11–3.14 on Linux, macOS, or Windows.
 
 ```bash
-# Standard install (CPU-ready, no external OS binaries)
 pip install pdf-to-csv-table-extractor
 
-# Optional Arabic / Persian / Urdu RTL extra (installs python-bidi; not needed for Hebrew)
+# Optional: needed for Arabic, Persian, or Urdu OCR (installs python-bidi; not needed for Hebrew)
 pip install "pdf-to-csv-table-extractor[rtl]"
 
-# With uv
-uv add pdf-to-csv-table-extractor
-
-# Or run one-off without setting up a virtualenv
+# Or run once without installing
 uvx --from pdf-to-csv-table-extractor pdf2csv-tables extract document.pdf -o output/
 ```
 
 <details>
-<summary>Installing from a local git clone</summary>
+<summary>Install from a git clone</summary>
 
 ```bash
 git clone https://github.com/vitali84/pdf-to-csv-table-extactor.git
@@ -110,19 +36,93 @@ uv sync   # or: pip install .
 
 </details>
 
----
+## Quick Start
+
+```bash
+# Digital PDF, scanned PDF, image, or folder of images
+pdf2csv-tables extract report.pdf -o output/
+
+# European Excel CSV (semicolon delimiter, dot-decimal normalization, UTF-8 BOM)
+pdf2csv-tables extract rechnung.pdf --delimiter ";" --normalize-numbers european --utf8-bom -o output/
+```
+
+```python
+from pdf_table_extractor import extract_tables
+
+result = extract_tables("report.pdf")
+for table in result:
+    print(table.slug, table.headers, f"rows={len(table)}", f"pages={table.page_numbers}")
+    table.to_csv(f"output/{table.slug}.csv")
+    records = table.to_records()  # list[dict[str, str]]
+    markdown = table.to_markdown()  # GFM table
+```
+
+Once the OCR models you need are cached (or pre-installed with `pdf2csv-tables languages install`), extraction runs offline with no network access.
+
+## Pipeline Overview
+
+```text
+  Input: PDF / Image(s) / Folder / PIL.Image / bytes
+                   │
+                   ▼
+   1. Streaming loader (pypdfium2 raster + native text boxes, or PIL w/ EXIF & 3200px cap)
+                   │
+                   ▼   [Bounded in-flight window via --workers / -j / PDF2CSV_WORKERS]
+   2. Preprocessing (auto-deskew, optional denoise; 90°/180°/270° auto-rotate + re-deskew on scans)
+                   │
+                   ▼
+   3. OpenCV table detector (bordered grids, horizontal merges, sub-rows, borderless)
+                   │
+          ┌────────┴────────────────────────────┐
+          ▼ (--text-source auto: digital PDF)   ▼ (scans / images / --text-source ocr)
+   3a. Native PDF text layer             3b. RapidOCR (Adaptive Det + Selective table Rec)
+       (exact PDFium word boxes)             ◄── Built-in / custom ONNX language packs
+                                             ◄── CPU / NVIDIA CUDA / AMD ROCm
+          └────────┬────────────────────────────┘
+                   ▼   [Reassembled in page order before merging]
+   4. Schema & merge engine (header match, headerless continuations,
+                             banner strip, stacked header flatten)
+                   │
+                   ▼
+   5. Per-schema CSVs / Python objects + <stem>_manifest.json + optional debug overlays
+```
+
+Summary of defaults:
+- `--text-source auto` decides per page: digital pages read `pypdfium2` word boxes; image-only scans, pasted raster tables on Bates-stamped pages, and broken `/ToUnicode` font maps fall back to RapidOCR.
+- `open_input_pages()` streams pages lazily (`<= 1` rendered page in RAM with `workers=1`, `<= N` in flight with `workers=N`), reassembling parallel workers in page order before schema merging.
+- Built-in OCR packs cover 51 languages across 15 RapidOCR script models plus a built-in Hebrew (`he`) SVTRv2 model, including 4 RTL scripts (`ar`, `fa`, `ur`, `he`). `--lang auto` checks `PP-OCRv6` first and probes only locally installed packs when confidence drops.
+- CSV export supports configurable delimiters (`,`, `;`, `tab`, `|`), opt-in European number normalization, UTF-8 BOM, CWE-1236 formula escaping, per-cell OCR confidence tracking, and `--strict` verification (exit code `3`).
+
+## Comparison
+
+| Capability | `pdf-to-csv-table-extractor` | Camelot | Tabula-py | pdfplumber | Docling |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| No external OS binaries (Java / Ghostscript / Tesseract / Poppler) | Yes | No (Ghostscript) | No (JVM) | Yes | Yes |
+| Digital PDFs (native text layer) | Yes | Yes | Yes | Yes | Yes |
+| Scanned PDFs, rotated/tilted scans & image folders | Yes | No | No | No | Yes |
+| Stamped / hybrid scans (vector text + raster scan) | Yes | No | No | No | Yes |
+| Automatic multi-page schema merging | Yes | Manual | Manual | Manual | Manual |
+| Hardware support | CPU / CUDA / ROCm | CPU | CPU | CPU | CPU / GPU |
+| Outputs | CSV, ZIP, JSON, Markdown, DataFrame, Polars | CSV, JSON, Excel, HTML, DataFrame | CSV, JSON, DataFrame | Lists / dicts | Markdown, JSON, HTML, DataFrame, DocTags |
+
+When another tool is a better fit:
+- Use `pdfplumber` if you only process digital PDFs and want low-level access to raw character/line coordinates.
+- Use `Docling` if you need full-document conversion (headings, body paragraphs, figures, equations) rather than table extraction.
+- Keep `Camelot` or `Tabula-py` if you already have working digital-only pipelines tuned around them.
+
+Detailed comparison and benchmarks: [tablecsv.com/compare](https://tablecsv.com/compare).
 
 ## Examples
 
-> *Note:* The sample PDFs under `samples/` live in the [GitHub repo](https://github.com/vitali84/pdf-to-csv-table-extactor/tree/master/samples) and are left out of the PyPI wheel to keep installs small. Substitute any PDF, image, or folder on your machine.
+Sample PDFs under `samples/` live in the [GitHub repo](https://github.com/vitali84/pdf-to-csv-table-extactor/tree/master/samples) and are excluded from the PyPI wheel to keep package size small.
 
-### 1. Basic PDF Extraction
+### 1. Basic PDF extraction
 
 ```bash
 pdf2csv-tables extract samples/warn_report.pdf --pages 1 -o output/ --debug-dir debug_out/
 ```
 
-This skips the agency logo, title block, and footer note, picks up the 7-column header and all **36 data rows**, and writes a schema-named CSV plus `manifest.json`:
+Skips the agency logo, title block, and footer, extracts the 7-column header and all 36 rows on page 1, and writes a schema-named CSV plus `warn_report_manifest.json`:
 
 | Notice Date | Effective | Received | Company | City | No. Of | Layoff/Closure |
 | :--- | :--- | :--- | :--- | :--- | ---: | :--- |
@@ -132,7 +132,7 @@ This skips the agency logo, title block, and footer note, picks up the 7-column 
 | 07/01/2015 | 09/02/2015 | 07/01/2015 | Leidos | El Segundo | 72 | Layoff Permanent |
 | 07/01/2015 | 09/30/2016 | 07/01/2015 | Bosch Healthcare Systems, Inc. | Palo Alto | 55 | Closure Permanent |
 
-<sub>First 5 of 36 rows from <code>samples/warn_report.pdf</code> (page 1). Drop <code>--pages 1</code> to extract and merge all 16 pages (643 rows) in ~0.26 s via the native PDF text layer.</sub>
+<sub>First 5 of 36 rows from <code>samples/warn_report.pdf</code> (page 1). Drop <code>--pages 1</code> to extract and merge all 16 pages (643 rows) via the native PDF text layer.</sub>
 
 <details>
 <summary>Output files &amp; raw CSV excerpt</summary>
@@ -160,11 +160,7 @@ Notice Date,Effective,Received,Company,City,No. Of,Layoff/Closure
   <sub><em>Debug overlay (<code>--debug-dir</code>): amber marks the detected header row; blue outlines each cell.</em></sub>
 </p>
 
----
-
-### 2. Single Images, Image Lists & Scan Folders
-
-Images go through the exact same pipeline as PDF pages, including deskewing and cross-page merging:
+### 2. Images, image lists & scan folders
 
 ```bash
 # Single image (.png, .jpg, .jpeg, .webp, .tif, .tiff, .bmp)
@@ -180,15 +176,13 @@ pdf2csv-tables extract page_1.png page_2.png page_3.png -o output/
 pdf2csv-tables extract invoice_a.png invoice_b.png --separate-images -o output/
 ```
 
----
-
-### 3. Multiple Tables & Prose on One Page
+### 3. Multiple tables on one page
 
 ```bash
 pdf2csv-tables extract samples/multiple_tables.pdf -o output/ --debug-dir debug_out/
 ```
 
-Prose between tables is ignored and each table lands in its own CSV (`G1` blue 4-column table, `G2` green 3-column table):
+Prose between tables is ignored and each table writes to its own CSV (`G1` blue 4-column table, `G2` green 3-column table):
 
 ```text
 output/
@@ -200,12 +194,10 @@ output/
 <p align="center">
   <img src="https://raw.githubusercontent.com/vitali84/pdf-to-csv-table-extactor/master/images/multi_table_overlay.png" alt="Multi-table debug overlay" width="680" />
   <br />
-  <sub><em>Two separate tables on one page (<code>G1</code> blue 4-column, <code>G2</code> green 3-column) with middle prose ignored.</em></sub>
+  <sub><em>Two separate tables on one page (<code>G1</code> blue 4-column, <code>G2</code> green 3-column) with prose ignored.</em></sub>
 </p>
 
----
-
-### 4. Tilted Scan with Stacked Spanning Headers
+### 4. Tilted scan with stacked headers
 
 ```bash
 pdf2csv-tables extract samples/foo_scanned.pdf \
@@ -215,7 +207,7 @@ pdf2csv-tables extract samples/foo_scanned.pdf \
   --debug-dir debug_out/
 ```
 
-On [samples/foo_scanned.pdf](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/samples/foo_scanned.pdf) (an image-only scan tilted ~1.8° with paper grain and JPEG compression), the extractor straightens the scan (`-1.74°`), skips headings and bullet text, flattens the merged `Percent Fuel Savings` header span, and writes `output/foo_scanned_table_01_cycle_name_ki_1_km_distance_mi.csv`:
+On [samples/foo_scanned.pdf](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/samples/foo_scanned.pdf) (a JPEG scan tilted ~1.8°), the extractor deskews the image (`-1.74°`), skips headings and bullet prose, flattens the merged `Percent Fuel Savings` header span, and writes `output/foo_scanned_table_01_cycle_name_ki_1_km_distance_mi.csv`:
 
 ```csv
 Cycle Name,KI (1/km),Distance (mi),Percent Fuel Savings - Improved Speed,Percent Fuel Savings - Decreased Accel,Percent Fuel Savings - Eliminate Stops,Percent Fuel Savings - Decreased Idle
@@ -232,356 +224,211 @@ Cycle Name,KI (1/km),Distance (mi),Percent Fuel Savings - Improved Speed,Percent
   <sub><em>Tilted JPEG scan auto-deskewed (<code>-1.74°</code>) with stacked <code>Percent Fuel Savings</code> spanning header flattened.</em></sub>
 </p>
 
----
-
-### 5. Multi-Page Documents with Mixed Schemas
-
-When a report mixes cover pages, different tables on the same page, repeated headers on some pages, and headerless continuations on others:
+### 5. Multi-page documents & CLI options
 
 ```bash
+# Schema-grouped multi-page merge with ZIP bundle and UTF-8 BOM
 pdf2csv-tables extract quarterly_report.pdf -o output/ --merge schema --zip --utf8-bom
-```
 
-Matching tables are stitched into one CSV per schema while unrelated tables stay separate:
-
-```text
-output/
-├── quarterly_report_table_01_date_merchant_category.csv   # Pages 2, 3 (continuation), 5 (dedup header)
-├── quarterly_report_table_02_metric_value.csv             # Pages 2, 5 (dedup header)
-├── quarterly_report_table_03_sku_product_qty.csv          # Page 3
-├── quarterly_report_table_04_employee_department_ext.csv  # Page 6 (borderless)
-├── quarterly_report_manifest.json
-└── quarterly_report_tables.zip
-```
-
-Grouping options:
-- `--merge schema` *(default)* — group by headers and continuations into one CSV per schema
-- `--merge none` — write a separate CSV for every individual table
-- `--merge all` — concatenate all tables into a single CSV
-- `--deduplicate-headers` *(default)* / `--keep-repeated-headers` — strip or keep repeated header rows on later pages
-
----
-
-### 6. Text-Source Routing & Multi-Core Workers
-
-```bash
-# 16-page report with headerless continuations -> 643 rows in ~0.26 s (native text + auto workers)
-pdf2csv-tables extract samples/warn_report.pdf --no-borderless -o output/
-
-# Force RapidOCR (useful if a PDF has broken font encodings) across 4 CPU workers
+# Force RapidOCR across 4 CPU workers (useful on broken /ToUnicode fonts)
 pdf2csv-tables extract samples/warn_report.pdf --pages 1-3 --no-borderless --text-source ocr -j 4 -o output/
 
-# Strict native PDF text only (never runs OCR; ignores image-only pages)
+# Native PDF text only (never runs OCR)
 pdf2csv-tables extract samples/background_checks.pdf --no-borderless --text-source native -o output/
 
-# Banner titles & wrapped cells -> banner moves to schema.title in manifest.json
-pdf2csv-tables extract samples/twotables_1.pdf -o output/
-
-# European Excel export (semicolon delimiter + UTF-8 BOM + dot-decimal normalization)
-pdf2csv-tables extract rechnung.pdf --delimiter ";" --normalize-numbers european --utf8-bom -o output/
-
-# Fail-loud batch pipeline (exit code 3 if OCR drops grid rows or falls below quality thresholds)
+# Exit code 3 if OCR drops bordered rows or fails quality thresholds
 pdf2csv-tables extract scanned_ledger.pdf --lang auto --strict -o output/
 ```
 
-Useful performance, formatting, and verification flags:
-- `--text-source auto|ocr|native` *(default: `auto`)* — uses the PDF text layer when available and falls back to RapidOCR on scans or garbled fonts.
-- `--workers / -j <N>` or `PDF2CSV_WORKERS=<N>` *(default: `0` = auto)* — parallel CPU page workers (`0` scales up to 4 workers for native PDFs and CPU OCR; `1` keeps at most 1 page in RAM; GPU OCR stays single-worker to avoid VRAM contention).
-- `--auto-rotate / --no-auto-rotate` *(default: on)* — automatically detects and rotates 90°/180°/270° sideways or upside-down scans page by page, then re-checks deskew once upright.
-- `--max-image-dim <PX>` *(default: `3200`, `0` to disable)* — proportionally downscales oversized raw raster photos before grid detection and OCR.
-- `--delimiter ","|";"|tab|"|"` *(default: `","`)* — CSV field delimiter (`";"` for European Excel, `tab` for TSV).
-- `--normalize-numbers none|european` *(default: `none`)* — keeps cell text verbatim (`none`) or converts European formatted numbers (`1.234,56`, `-45,00 €`, `1 234,56`) to dot-decimal (`1234.56`, `-45.00 €`) in CSV exports.
-- `--strict` *(default: off)* — exits with code `3` if OCR quality or bordered-grid geometry verification gates fire (dropped empty grid rows, low cell fill ratio, low mean OCR confidence, or 0 tables on a non-empty document).
-- `--min-confidence <0-100>` *(default: `40`)* — drop OCR tokens below this confidence.
-- `--implicit-rows / --no-implicit-rows` *(default: on)* — split tall unruled data bands into individual rows.
-- `--fallback-render / --no-fallback-render` *(default: on)* — fall back to page rendering if `--pdf-mode embedded` encounters vector pages.
+Common flags:
+- `-m, --merge schema|none|all` (default `schema`): group matching tables into one CSV per schema, keep each table separate, or concatenate all tables.
+- `--deduplicate-headers` (default) / `--keep-repeated-headers`: strip or keep repeated headers on later pages.
+- `--text-source auto|ocr|native` (default `auto`): native PDF text with OCR fallback, forced OCR, or native only.
+- `--workers / -j <N>` or `PDF2CSV_WORKERS=<N>` (default `0` = auto): parallel CPU workers (`0` caps at 4 for native PDFs and CPU OCR; `1` keeps at most 1 page in RAM; GPU stays at 1 worker).
+- `--auto-rotate / --no-auto-rotate` (default on): detect and correct 90°/180°/270° rotated scans during OCR (re-checks deskew once upright).
+- `--max-image-dim <PX>` (default `3200`, `0` to disable): downscale oversized raw raster images.
+- `--delimiter ","|";"|tab|"|"` (default `","`): CSV field delimiter.
+- `--normalize-numbers none|european` (default `none`): leave text verbatim or normalize European numbers (`1.234,56`, `-45,00 €`) to dot-decimal (`1234.56`, `-45.00 €`) in CSV exports.
+- `--sanitize-formulas none|non_numeric|strict` (default `none`): CWE-1236 formula escaping (`non_numeric` keeps signed global numbers/currencies unprefixed).
+- `--strict` (default off): exit with code `3` if bordered-grid OCR drops empty rows, cell fill or mean confidence falls below threshold, or 0 tables are found on a non-empty document.
+- `--min-confidence <0-100>` (default `40`), `--implicit-rows / --no-implicit-rows` (default on), `--borderless / --no-borderless` (default on).
 
----
+See [CLI Usage](https://pdf-to-csv-table-extactor.readthedocs.io/en/latest/cli/) for the full flag and exit-code reference.
 
-### 7. OCR Languages, Auto-Detection & Custom Models
+### 6. OCR languages & custom models
 
-OCR defaults to English (`en`). Built-in models download on demand the first time you use them, or you can pre-install them up front for offline runs and `--lang auto`:
+OCR defaults to English (`en`). Built-in models download on first use, or can be pre-installed for offline runs and `--lang auto`:
 
 ```bash
-# See built-in, cached/installed, custom, and plugin language packs
-pdf2csv-tables languages
-
-# Pre-download models for offline use or --lang auto
-pdf2csv-tables languages install de ru he ar ja
-
-# Auto-detect the script across locally installed models, or pick a language directly
+pdf2csv-tables languages                           # list built-in, cached, custom & plugin packs
+pdf2csv-tables languages install de ru he ar ja    # pre-download for offline use / --lang auto
 pdf2csv-tables extract invoice_scan.pdf --lang auto
-pdf2csv-tables extract rechnung.pdf --lang de
 pdf2csv-tables extract hebrew_invoice.pdf --lang he
-export PDF2CSV_LANG=ru
-pdf2csv-tables extract report.pdf
 
-# Add your own RapidOCR / PaddleOCR ONNX model + character dictionary
+# Register a custom RapidOCR / PaddleOCR ONNX model + character dict
 pdf2csv-tables languages add hy \
   --model ./armenian_rec.onnx \
   --dict ./armenian_keys.txt \
   --name "Armenian" \
   --aliases hye,armenian
 
-# Or install a portable folder / .zip pack containing language.json + model + dict
+# Or install a portable folder / .zip pack (language.json + model + dict)
 pdf2csv-tables languages install ./armenian_pack.zip
-
-# Remove a custom pack or cached model
 pdf2csv-tables languages remove hy
 ```
 
-A few notes on languages:
-- Models are stored under `~/.local/share/pdf-to-csv-table-extractor/languages` by default. Override with `--lang-dir` or `PDF2CSV_LANG_DIR`.
-- **`--lang auto`** runs the default `PP-OCRv6` model first (which already covers English, Latin languages, Chinese, and Japanese in one pass). If confidence is low, it probes only models that are already installed locally — it will never trigger surprise downloads during extraction. On multi-page scans with cover or numeric-only pages, it defers locking the language until the first text-bearing table page, then reuses the winner on the rest of the document.
-- **RTL languages:** Arabic, Persian, and Urdu (`ar`, `fa`, `ur`) need `pip install "pdf-to-csv-table-extractor[rtl]"` (for `python-bidi`). Built-in Hebrew (`he`, using the Apache-2.0 [`Rivok/paddleocr-hebrew`](https://huggingface.co/Rivok/paddleocr-hebrew) SVTRv2 INT8 CTC model) outputs logical Unicode order directly and works out of the box without `[rtl]`.
-- Third-party packages can expose language packs via entry points in `pyproject.toml`:
+Notes:
+- Models cache under `~/.local/share/pdf-to-csv-table-extractor/languages` (`--lang-dir` or `PDF2CSV_LANG_DIR` overrides this).
+- `--lang auto` runs `PP-OCRv6` first (English, Latin, Chinese, Japanese) and probes only models already installed locally when confidence is low. On multi-page scans starting with cover or numeric-only pages, locking waits for the first text-bearing table page.
+- Arabic, Persian, and Urdu (`ar`, `fa`, `ur`) require `pip install "pdf-to-csv-table-extractor[rtl]"` (for `python-bidi`). Hebrew (`he`, using the Apache-2.0 [`Rivok/paddleocr-hebrew`](https://huggingface.co/Rivok/paddleocr-hebrew) SVTRv2 INT8 CTC model) outputs logical Unicode directly without `[rtl]`.
+- Third-party packages can expose packs via the `pdf_table_extractor.languages` entry-point group in `pyproject.toml`.
 
-```toml
-[project.entry-points."pdf_table_extractor.languages"]
-armenian = "my_armenian_pack:get_language_pack"
-```
+### 7. Python API
 
----
-
-### 8. Python API
-
-`extract_tables` (also aliased as `extract_pdf_tables`) accepts PDF paths, image paths, folders of images, lists of images, `PIL.Image`, or raw `bytes`:
+`extract_tables` (alias `extract_pdf_tables`) accepts a file path, image path, directory, list of inputs, `PIL.Image`, or raw `bytes`:
 
 ```python
 from pathlib import Path
-from pdf_table_extractor import (
-    ExtractionConfig,
-    LanguagePack,
-    extract_tables,
-    install_language,
-    register_language,
-)
+from pdf_table_extractor import ExtractionConfig, extract_tables
 
-# Works with a PDF, image, folder, list of images, PIL.Image, or raw bytes
 result = extract_tables("samples/foo.pdf")
-# result = extract_tables("scan_page1.png")
-# result = extract_tables("./monthly_scans/")
-# result = extract_tables(["page_1.png", "page_2.png", "page_3.png"])
-# result = extract_tables(Path("samples/foo.pdf").read_bytes())
-
-print(len(result))  # number of logical tables
-print(f"native={result.native_text_pages}p, ocr={result.ocr_pages}p")
+print(len(result), f"native={result.native_text_pages}p, ocr={result.ocr_pages}p")
 
 for table in result:
-    print(table.slug, table.headers, f"rows={len(table)}", f"pages={table.page_numbers}")
-
-    # Built-in formats (no extra dependencies)
-    records = table.to_records()  # list[dict[str, str]]
-    columns = table.to_columns()  # dict[str, list[str]]
-    rows = table.to_rows()  # list[list[str]]
+    records = table.to_records()      # list[dict[str, str]]
+    columns = table.to_columns()      # dict[str, list[str]]
+    rows = table.to_rows()            # list[list[str]]
     csv_str = table.to_csv_string()
-    md = table.to_markdown()  # GFM table (handy for LLM/RAG pipelines)
+    md = table.to_markdown()          # GFM table
     js = table.to_json()
-
-    # Optional DataFrames (lazy import if pandas / polars is installed)
+    # Optional DataFrames (lazy import when pandas / polars is installed):
     # df = table.to_dataframe()
     # pl_df = table.to_polars()
 
-# Export all extracted tables into one multi-sheet Excel (.xlsx) workbook (requires pandas + openpyxl)
+# Export to multi-sheet Excel (.xlsx) via pandas + openpyxl.
+# Note: to_dataframe() holds string columns; cast numeric/date columns with
+# pd.to_numeric() / pd.to_datetime() if you need typed Excel cells.
 # import pandas as pd
 # with pd.ExcelWriter("output/all_tables.xlsx") as writer:
 #     for table in result:
 #         table.to_dataframe().to_excel(writer, sheet_name=f"Table_{table.group_id}", index=False)
 
-# Index by position, slice, or slug, or export the whole document
-first_table = result[0]
-first_two = result[:2]
-all_records = result.to_records()  # {slug: list[dict[str, str]]}
-full_dict = result.to_dict()
-full_json = result.to_json()
-all_md = result.to_markdown()
-
-# Pre-install a built-in language or register a custom ONNX model in code
-install_language("he")
-register_language(
-    LanguagePack(
-        code="custom_font",
-        name="Custom Font",
-        model_path=Path("./custom_rec.onnx"),
-        keys_path=Path("./custom_keys.txt"),
-    )
-)
-
-# Custom config + file export
 cfg = ExtractionConfig(
-    pdf_mode="embedded",  # extracts raw PDF scans; falls back to render on vector pages
-    text_source="auto",  # "auto" | "ocr" | "native"
-    workers=0,  # 0 = auto, 1 = sequential, N = explicit worker count
+    pdf_mode="embedded",
+    text_source="auto",
+    workers=0,
     pages="1-5",
-    ocr_lang="auto",  # "auto" | "en" | "de" | "ru" | "he" | "ar" | ...
-    ocr_lang_hint="he",  # optional hint checked first during auto-detect
-    auto_rotate=True,  # per-page 90°/180°/270° scan rotation detection
-    merge="schema",  # "schema" | "none" | "all"
+    ocr_lang="auto",
+    ocr_lang_hint="he",
+    auto_rotate=True,
+    merge="schema",
     deduplicate_headers=True,
-    csv_delimiter=";",  # "," | ";" | "\t" | "|"
-    normalize_numbers="european",  # "none" | "european"
-    strict_verification=False,  # set True to raise VerificationError on OCR quality anomalies
-    device="auto",  # "auto" | "cpu" | "cuda" | "rocm"
+    csv_delimiter=";",
+    normalize_numbers="european",
+    strict_verification=False,
+    device="auto",
     debug_dir=Path("debug_out"),
 )
 res = extract_tables("./scanned_folder/", cfg)
 print("Detected OCR language:", res.detected_ocr_lang)
-print("Auto-rotated pages:", res.rotated_pages)  # e.g. {2: 270, 4: 180}
-print("Quality telemetry:", res.to_dict()["quality"])
+print("Auto-rotated pages:", res.rotated_pages)
+print("Quality metrics:", res.to_dict()["quality"])
 res.export_csvs("output/", write_manifest=True, utf8_bom=True)
 res.export_zip("output/all_tables.zip")
 ```
 
----
+See [Python API](https://pdf-to-csv-table-extactor.readthedocs.io/en/latest/api/) for `VerificationError`, `normalize_european_number`, `probe_hardware`, `LanguagePack`, and resource limits.
 
-## GPU Acceleration (NVIDIA CUDA & AMD ROCm)
+## GPU Acceleration (CUDA & ROCm)
 
-Digital PDFs already finish in milliseconds on CPU. GPU acceleration matters for **scanned PDFs, image folders, and `--text-source ocr` runs**, where RapidOCR makes up 85%–97% of total runtime. `--device auto` picks up a working GPU automatically and falls back to CPU if none is available.
+Digital PDFs finish in milliseconds on CPU. GPU acceleration matters for scanned PDFs, image folders, and `--text-source ocr`, where RapidOCR accounts for 85%–97% of runtime. `--device auto` picks an available GPU and falls back to CPU otherwise (or inspect programmatically via `probe_hardware()`).
 
-### 1. Check What's Installed
+Check detected providers:
 
 ```bash
 pdf2csv-tables doctor
 ```
 
-Look for `Recommended --device: cuda` (NVIDIA) or `Recommended --device: rocm` (AMD).
-
-### 2. Install a GPU Runtime
-
-#### NVIDIA CUDA
-
-`onnxruntime` and `onnxruntime-gpu` share the same package namespace, so swap the CPU wheel out after installing:
+**NVIDIA CUDA** (`onnxruntime` and `onnxruntime-gpu` share a namespace, so uninstall the CPU wheel first):
 
 ```bash
-# With pip
 pip install pdf-to-csv-table-extractor
 pip uninstall -y onnxruntime && pip install "onnxruntime-gpu>=1.18.0"
-
-# Inside a uv-managed repo venv (use `uv run --no-sync` afterwards so uv keeps the GPU wheel)
-uv pip uninstall onnxruntime
-uv pip install "onnxruntime-gpu>=1.18.0"
 ```
 
-#### AMD ROCm (Linux)
-
-Make sure your user is in the `render` and `video` groups (`sudo usermod -aG render,video "$USER"` and re-login) so `/dev/kfd` and `/dev/dri` are accessible.
+**AMD ROCm (Linux)** (add your user to the `render` and `video` groups):
 
 ```bash
-# Option A (Recommended — activates RapidOCR's PyTorch HIP engine)
-# Replace rocm7.1 with your ROCm version (e.g. rocm6.2, rocm6.4, rocm7.1):
+# Option A: RapidOCR PyTorch HIP engine (match your ROCm version)
 pip install torch --index-url https://download.pytorch.org/whl/rocm7.1
-# Or with uv:
-uv pip install torch --index-url https://download.pytorch.org/whl/rocm7.1
 
-# Option B (ONNX Runtime MIGraphX — requires host MIGraphX matching your ROCm release)
-pip uninstall -y onnxruntime
-pip install onnxruntime-migraphx
+# Option B: ONNX Runtime MIGraphX (requires matching host MIGraphX)
+pip uninstall -y onnxruntime && pip install onnxruntime-migraphx
 ```
 
-> **First-run warmup on AMD ROCm:** MIOpen compiles and caches convolution kernels in `~/.config/miopen/` the first time it sees a new image shape (~15–20 s once). After that, cached kernels run at full speed.
-
-### 3. Run on GPU
+First run on a new AMD GPU spends ~15–20 s compiling MIOpen kernels into `~/.config/miopen/`; later runs reuse the cache.
 
 ```bash
-# Auto-detect GPU (default)
-pdf2csv-tables extract samples/warn_report.pdf -o output/
-
-# Target NVIDIA CUDA or AMD ROCm explicitly
 pdf2csv-tables extract samples/warn_report.pdf --device cuda -o output/
 pdf2csv-tables extract samples/warn_report.pdf --device rocm -o output/
-
-# Pick a specific GPU and fail fast if GPU init fails (handy in CI / batch jobs)
 pdf2csv-tables extract samples/warn_report.pdf --device cuda --gpu-id 1 --strict-device -o output/
-
-# Force CPU even when a GPU is present
 pdf2csv-tables extract samples/warn_report.pdf --device cpu -j 4 -o output/
 ```
 
-In Python:
+## Docker
 
-```python
-from pdf_table_extractor import ExtractionConfig, extract_tables, probe_hardware
-
-hw = probe_hardware()
-print("Recommended device:", hw.recommended_device)  # "cuda" | "rocm" | "cpu"
-
-result = extract_tables(
-    "samples/warn_report.pdf",
-    ExtractionConfig(
-        device="auto",
-        gpu_id=0,
-        strict_device=True,  # raise RuntimeError instead of falling back to CPU
-        text_source="auto",
-        workers=0,
-    ),
-)
-print(f"Ran on: {result.resolved_device} ({result.execution_provider})")
-```
-
----
-
-## Docker (CPU, CUDA & ROCm)
-
-The multi-target [Dockerfile](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/Dockerfile) builds images for `cpu` *(default)*, `cuda`, and `rocm`:
+Multi-target [Dockerfile](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/Dockerfile) provides `cpu`, `cuda`, and `rocm` targets:
 
 ```bash
-# Build CPU image and extract a mounted PDF or image folder
 docker build --target cpu -t pdf2csv-tables:cpu .
 docker run --rm -v "$PWD:/data" pdf2csv-tables:cpu extract /data/samples/warn_report.pdf -o /data/out
 
-# Or use Docker Compose profiles (files under ./data)
+# Or via Docker Compose profiles (files under ./data)
 docker compose --profile cpu run --rm cpu extract /data/report.pdf -o /data/out
 docker compose --profile cuda run --rm cuda extract /data/report.pdf -o /data/out --device cuda
 docker compose --profile rocm run --rm rocm extract /data/report.pdf -o /data/out --device rocm
 ```
 
----
-
 ## Benchmarks
 
-### 1. Default (`--text-source auto`) vs. Forced CPU OCR (`--text-source ocr`)
+### Auto mode vs. forced CPU OCR
 
-Measured on an `Intel Core Ultra 7 270K Plus` (24 cores), Python `3.14.10`, ONNX Runtime `1.32.0`, default 250 DPI (`v1.0.6`):
+Measured on an `Intel Core Ultra 7 270K Plus` (24 cores), Python `3.14.10`, ONNX Runtime `1.32.0`, 250 DPI (`v1.0.6`):
 
-| Sample | Pages | Rows | Default (`--text-source auto`) | Tuned CPU OCR (`--text-source ocr`) | Notes |
+| Sample | Pages | Rows | Default (`--text-source auto`) | CPU OCR (`--text-source ocr`) | Notes |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| `multiple_tables.pdf` (2 tables + prose) | 1 | 10 | **0.02 s** | **0.25 s** | Digital PDF (native text) |
-| `foo.pdf` (prose + 7-col table) | 1 | 5 | **0.03 s** | **0.30 s** | Digital PDF (native text) |
-| `twotables_1.pdf` (2 tables + paragraphs) | 1 | 5 | **0.04 s** | **1.33 s** | Digital PDF (native text) |
-| `background_checks.pdf` (dense 56×25) | 1 | 56 | **0.06 s** | **3.12 s** | Digital PDF (native text; dense grid full-res in OCR) |
-| `warn_report.pdf` (all 16 pages) | 16 | 643 | **0.26 s** *(60.8 p/s, auto workers)* | **13.97 s** *(auto workers)* | Digital PDF (native text) |
-| `foo_scanned.pdf` (tilted JPEG scan) | 1 | 5 | **0.32 s** *(`--no-borderless`)* / **0.47 s** *(default)* | **0.27 s** / **0.43 s** | Image-only scan |
+| `multiple_tables.pdf` (2 tables + prose) | 1 | 10 | 0.02 s | 0.25 s | Digital PDF |
+| `foo.pdf` (prose + 7-col table) | 1 | 5 | 0.03 s | 0.30 s | Digital PDF |
+| `twotables_1.pdf` (2 tables + prose) | 1 | 5 | 0.04 s | 1.33 s | Digital PDF |
+| `background_checks.pdf` (dense 56×25) | 1 | 56 | 0.06 s | 3.12 s | Digital PDF |
+| `warn_report.pdf` (all 16 pages) | 16 | 643 | 0.26 s (60.8 p/s) | 13.97 s | Digital PDF (auto workers) |
+| `foo_scanned.pdf` (tilted JPEG scan) | 1 | 5 | 0.32 s (`--no-borderless`) / 0.47 s | 0.27 s / 0.43 s | Image-only scan |
 
-> **Multi-core CPU scaling (`samples/warn_report.pdf`, 16 pages / 643 rows):**
-> - `--text-source auto`: `workers=1` **0.54 s** → `workers=0` (auto) **0.26 s** (**60.8 pages/sec**, 70× faster than single-stream CPU OCR).
-> - `--text-source ocr`: `workers=1` **19.21 s** → `workers=0` (4 workers) **13.97 s**.
-> - Constrained 2-vCPU container (`taskset -c 0,1`): `foo_scanned.pdf` takes **1.79 s** default (**0.91 s** `--no-borderless`, down from **6.08 s** in `v1.0.3`); 16-page `warn_report.pdf` (`--text-source auto`, `workers=2`) finishes in **0.49 s** (**32.8 pages/sec**).
+Scaling notes:
+- `warn_report.pdf` (`--text-source auto`): `workers=1` **0.54 s** → `workers=0` (auto) **0.26 s** (60.8 pages/s).
+- `warn_report.pdf` (`--text-source ocr`): `workers=1` **19.21 s** → `workers=0` (4 workers) **13.97 s**.
+- 2-core cap (`taskset -c 0,1`): `foo_scanned.pdf` takes **1.79 s** default (**0.91 s** `--no-borderless`, down from 6.08 s in `v1.0.3`); 16-page `warn_report.pdf` (`--text-source auto -j 2`) finishes in **0.49 s** (32.8 pages/s).
 
-### 2. Pure OCR Stage: Tuned CPU vs. GPU (`--text-source ocr`)
+### Pure OCR: CPU vs. GPU (`--text-source ocr`)
 
-Run via `benchmarks/benchmark.py --text-source ocr` comparing `Intel Core Ultra 7 270K Plus` (ONNX Runtime `1.32.0`, tuned CPU) against `AMD Radeon RX 9070 XT` (`gfx1201`, ROCm `7.1`, PyTorch `2.10.0+rocm7.1` HIP), 250 DPI, warm steady-state (6/6 golden accuracy verified on both):
+Run via `benchmarks/benchmark.py --text-source ocr` (single-worker stage breakdown) comparing `Intel Core Ultra 7 270K Plus` (ONNX Runtime `1.32.0`) against `AMD Radeon RX 9070 XT` (`gfx1201`, ROCm `7.1`, PyTorch `2.10.0+rocm7.1` HIP), 250 DPI, warm steady-state (6/6 golden accuracy verified on both):
 
-| Sample | Pages | Rows (CPU / GPU) | Tuned CPU Total | GPU Total (RX 9070 XT) | Total Speedup | Tuned CPU OCR | GPU OCR | OCR Speedup |
+| Sample | Pages | Rows (CPU / GPU) | CPU Total | GPU Total (RX 9070 XT) | Total Speedup | CPU OCR | GPU OCR | OCR Speedup |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `multiple_tables.pdf` (2 tables + prose) | 1 | 10 / 10 | 0.25 s | **0.17 s** | **1.42×** | 184 ms | **116 ms** | **1.58×** |
-| `foo_scanned.pdf` (tilted JPEG scan) | 1 | 5 / 5 | 0.43 s | **0.30 s** | **1.45×** | 316 ms | **191 ms** | **1.65×** |
-| `foo.pdf` (prose + 7-col table) | 1 | 5 / 5 | 0.30 s | **0.24 s** | **1.24×** | 195 ms | **148 ms** | **1.32×** |
-| `twotables_1.pdf` (2 tables + paragraphs) | 1 | 5 / 5 | 1.33 s | **0.66 s** | **2.01×** | 1,184 ms | **575 ms** | **2.06×** |
-| `background_checks.pdf` (dense 56×25) | 1 | 56 / 56 | 3.12 s | **2.27 s** | **1.38×** | 3,000 ms | **2,158 ms** | **1.39×** |
-| `warn_report.pdf` (all 16 pages) | 16 | 643 / 643 | 18.35 s | **11.53 s** | **1.59×** | 16,288 ms | **9,529 ms** | **1.71×** |
+| `multiple_tables.pdf` | 1 | 10 / 10 | 0.25 s | 0.17 s | 1.42× | 184 ms | 116 ms | 1.58× |
+| `foo_scanned.pdf` | 1 | 5 / 5 | 0.43 s | 0.30 s | 1.45× | 316 ms | 191 ms | 1.65× |
+| `foo.pdf` | 1 | 5 / 5 | 0.30 s | 0.24 s | 1.24× | 195 ms | 148 ms | 1.32× |
+| `twotables_1.pdf` | 1 | 5 / 5 | 1.33 s | 0.66 s | 2.01× | 1,184 ms | 575 ms | 2.06× |
+| `background_checks.pdf` | 1 | 56 / 56 | 3.12 s | 2.27 s | 1.38× | 3,000 ms | 2,158 ms | 1.39× |
+| `warn_report.pdf` | 16 | 643 / 643 | 18.35 s | 11.53 s | 1.59× | 16,288 ms | 9,529 ms | 1.71× |
 
-### 3. Running Benchmarks Locally
+Run locally:
 
 ```bash
-# Default auto mode (native PDF text on digital PDFs, RapidOCR on scans)
 uv run python benchmarks/benchmark.py --device cpu --text-source auto
-
-# Pure OCR benchmark on CPU or GPU
 uv run python benchmarks/benchmark.py --device cpu --text-source ocr --json bench_cpu.json
 uv run --no-sync python benchmarks/benchmark.py --device auto --text-source ocr --json bench_gpu.json
 ```
-
----
 
 ## Development & Testing
 
@@ -593,15 +440,11 @@ uv run ruff format --check .
 uv run mypy --strict src
 uv run mypy tests
 
-# Full E2E OCR accuracy checks (static realistic scanned fixtures)
+# Static E2E OCR accuracy checks
 uv run --extra rtl python scripts/validate_all_languages_e2e.py   # all 51 languages
 uv run --extra rtl python scripts/validate_scenarios_e2e.py       # 16 scanned/digital/hybrid scenarios
 ```
 
-## Author
+## Author & License
 
-*Vitali Mogilevsky*
-
-## License
-
-MIT License — see [LICENSE](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/LICENSE) for details.
+Vitali Mogilevsky — MIT License ([LICENSE](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/LICENSE)). For hosted API or custom layout inquiries, use [tablecsv.com/?topic=api#contact](https://tablecsv.com/?topic=api#contact).
