@@ -34,7 +34,7 @@ pdf2csv-tables extract page1.png page2.png --separate-images -o output/
 | `-o, --output-dir` | `./output` | Directory for CSV files and `<stem>_manifest.json` |
 | `--pages` | all | 1-indexed page ranges, e.g. `1-3,5,8-10` |
 | `--text-source` | `auto` | `auto` (native PDF text + OCR fallback), `ocr` (always RapidOCR), or `native` |
-| `--layout` | `auto` | `auto` (skip visual ONNX layout on pure-digital bordered pages) or `always` (run on all pages) |
+| `--layout` | `auto` | `auto` (skip visual ONNX layout on clean pure-digital bordered pages) or `always` (run on all non-blank pages) |
 | `--pdf-mode` | `render` | `render` (PDFium page render) or `embedded` (extract raw scan images) |
 | `--fallback-render / --no-fallback-render` | `true` | Fall back to page rendering if `--pdf-mode embedded` encounters vector pages |
 | `--dpi` | `250` | Render DPI for PDF pages (`72–600`) |
@@ -43,7 +43,7 @@ pdf2csv-tables extract page1.png page2.png --separate-images -o output/
 | `--deduplicate-headers / --keep-repeated-headers` | `true` | Strip or keep repeated header rows on continuation pages |
 | `--header-similarity` | `0.85` | Fuzzy header similarity threshold (`0.0–1.0`) for matching tables across pages |
 | `--borderless / --no-borderless` | `true` | Enable or disable whitespace-aligned borderless table detection |
-| `--auto-rotate / --no-auto-rotate` | `true` | Detect and correct per-page 90°/180°/270° rotated scans during OCR (re-checks deskew once upright) |
+| `--auto-rotate / --no-auto-rotate` | `true` | Detect and correct per-page 90°/180°/270° rotated scans before deskew via `PP-LCNet_x1_0_doc_ori` (with OCR orientation fallback when confidence `< 0.70`) |
 | `--deskew / --no-deskew` | `true` | Straighten tilted scans before grid detection |
 | `--denoise / --no-denoise` | `false` | Mild edge-preserving denoise for noisy photocopies |
 | `--max-image-dim` | `3200` | Proportionally downscale oversized raw raster images to this longest-side pixel cap (`0` disables; otherwise `>= 256`) |
@@ -51,7 +51,7 @@ pdf2csv-tables extract page1.png page2.png --separate-images -o output/
 | `--min-confidence` | `40` | Drop OCR tokens below this confidence percentage (`0–100`) |
 | `-j, --workers` | `0` | Parallel CPU page workers (`0` = auto, `1` = sequential). Page order is preserved before merging. |
 | `-l, --lang` | `en` | OCR language (`auto`, `en`, `de`, `ru`, `he`, `ar`, `ja`, or a custom pack code) |
-| `--lang-dir` | user cache | Custom directory for downloaded and user-added language packs (`PDF2CSV_LANG_DIR`) |
+| `--lang-dir` | user cache | Custom directory for cached language packs and `<lang_dir>/layout/` ONNX models (`PDF2CSV_LANG_DIR`) |
 | `-d, --device` | `auto` | `auto`, `cpu`, `cuda`, or `rocm` |
 | `--gpu-id` | `0` | GPU index to target for CUDA / ROCm |
 | `--strict-device` | `false` | Fail instead of falling back to CPU if the requested GPU is unavailable |
@@ -93,7 +93,7 @@ pdf2csv-tables doctor
 pdf2csv-tables layout
 pdf2csv-tables layout status
 pdf2csv-tables layout install
-pdf2csv-tables layout install --force
+pdf2csv-tables layout install --force --lang-dir /opt/languages
 pdf2csv-tables layout remove
 
 # List, pre-download (use --engine onnx|torch|both for ROCm PyTorch weights), add, or remove languages

@@ -7,7 +7,7 @@
 
 Local Python library and CLI for extracting tables from digital PDFs, scanned PDFs, and images into CSV, JSON, Markdown, or DataFrames. No Java, Ghostscript, Poppler, or Tesseract required.
 
-Digital pages read word boxes directly from the PDF text layer via `pypdfium2`. Scanned pages, images, Bates-stamped hybrid PDFs, and broken font maps fall back to OpenCV grid detection and local RapidOCR (ONNX Runtime). Matching tables across pages merge into one CSV (whether headers repeat or not); unrelated tables stay in separate files.
+Digital pages read word boxes directly from the PDF text layer via `pypdfium2` with `0 ms` ONNX overhead on clean bordered tables. Scanned pages, images, borderless/booktabs tables, Bates-stamped hybrid PDFs, and broken font maps run fast ONNX document orientation (`PP-LCNet_x1_0_doc_ori`) and visual page-element layout detection (`docling-layout-egret-medium`) paired with OpenCV grids and whole-table ROI RapidOCR (ONNX Runtime). Matching tables across pages merge into one CSV (whether headers repeat or not); unrelated tables stay in separate files.
 
 A free browser frontend built on this package runs at [tablecsv.com](https://tablecsv.com), with technical notes on the implementation at [tablecsv.com/blog](https://tablecsv.com/blog).
 
@@ -70,18 +70,21 @@ Once the layout and OCR models you need are cached (or pre-installed with `pdf2c
                    ▼   [Bounded in-flight window via --workers / -j / PDF2CSV_WORKERS]
    2. Fast path vs. Visual Layout & Orientation Gate (--layout auto|always)
           │
-          ├─► Pure-digital bordered page (--layout auto): 0 ms ONNX overhead
+          ├─► Clean pure-digital bordered page (--layout auto): 0 ms ONNX overhead
           │     └─► OpenCV bordered grid + native PDFium word boxes
           │
-          └─► Scans / images / borderless / --layout always:
-                ├─► 2a. PP-LCNet_x1_0_doc_ori (0°/90°/180°/270° before deskew) + auto-deskew
+          ├─► Blank scanned page: immediate exit (0 ms ONNX / OCR)
+          │
+          └─► Scans / images / hybrid / borderless / --layout always:
+                ├─► 2a. PP-LCNet_x1_0_doc_ori (0°/90°/180°/270° before deskew on scans &
+                │       unpopulated hybrid pages; OCR orientation fallback if conf < 0.70)
                 └─► 2b. docling-layout-egret-medium (ONNX: table, picture, caption, prose ROIs)
                           │
                           ▼
    3. ROI-scoped table division (bordered grids, booktabs/borderless ROI grid, picture veto)
           │
           ├─► Native PDF tokens inside ROI (0 ms OCR)
-          └─► RapidOCR selective table Rec (built-in/custom ONNX packs; CPU / CUDA / ROCm)
+          └─► Whole-table ROI RapidOCR (selective Det + Rec; CPU / CUDA / ROCm)
                    │
                    ▼   [Reassembled in page order before merging]
    4. Schema & merge engine (caption titles, header match, headerless continuations,
@@ -92,7 +95,7 @@ Once the layout and OCR models you need are cached (or pre-installed with `pdf2c
 ```
 
 Summary of defaults:
-- `--layout auto` (default) skips visual ONNX models (`0 ms` overhead) on pure-digital bordered PDF pages and runs `PP-LCNet_x1_0_doc_ori` + `docling-layout-egret-medium` (ONNX Runtime, GPU-accelerated when available) on scans, images, and non-bordered pages to isolate table ROIs, veto embedded charts/pictures/2-column prose, and link external captions. Use `--layout always` (`PDF2CSV_LAYOUT=always`) to run layout detection on every page.
+- `--layout auto` (default) skips visual ONNX models (`0 ms` overhead) on clean pure-digital bordered PDF pages and runs `PP-LCNet_x1_0_doc_ori` + `docling-layout-egret-medium` (ONNX Runtime, GPU-accelerated when available) on scans, images, hybrid pages, and ambiguous/borderless digital pages to isolate table ROIs, veto embedded charts/pictures/2-column prose/flowcharts, and link external captions. Use `--layout always` (`PDF2CSV_LAYOUT=always`) to run layout detection on every non-blank page.
 - `--text-source auto` decides per page: digital pages read `pypdfium2` word boxes; image-only scans, pasted raster tables on Bates-stamped pages, and broken `/ToUnicode` font maps fall back to RapidOCR.
 - `open_input_pages()` streams pages lazily (`<= 1` rendered page in RAM with `workers=1`, `<= N` in flight with `workers=N`), reassembling parallel workers in page order before schema merging.
 - Built-in OCR packs cover 51 languages across 15 RapidOCR script models plus a built-in Hebrew (`he`) SVTRv2 model, including 4 RTL scripts (`ar`, `fa`, `ur`, `he`). `--lang auto` checks `PP-OCRv6` first and probes only locally installed packs when confidence drops.
@@ -249,9 +252,9 @@ Common flags:
 - `-m, --merge schema|none|all` (default `schema`): group matching tables into one CSV per schema, keep each table separate, or concatenate all tables.
 - `--deduplicate-headers` (default) / `--keep-repeated-headers`: strip or keep repeated headers on later pages.
 - `--text-source auto|ocr|native` (default `auto`): native PDF text with OCR fallback, forced OCR, or native only.
-- `--layout auto|always` or `PDF2CSV_LAYOUT=auto|always` (default `auto`): skip visual ONNX layout/orientation on pure-digital bordered pages (`auto`) or run on all pages (`always`).
+- `--layout auto|always` or `PDF2CSV_LAYOUT=auto|always` (default `auto`): skip visual ONNX layout on clean pure-digital bordered pages (`auto`) or run on all non-blank pages (`always`).
 - `--workers / -j <N>` or `PDF2CSV_WORKERS=<N>` (default `0` = auto): parallel CPU workers (`0` caps at 4 for native PDFs and CPU OCR; `1` keeps at most 1 page in RAM; GPU stays at 1 worker).
-- `--auto-rotate / --no-auto-rotate` (default on): detect and correct 90°/180°/270° rotated scans during OCR (re-checks deskew once upright).
+- `--auto-rotate / --no-auto-rotate` (default on): detect and correct 90°/180°/270° rotated scans before deskew via `PP-LCNet_x1_0_doc_ori` (~1 ms, with OCR orientation fallback when confidence `< 0.70`, e.g. RTL scripts).
 - `--max-image-dim <PX>` (default `3200`, `0` to disable): downscale oversized raw raster images.
 - `--delimiter ","|";"|tab|"|"` (default `","`): CSV field delimiter.
 - `--normalize-numbers none|european` (default `none`): leave text verbatim or normalize European numbers (`1.234,56`, `-45,00 €`) to dot-decimal (`1234.56`, `-45.00 €`) in CSV exports.
@@ -353,7 +356,7 @@ See [Python API](https://pdf-to-csv-table-extactor.readthedocs.io/en/latest/api/
 
 ## GPU Acceleration (CUDA & ROCm)
 
-Digital PDFs finish in milliseconds on CPU. GPU acceleration matters for scanned PDFs, image folders, and `--text-source ocr`, where RapidOCR accounts for 85%–97% of runtime. `--device auto` picks an available GPU and falls back to CPU otherwise (or inspect programmatically via `probe_hardware()`).
+Digital PDFs finish in milliseconds on CPU. GPU acceleration matters for scanned PDFs, image folders, and `--text-source ocr`, where RapidOCR accounts for 85%–97% of runtime. `--device auto` picks an available GPU and falls back to CPU otherwise (or inspect programmatically via `probe_hardware()`). `PP-LCNet_x1_0_doc_ori` always runs on CPU (~1 ms), while `docling-layout-egret-medium` runs on `CUDAExecutionProvider` (NVIDIA CUDA), `MIGraphXExecutionProvider` (AMD MIGraphX if installed), or `CPUExecutionProvider` (on CPU and AMD ROCm PyTorch HIP setups, where RapidOCR runs on ROCm GPU).
 
 Check detected providers:
 

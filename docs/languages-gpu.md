@@ -26,10 +26,14 @@ Pass `--lang auto` (or `ExtractionConfig(ocr_lang="auto")`) when the document la
 3. Pass `ocr_lang_hint="he"` (or `"ru"`, `"ar"`, etc.) in Python to test a likely script first and short-circuit early.
 4. On multi-page scans starting with a cover page, blank page, or numeric-only table, locking waits until the first text-bearing table page, then reuses the winner on the rest of the document.
 
-### Managing Language Packs
+### Managing Layout Models & Language Packs
 
 ```bash
-# Pre-download models for offline use or --lang auto
+# Pre-download & SHA-256 verify base visual layout + orientation ONNX models
+pdf2csv-tables layout install
+pdf2csv-tables layout status
+
+# Pre-download OCR models for offline use or --lang auto
 pdf2csv-tables languages install de ru he ar ja
 
 # For offline ROCm PyTorch HIP runs, pre-download both ONNX and Torch weights
@@ -42,11 +46,15 @@ pdf2csv-tables languages add hy --model ./armenian_rec.onnx --dict ./armenian_ke
 pdf2csv-tables languages
 ```
 
-Third-party packages can register language packs via the `pdf_table_extractor.languages` entry-point group.
+Layout models (`pp_lcnet_doc_ori.onnx` and `docling_layout_egret_medium.onnx`) cache under `<lang_dir>/layout/` (overridable via `PDF2CSV_ORI_MODEL` / `PDF2CSV_LAYOUT_MODEL`, with `PDF2CSV_OFFLINE=1` forbidding runtime downloads). Third-party packages can register language packs via the `pdf_table_extractor.languages` entry-point group.
 
 ## GPU Acceleration
 
-Digital PDFs run in milliseconds on CPU via the native PDF text layer. GPU acceleration matters for scanned PDFs, image folders, and `--text-source ocr`, where OCR accounts for most of runtime (~1.2×–2.0× total speedup over multi-core CPU; up to ~2.1× on the OCR stage).
+Digital PDFs run in milliseconds on CPU via the native PDF text layer (`layout="auto"` skips layout ONNX with `0 ms` overhead on clean bordered pages). GPU acceleration matters for scanned PDFs, image folders, and `--text-source ocr`, where OCR accounts for most of runtime (~1.2×–2.0× total speedup over multi-core CPU; up to ~2.1× on the OCR stage).
+
+Layout model execution providers:
+- `PP-LCNet_x1_0_doc_ori` (`~1 ms`) always runs on `CPUExecutionProvider`.
+- `docling-layout-egret-medium` (Conv-INT8 ONNX) runs on `CUDAExecutionProvider` on NVIDIA CUDA, `MIGraphXExecutionProvider` on AMD MIGraphX (when installed), and `CPUExecutionProvider` on CPU and AMD ROCm PyTorch HIP setups (where RapidOCR runs on ROCm GPU).
 
 ### NVIDIA CUDA
 
@@ -70,6 +78,8 @@ pdf2csv-tables doctor
 Make sure your user is in the `render` and `video` groups (`sudo usermod -aG render,video "$USER"`). The first run on an AMD GPU spends ~15–20 s compiling MIOpen kernels into `~/.config/miopen/`; later runs reuse the cache.
 
 ### Docker (`cpu`, `cuda`, `rocm`)
+
+All three targets pre-warm language packs (`PREWARM_LANGS=en`) and visual layout/orientation ONNX models (`PREWARM_LAYOUT=1`, pass `--build-arg PREWARM_LAYOUT=0` to skip) into `/opt/languages` (`chmod -R a+rX`) so containers run offline as arbitrary non-root users:
 
 ```bash
 docker build --target cpu  -t pdf2csv-tables:cpu  .

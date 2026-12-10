@@ -35,9 +35,10 @@ print(
 )
 ```
 
-Behavior under `ocr_lang="auto"`:
+Behavior under `ocr_lang="auto"` and `layout="auto"`:
 - `result.detected_ocr_lang` holds the canonical detected code (`"en"`, `"ru"`, `"he"`, `"ar"`, `"ja"`, `"ko"`, `"hi"`, `"th"`, `"el"`, etc.), or `None` if no OCR tables were found (pure digital PDFs or prose-only scans).
-- Only models already installed locally are probed; extraction never triggers network downloads.
+- For `ocr_lang="auto"`, only OCR language packs already installed locally are probed; extra script packs are never downloaded during extraction.
+- For `layout="auto"`, clean pure-digital bordered pages skip visual ONNX layout completely (`result.layout_pages == 0`, zero models needed). On scans, images, hybrid pages, and borderless/ambiguous pages, `pp_lcnet_doc_ori.onnx` and `docling_layout_egret_medium.onnx` load from `<lang_dir>/layout/` (downloading once with SHA-256 verification if uncached, unless `PDF2CSV_OFFLINE=1` is set).
 - Pure digital PDFs skip sequential auto-detect prefetch and run across configured workers right away.
 
 ## Working With Results
@@ -99,7 +100,7 @@ normalize_european_number("12 500,00")  # "12500.00"
 
 ## OCR Quality Metrics, Logging & Strict Verification
 
-OCR runs store per-cell confidences on `table.cell_confidences` and expose quality and row/grid reconciliation counts in `result.to_dict()["quality"]` and `result.to_dict()["reconciliation"]` (also written to `<stem>_manifest.json`). Warnings are logged via Python's `logging` module under `pdf_table_extractor` (attached to `NullHandler()` by default).
+OCR runs store per-cell confidences on `table.cell_confidences` and expose `layout_pages`, `native_text_pages`, `ocr_pages`, `rotated_pages`, quality metrics (`result.to_dict()["quality"]`), and row/grid reconciliation counts (`result.to_dict()["reconciliation"]`) — all written to `<stem>_manifest.json`. Warnings are logged via Python's `logging` module under `pdf_table_extractor` (attached to `NullHandler()` by default).
 
 Set `strict_verification=True` in batch or CI jobs to raise `VerificationError` when bordered-grid OCR drops empty rows, cell fill or mean confidence falls below threshold, or 0 tables are found on a non-empty document:
 
@@ -171,7 +172,8 @@ from pdf_table_extractor import (
 # Pre-download & SHA-256 verify layout/orientation ONNX models into <lang_dir>/layout/
 install_layout_models()
 for status in get_layout_status():
-    print(status.key, status.filename, status.installed, status.sha256_ok, status.path)
+    # status.sha256_ok is None when not installed or when override_active=True
+    print(status.key, status.filename, status.installed, status.sha256_ok, status.override_active, status.path)
 # remove_layout_models()  # clear cached layout models
 
 install_language("he")
