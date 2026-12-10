@@ -464,6 +464,52 @@ def test_ensure_layout_model_oversized_download_aborts_and_cleans_part(
     assert cached.read_bytes() == exact_payload
 
 
+def test_ensure_layout_model_rejects_http_downgrade_redirect_and_cleans_part(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PDF2CSV_OFFLINE", raising=False)
+    monkeypatch.delenv("PDF2CSV_ORI_MODEL", raising=False)
+
+    class _RedirectHTTPResponse(_FakeHTTPResponse):
+        def __init__(self, payload: bytes, final_url: str) -> None:
+            super().__init__(payload)
+            self._final_url = final_url
+
+        def geturl(self) -> str:
+            return self._final_url
+
+    payload = b"redirected-ori-bytes"
+    monkeypatch.setitem(
+        _LAYOUT_MODELS,
+        "ori",
+        replace(_LAYOUT_MODELS["ori"], sha256=hashlib.sha256(payload).hexdigest()),
+    )
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *_args, **_kwargs: _RedirectHTTPResponse(
+            payload, "http://insecure.example.com/pp_lcnet_doc_ori.onnx"
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="non-HTTPS redirect"):
+        ensure_layout_model("ori", lang_dir=tmp_path)
+
+    layout_dir = tmp_path / "layout"
+    assert (list(layout_dir.glob("*")) if layout_dir.exists() else []) == []
+
+    # HTTPS redirect remains allowed.
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *_args, **_kwargs: _RedirectHTTPResponse(
+            payload, "https://cdn.example.com/pp_lcnet_doc_ori.onnx"
+        ),
+    )
+    cached = ensure_layout_model("ori", lang_dir=tmp_path)
+    assert cached.read_bytes() == payload
+
+
 def test_ensure_layout_model_offline_raises_actionable_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2358,3 +2404,263 @@ def test_layout_non_finite_ori_non_numeric_threshold_override_status_and_force_c
     with pytest.raises(RuntimeError, match="Failed to download"):
         install_layout_models(lang_dir=cache_dir, force=True)
     assert len(_SHARED_LAYOUT_CACHE._entries) == 0
+
+
+def test_install_layout_models_force_false_clears_cache_only_when_downloaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PDF2CSV_ORI_MODEL", raising=False)
+    monkeypatch.delenv("PDF2CSV_LAYOUT_MODEL", raising=False)
+    monkeypatch.delenv("PDF2CSV_OFFLINE", raising=False)
+
+    monkeypatch.setitem(
+        _LAYOUT_MODELS,
+        "ori",
+        replace(_LAYOUT_MODELS["ori"], sha256=hashlib.sha256(b"good-ori").hexdigest()),
+    )
+    monkeypatch.setitem(
+        _LAYOUT_MODELS,
+        "layout",
+        replace(_LAYOUT_MODELS["layout"], sha256=hashlib.sha256(b"good-egret").hexdigest()),
+    )
+    layout_dir = tmp_path / "layout"
+    layout_dir.mkdir(parents=True)
+    ori_path = layout_dir / _LAYOUT_MODELS["ori"].filename
+    egret_path = layout_dir / _LAYOUT_MODELS["layout"].filename
+    ori_path.write_bytes(b"good-ori")
+    egret_path.write_bytes(b"good-egret")
+
+    def _ok_urlopen(req: Any, **_kwargs: Any) -> _FakeHTTPResponse:
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        return _FakeHTTPResponse(b"good-ori" if url == _LAYOUT_MODELS["ori"].url else b"good-egret")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _ok_urlopen)
+
+    # Valid cached files under force=False do not download and preserve _SHARED_LAYOUT_CACHE.
+    _SHARED_LAYOUT_CACHE.get_or_create(("ori", "keep"), lambda: object())
+    assert len(_SHARED_LAYOUT_CACHE._entries) == 1
+    install_layout_models(lang_dir=tmp_path, force=False)
+    assert len(_SHARED_LAYOUT_CACHE._entries) == 1
+
+    # Replacing a corrupted cached file under force=False clears _SHARED_LAYOUT_CACHE.
+    ori_path.write_bytes(b"corrupted-ori")
+    install_layout_models(lang_dir=tmp_path, force=False)
+    assert len(_SHARED_LAYOUT_CACHE._entries) == 0
+    assert ori_path.read_bytes() == b"good-ori"
+
+
+def test_hybrid_bates_rotated_borderless_low_ori_conf_runs_ocr_probe_and_respects_native_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_network_and_onnx(monkeypatch)
+    _noop_deskew(monkeypatch)
+
+    ori_calls = 0
+
+    class _LowConfOri:
+        def predict(self, _rgb: np.ndarray) -> OrientationPrediction:
+            nonlocal ori_calls
+            ori_calls += 1
+            return OrientationPrediction(180, 180, 0.48)
+
+    detect_calls = 0
+
+    class _ZeroThenOneTableDetector:
+        def detect(self, _rgb: np.ndarray, *, score_threshold: float = 0.45) -> PageLayoutResult:
+            nonlocal detect_calls
+            _ = score_threshold
+            detect_calls += 1
+            if detect_calls == 1:
+                return PageLayoutResult((), (), (), ())
+            tbl = LayoutRegion("table", 0.92, 80.0, 120.0, 720.0, 420.0)
+            return PageLayoutResult((tbl,), (tbl,), (), ())
+
+    seen_ocr_calls: list[tuple[bool, tuple[OcrToken, ...] | None, bool, int]] = []
+
+    def _hybrid_probe_ocr(
+        _self: OpenCVBackend,
+        page: PageImage,
+        _cfg: ExtractionConfig,
+        _acc: ResolvedAccelerator,
+        _resolved: Any,
+        *,
+        bordered_grids: Any,
+        detect_borderless: bool,
+        crop_box: tuple[int, int, int, int] | None = None,
+        auto_state: Any = None,
+        orientation_probe: dict[str, Any] | None = None,
+    ) -> list[OcrToken]:
+        _ = (bordered_grids, detect_borderless, crop_box, auto_state)
+        seen_ocr_calls.append(
+            (
+                page.has_native_text,
+                page.native_tokens,
+                orientation_probe is not None,
+                page.rotation_angle,
+            )
+        )
+        if page.rotation_angle == 0:
+            assert orientation_probe is not None
+            orientation_probe["rotate_cw"] = 180
+            return []
+        return [
+            OcrToken("שם", 500, 150, 620, 185, 0.96),
+            OcrToken("כמות", 150, 150, 270, 185, 0.96),
+            OcrToken("פריט", 500, 260, 620, 295, 0.95),
+            OcrToken("7", 150, 260, 240, 295, 0.95),
+        ]
+
+    monkeypatch.setattr(
+        OpenCVBackend, "_get_orientation_classifier", lambda *_a, **_kw: _LowConfOri()
+    )
+    monkeypatch.setattr(
+        OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _ZeroThenOneTableDetector()
+    )
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _hybrid_probe_ocr)
+
+    scan_img = _draw_bordered_grid_image(800, 1000, [], extra_ink_rects=[(100, 150, 700, 400)])
+    bates_tokens = (
+        OcrToken("BATES-0042", 20, 20, 140, 45, 1.0),
+        OcrToken("CONFIDENTIAL", 620, 20, 770, 45, 1.0),
+    )
+
+    # Part A: Category 3 hybrid rotated/RTL Bates-stamped borderless scan (< 12 native tokens,
+    # bordered_grids=[], egret-medium returns 0 tables, doc_ori conf < 0.70) -> MUST force raster
+    # OCR with orientation_probe, rotate upright, re-run layout, and extract the table.
+    hybrid_page = PageImage(
+        1,
+        0,
+        scan_img,
+        800,
+        1000,
+        "render",
+        native_tokens=bates_tokens,
+        has_native_text=True,
+        has_raster_scan=True,
+    )
+    _mock_opened_pages(monkeypatch, [hybrid_page], estimated_ocr_pages=1)
+    res = extract_tables(
+        "hybrid_bates_rtl_180.pdf",
+        ExtractionConfig(device="cpu", auto_rotate=True, ocr_lang="he", workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert ori_calls == 1
+    assert detect_calls == 2
+    assert seen_ocr_calls == [
+        (False, None, True, 0),
+        (False, None, False, 180),
+    ]
+    assert res.rotated_pages == {1: 180}
+    assert res.layout_pages == 1
+    assert res.ocr_pages == 1
+    assert res.native_text_pages == 0
+    assert len(res.groups) == 1
+    assert res.groups[0].csv_rows() == [["כמות", "שם"], ["7", "פריט"]]
+
+    # Part B: text_source="native" disables OCR -> doc_ori MUST NOT run, no rotation/2nd detect.
+    ori_calls = 0
+    detect_calls = 0
+    seen_ocr_calls.clear()
+    _mock_opened_pages(monkeypatch, [hybrid_page], estimated_ocr_pages=0)
+    res_native = extract_tables(
+        "hybrid_bates_native_only.pdf",
+        ExtractionConfig(
+            device="cpu", auto_rotate=True, text_source="native", ocr_lang="he", workers=1
+        ),
+        backend=OpenCVBackend(),
+    )
+    assert ori_calls == 0
+    assert detect_calls == 1
+    assert seen_ocr_calls == []
+    assert res_native.rotated_pages == {}
+    assert res_native.groups == []
+
+
+def test_upright_low_ori_conf_borderless_fallback_extracts_table_and_vetoes_picture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_network_and_onnx(monkeypatch)
+    _noop_deskew(monkeypatch)
+
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(predict=lambda _rgb: OrientationPrediction(0, 0, 0.46)),
+    )
+
+    pic_reg = LayoutRegion("picture", 0.93, 80.0, 520.0, 680.0, 820.0)
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda _rgb, **_kw: PageLayoutResult((pic_reg,), (), (pic_reg,), ())
+        ),
+    )
+
+    ocr_calls = 0
+
+    def _upright_borderless_ocr(
+        _self: OpenCVBackend,
+        page: PageImage,
+        _cfg: ExtractionConfig,
+        _acc: ResolvedAccelerator,
+        _resolved: Any,
+        *,
+        bordered_grids: Any,
+        detect_borderless: bool,
+        crop_box: tuple[int, int, int, int] | None = None,
+        auto_state: Any = None,
+        orientation_probe: dict[str, Any] | None = None,
+    ) -> list[OcrToken]:
+        nonlocal ocr_calls
+        _ = (page, bordered_grids, crop_box, auto_state)
+        ocr_calls += 1
+        assert detect_borderless is True
+        assert orientation_probe is not None
+        # Leave rot_cw unset (upright low-conf page).
+        return [
+            # Real 3x2 borderless table outside picture region (y=140..292).
+            OcrToken("Item", 110, 140, 210, 162, 0.96),
+            OcrToken("Qty", 460, 140, 560, 162, 0.96),
+            OcrToken("Bolt", 110, 200, 210, 222, 0.95),
+            OcrToken("12", 460, 200, 520, 222, 0.95),
+            OcrToken("Nut", 110, 260, 210, 282, 0.95),
+            OcrToken("24", 460, 260, 520, 282, 0.95),
+            # Aligned chart labels inside picture region [80..680, 520..820] -> MUST be vetoed.
+            OcrToken("Series", 120, 560, 220, 582, 0.94),
+            OcrToken("Value", 460, 560, 560, 582, 0.94),
+            OcrToken("Alpha", 120, 620, 220, 642, 0.94),
+            OcrToken("100", 460, 620, 540, 642, 0.94),
+            OcrToken("Beta", 120, 680, 220, 702, 0.94),
+            OcrToken("200", 460, 680, 540, 702, 0.94),
+        ]
+
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _upright_borderless_ocr)
+
+    scan_img = _draw_bordered_grid_image(
+        800,
+        1000,
+        [],
+        extra_ink_rects=[(100, 140, 580, 290), (100, 540, 620, 780)],
+    )
+    _mock_opened_pages(
+        monkeypatch, [PageImage(1, 0, scan_img, 800, 1000, "image")], estimated_ocr_pages=1
+    )
+
+    res = extract_tables(
+        "upright_low_conf_borderless.pdf",
+        ExtractionConfig(
+            device="cpu", auto_rotate=True, borderless_tables=True, ocr_lang="en", workers=1
+        ),
+        backend=OpenCVBackend(),
+    )
+    assert ocr_calls == 1
+    assert res.rotated_pages == {}
+    assert res.layout_pages == 1
+    assert res.ocr_pages == 1
+    assert len(res.groups) == 1
+    assert res.groups[0].csv_rows() == [
+        ["Item", "Qty"],
+        ["Bolt", "12"],
+        ["Nut", "24"],
+    ]

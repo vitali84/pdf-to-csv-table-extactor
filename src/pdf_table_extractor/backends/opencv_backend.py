@@ -14,7 +14,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -4119,8 +4119,13 @@ class OpenCVBackend:
             return [], False
 
         orientation_probe: dict[str, Any] = {}
+        ocr_page = (
+            replace(work_page, has_native_text=False, native_tokens=None)
+            if (work_page.has_native_text or work_page.native_tokens is not None)
+            else work_page
+        )
         tokens, used_native = self._get_page_tokens(
-            work_page,
+            ocr_page,
             config,
             accelerator,
             resolved_lang,
@@ -4158,17 +4163,28 @@ class OpenCVBackend:
         if not tokens:
             return [], used_native
 
+        effective_pics = _filter_effective_pictures(
+            layout_res.pictures, work_page.width, work_page.height
+        )
         safe_grids = [
             g
             for g in filter_bordered_grids_by_layout(
                 bordered_grids,
                 table_regions=layout_res.tables,
-                picture_regions=_filter_effective_pictures(
-                    layout_res.pictures, work_page.width, work_page.height
-                ),
+                picture_regions=effective_pics,
             )
             if g.num_rows >= 2
         ]
+        if config.borderless_tables:
+            bl_candidates = detect_borderless_tables(work_page, tokens, safe_grids)
+            if bl_candidates:
+                safe_grids.extend(
+                    filter_bordered_grids_by_layout(
+                        bl_candidates,
+                        table_regions=layout_res.tables,
+                        picture_regions=effective_pics,
+                    )
+                )
         if not safe_grids:
             return [], used_native
 
@@ -4516,6 +4532,7 @@ class OpenCVBackend:
                 not has_native_populated_table
                 and config.auto_rotate
                 and work_page.rotation_angle == 0
+                and allow_ocr
             ):
                 ori_clf = self._get_orientation_classifier(config, accelerator)
                 pred = ori_clf.predict(_page_to_rgb_array(work_page))

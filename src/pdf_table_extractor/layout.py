@@ -220,20 +220,23 @@ def _download_verified_model(spec: _LayoutModelSpec, final_path: Path) -> Path:
     digest = hashlib.sha256()
     total_bytes = 0
     try:
-        with (
-            urllib.request.urlopen(req, timeout=_DOWNLOAD_TIMEOUT_S) as resp,
-            part_path.open("wb") as fh,
-        ):
-            while chunk := resp.read(_DOWNLOAD_CHUNK_BYTES):
-                total_bytes += len(chunk)
-                if total_bytes > spec.max_bytes:
-                    raise RuntimeError(
-                        f"Download for {spec.filename} exceeded maximum allowed size "
-                        f"({spec.max_bytes} bytes). Aborting download; verify your network/proxy "
-                        f"or run `pdf2csv-tables layout install --force`."
-                    )
-                digest.update(chunk)
-                fh.write(chunk)
+        with urllib.request.urlopen(req, timeout=_DOWNLOAD_TIMEOUT_S) as resp:
+            final_url = resp.geturl() if hasattr(resp, "geturl") else None
+            if isinstance(final_url, str) and not final_url.startswith("https://"):
+                raise RuntimeError(
+                    f"Refusing non-HTTPS redirect target for {spec.filename}: {final_url!r}"
+                )
+            with part_path.open("wb") as fh:
+                while chunk := resp.read(_DOWNLOAD_CHUNK_BYTES):
+                    total_bytes += len(chunk)
+                    if total_bytes > spec.max_bytes:
+                        raise RuntimeError(
+                            f"Download for {spec.filename} exceeded maximum allowed size "
+                            f"({spec.max_bytes} bytes). Aborting download; verify your "
+                            f"network/proxy or run `pdf2csv-tables layout install --force`."
+                        )
+                    digest.update(chunk)
+                    fh.write(chunk)
         actual = digest.hexdigest()
         if actual != expected:
             raise RuntimeError(
@@ -322,6 +325,7 @@ def install_layout_models(
     """Download and SHA-256 verify base layout/orientation ONNX models into `<lang_dir>/layout/`."""
     layout_dir = get_layout_dir(lang_dir)
     installed: list[Path] = []
+    downloaded = False
     with _LAYOUT_DOWNLOAD_LOCK:
         try:
             for key in _LAYOUT_MODEL_KEYS:
@@ -334,9 +338,10 @@ def install_layout_models(
                 ):
                     installed.append(target_path)
                     continue
+                downloaded = True
                 installed.append(_download_verified_model(spec, target_path))
         finally:
-            if force:
+            if force or downloaded:
                 _SHARED_LAYOUT_CACHE.clear()
     return installed
 
