@@ -463,3 +463,242 @@ def test_cli_normalized_stem_collision_dotted_dir_and_doctor_markup(tmp_path: Pa
     )
     assert doc_res.exit_code == 0, doc_res.stdout
     assert "packs[dev]" in " ".join(doc_res.stdout.split())
+
+
+def test_cli_extract_layout_option_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pdf_table_extractor.models import ExtractionConfig, ExtractionResult
+
+    sample_pdf = tmp_path / "sample.pdf"
+    sample_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    captured_configs: list[ExtractionConfig] = []
+
+    def _fake_extract_tables(
+        source: object,
+        config: ExtractionConfig | None = None,
+        **kwargs: object,
+    ) -> ExtractionResult:
+        assert config is not None
+        captured_configs.append(config)
+        return ExtractionResult(
+            source_pdf=sample_pdf,
+            backend="opencv",
+            resolved_device="cpu",
+            execution_provider=CPU_EP,
+            total_pages=1,
+            processed_pages=[1],
+            raw_tables=[],
+            groups=[],
+        )
+
+    monkeypatch.setattr("pdf_table_extractor.cli.extract_tables", _fake_extract_tables)
+
+    res_always = runner.invoke(
+        app,
+        [
+            "extract",
+            str(sample_pdf),
+            "-o",
+            str(tmp_path / "out_always"),
+            "--layout",
+            "always",
+            "--no-manifest",
+        ],
+    )
+    assert res_always.exit_code == 0, res_always.stdout or res_always.output
+    assert len(captured_configs) == 1
+    assert captured_configs[0].layout == "always"
+
+    res_env = runner.invoke(
+        app,
+        [
+            "extract",
+            str(sample_pdf),
+            "-o",
+            str(tmp_path / "out_env"),
+            "--no-manifest",
+        ],
+        env={"PDF2CSV_LAYOUT": "always"},
+    )
+    assert res_env.exit_code == 0, res_env.stdout or res_env.output
+    assert len(captured_configs) == 2
+    assert captured_configs[1].layout == "always"
+
+    res_invalid = runner.invoke(
+        app,
+        [
+            "extract",
+            str(sample_pdf),
+            "-o",
+            str(tmp_path / "out_off"),
+            "--layout",
+            "off",
+        ],
+    )
+    assert res_invalid.exit_code == 2
+
+
+def test_cli_layout_status_install_remove(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pdf_table_extractor.layout import LayoutModelStatus
+
+    custom_lang_dir = tmp_path / "custom_langs"
+    layout_dir = custom_lang_dir / "layout"
+    fake_statuses = [
+        LayoutModelStatus(
+            key="ori",
+            filename="pp_lcnet_doc_ori.onnx",
+            path=layout_dir / "pp_lcnet_doc_ori.onnx",
+            installed=True,
+            size_bytes=2_500_000,
+            sha256_ok=True,
+            override_active=False,
+        ),
+        LayoutModelStatus(
+            key="layout",
+            filename="docling_layout_egret_medium.onnx",
+            path=layout_dir / "docling_layout_egret_medium.onnx",
+            installed=False,
+            size_bytes=None,
+            sha256_ok=None,
+            override_active=False,
+        ),
+    ]
+    calls: list[tuple[str, object]] = []
+
+    def _fake_status(lang_dir: Path | str | None = None) -> list[LayoutModelStatus]:
+        calls.append(("status", lang_dir))
+        return fake_statuses
+
+    def _fake_install(*, lang_dir: Path | str | None = None, force: bool = False) -> list[Path]:
+        calls.append(("install", (lang_dir, force)))
+        return [
+            layout_dir / "pp_lcnet_doc_ori.onnx",
+            layout_dir / "docling_layout_egret_medium.onnx",
+        ]
+
+    def _fake_remove(*, lang_dir: Path | str | None = None) -> bool:
+        calls.append(("remove", lang_dir))
+        return True
+
+    monkeypatch.setattr("pdf_table_extractor.cli.get_layout_status", _fake_status)
+    monkeypatch.setattr("pdf_table_extractor.cli.install_layout_models", _fake_install)
+    monkeypatch.setattr("pdf_table_extractor.cli.remove_layout_models", _fake_remove)
+
+    res_root = runner.invoke(app, ["layout"], env={"COLUMNS": "200"})
+    assert res_root.exit_code == 0, res_root.stdout
+    assert "pp_lcnet_doc_ori.onnx" in res_root.stdout
+    assert "docling_layout_egret_medium.onnx" in res_root.stdout
+
+    res_status = runner.invoke(
+        app,
+        ["layout", "status", "--lang-dir", str(custom_lang_dir)],
+        env={"COLUMNS": "200"},
+    )
+    assert res_status.exit_code == 0, res_status.stdout
+    assert "pp_lcnet_doc_ori.onnx" in res_status.stdout
+    assert "docling_layout_egret_medium.onnx" in res_status.stdout
+
+    res_install = runner.invoke(
+        app,
+        ["layout", "install", "--lang-dir", str(custom_lang_dir), "--force"],
+        env={"COLUMNS": "200"},
+    )
+    assert res_install.exit_code == 0, res_install.stdout
+    assert "Installed" in res_install.stdout
+
+    res_remove = runner.invoke(
+        app,
+        ["layout", "remove", "--lang-dir", str(custom_lang_dir)],
+        env={"COLUMNS": "200"},
+    )
+    assert res_remove.exit_code == 0, res_remove.stdout
+    assert "Removed" in res_remove.stdout
+
+    assert calls == [
+        ("status", None),
+        ("status", custom_lang_dir),
+        ("install", (custom_lang_dir, True)),
+        ("remove", custom_lang_dir),
+    ]
+
+    def _fake_remove_missing(*, lang_dir: Path | str | None = None) -> bool:
+        return False
+
+    monkeypatch.setattr("pdf_table_extractor.cli.remove_layout_models", _fake_remove_missing)
+    res_remove_empty = runner.invoke(
+        app,
+        ["layout", "remove", "--lang-dir", str(custom_lang_dir)],
+        env={"COLUMNS": "200"},
+    )
+    assert res_remove_empty.exit_code == 0, res_remove_empty.stdout
+    assert "No cached layout models" in res_remove_empty.stdout
+
+    def _fake_install_fail(
+        *, lang_dir: Path | str | None = None, force: bool = False
+    ) -> list[Path]:
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr("pdf_table_extractor.cli.install_layout_models", _fake_install_fail)
+    res_install_fail = runner.invoke(app, ["layout", "install"], env={"COLUMNS": "200"})
+    assert res_install_fail.exit_code == 1
+    assert "Failed to install layout models" in (res_install_fail.stderr or res_install_fail.output)
+
+
+def test_cli_doctor_includes_layout_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pdf_table_extractor.layout import LayoutModelStatus
+
+    layout_dir = tmp_path / "langs" / "layout"
+    monkeypatch.setattr(
+        "pdf_table_extractor.cli.get_layout_status",
+        lambda lang_dir=None: [
+            LayoutModelStatus(
+                key="ori",
+                filename="pp_lcnet_doc_ori.onnx",
+                path=layout_dir / "pp_lcnet_doc_ori.onnx",
+                installed=True,
+                size_bytes=1_200_000,
+                sha256_ok=True,
+                override_active=False,
+            ),
+            LayoutModelStatus(
+                key="layout",
+                filename="docling_layout_egret_medium.onnx",
+                path=layout_dir / "docling_layout_egret_medium.onnx",
+                installed=False,
+                size_bytes=None,
+                sha256_ok=None,
+                override_active=False,
+            ),
+        ],
+    )
+
+    doc_res = runner.invoke(app, ["doctor"], env={"COLUMNS": "200"})
+    assert doc_res.exit_code == 0, doc_res.stdout
+    assert "Layout Models" in doc_res.stdout
+    assert "pp_lcnet_doc_ori.onnx" in doc_res.stdout
+    assert "docling_layout_egret_medium.onnx" in doc_res.stdout
+    assert "ExecutionProvider" in doc_res.stdout
+
+
+def test_public_exports_include_layout_helpers() -> None:
+    import pdf_table_extractor
+    from pdf_table_extractor import (
+        LayoutMode,
+        get_layout_status,
+        install_layout_models,
+        remove_layout_models,
+    )
+
+    for name in (
+        "LayoutMode",
+        "get_layout_status",
+        "install_layout_models",
+        "remove_layout_models",
+    ):
+        assert name in pdf_table_extractor.__all__
+
+    assert LayoutMode is not None
+    assert callable(get_layout_status)
+    assert callable(install_layout_models)
+    assert callable(remove_layout_models)

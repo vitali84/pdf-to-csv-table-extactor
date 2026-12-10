@@ -17,11 +17,13 @@ from pdf_table_extractor import __version__
 from pdf_table_extractor.backends import get_backend
 from pdf_table_extractor.exporter import _safe_export_stem
 from pdf_table_extractor.hardware import (
+    CPU_EP,
     CUDA_EP,
     MIGRAPHX_EP,
     ROCM_EP,
     gpu_install_hints,
     probe_hardware,
+    resolve_accelerator,
 )
 from pdf_table_extractor.languages import (
     add_custom_language,
@@ -30,11 +32,19 @@ from pdf_table_extractor.languages import (
     list_languages,
     remove_language,
 )
+from pdf_table_extractor.layout import (
+    LayoutModelStatus,
+    get_layout_dir,
+    get_layout_status,
+    install_layout_models,
+    remove_layout_models,
+)
 from pdf_table_extractor.models import (
     VALID_CSV_DELIMITERS,
     DeviceMode,
     ExtractionConfig,
     FormulaGuardMode,
+    LayoutMode,
     MergeMode,
     NumberFormatMode,
     PdfMode,
@@ -79,6 +89,11 @@ languages_app = typer.Typer(
     invoke_without_command=True,
 )
 app.add_typer(languages_app, name="languages")
+layout_app = typer.Typer(
+    help="Inspect, install, or remove visual layout & orientation ONNX models.",
+    invoke_without_command=True,
+)
+app.add_typer(layout_app, name="layout")
 console = Console()
 err_console = Console(stderr=True)
 
@@ -191,6 +206,18 @@ def extract_command(
             help=(
                 "Text extraction strategy: 'auto' (native PDF text layer when available, "
                 "RapidOCR fallback for scans/images), 'ocr' (always RapidOCR), or 'native'."
+            ),
+        ),
+    ] = "auto",
+    layout: Annotated[
+        LayoutMode,
+        typer.Option(
+            "--layout",
+            envvar="PDF2CSV_LAYOUT",
+            help=(
+                "Visual page-element layout & orientation detection mode: "
+                "'auto' (default: skipped on pure-digital bordered PDF pages, "
+                "active on scans/images/borderless) or 'always' (run on all pages)."
             ),
         ),
     ] = "auto",
@@ -435,6 +462,7 @@ def extract_command(
             pdf_mode=pdf_mode,
             fallback_render=fallback_render,
             text_source=text_source,
+            layout=layout,
             dpi=dpi,
             pages=pages,
             auto_rotate=auto_rotate,
@@ -593,8 +621,11 @@ def extract_command(
 def doctor_command() -> None:
     """Inspect OpenCV/RapidOCR runtime, language packs, ONNX providers, and GPU readiness."""
     hw = probe_hardware()
+    acc = resolve_accelerator("auto", report=hw)
     lang_statuses = list_languages()
     installed_langs = [st.code for st in lang_statuses if st.installed]
+    layout_statuses = get_layout_status()
+    installed_layout = [st.key for st in layout_statuses if st.installed]
 
     info = Table(title="Environment & Accelerator Diagnostics", show_header=False)
     info.add_column("Item", style="bold cyan", no_wrap=True)
@@ -639,7 +670,23 @@ def doctor_command() -> None:
         f"{rich_escape(str(get_languages_dir()))} "
         f"({len(installed_langs)} model(s) cached/installed)",
     )
+    info.add_row(
+        "Layout Directory",
+        f"{rich_escape(str(get_layout_dir()))} "
+        f"({len(installed_layout)}/{len(layout_statuses)} model(s) cached/installed)",
+    )
+    info.add_row(
+        "Layout ONNX Provider",
+        rich_escape(f"layout={acc.onnx_primary_provider}, ori={CPU_EP}"),
+    )
     console.print(info)
+    console.print(
+        _build_layout_table(
+            layout_statuses,
+            title="Layout Models",
+            active_provider=acc.onnx_primary_provider,
+        )
+    )
 
     if hw.recommended_device == "cpu":
         hints = gpu_install_hints()
@@ -650,6 +697,169 @@ def doctor_command() -> None:
                 border_style="blue",
             )
         )
+
+
+_LAYOUT_MODEL_DISPLAY_NAMES: dict[str, str] = {
+    "ori": "doc_ori",
+    "layout": "egret_medium",
+}
+
+
+def _build_layout_table(
+    statuses: list[LayoutModelStatus],
+    *,
+    title: str,
+    active_provider: str | None = None,
+) -> Table:
+    tbl = Table(title=title)
+    tbl.add_column("Model", style="bold cyan", no_wrap=True)
+    tbl.add_column("Filename", no_wrap=True)
+    tbl.add_column("Status", no_wrap=True)
+    tbl.add_column("SHA-256", no_wrap=True)
+    if active_provider is not None:
+        tbl.add_column("ONNX Provider", no_wrap=True)
+    tbl.add_column("Path", style="dim", overflow="fold")
+
+    for st in statuses:
+        display_name = _LAYOUT_MODEL_DISPLAY_NAMES.get(st.key, st.key)
+        size_mb = f" ({st.size_bytes / 1_000_000:.1f} MB)" if st.size_bytes is not None else ""
+        if st.override_active:
+            status_str = (
+                f"[cyan]override{size_mb}[/]" if st.installed else "[red]override missing[/]"
+            )
+        elif st.installed:
+            status_str = f"[green]installed{size_mb}[/]"
+        else:
+            status_str = "[dim]on-demand[/]"
+
+        if st.override_active:
+            sha_str = "[dim]override[/]"
+        elif st.sha256_ok is True:
+            sha_str = "[green]ok[/]"
+        elif st.sha256_ok is False:
+            sha_str = "[red]mismatch[/]"
+        else:
+            sha_str = "[dim]-[/]"
+
+        row: list[str] = [
+            rich_escape(f"{display_name} ({st.key})"),
+            rich_escape(st.filename),
+            status_str,
+            sha_str,
+        ]
+        if active_provider is not None:
+            provider = CPU_EP if st.key == "ori" else active_provider
+            row.append(rich_escape(provider))
+        row.append(rich_escape(str(st.path)))
+        tbl.add_row(*row)
+
+    return tbl
+
+
+def _render_layout_table(lang_dir: Path | None = None) -> None:
+    statuses = get_layout_status(lang_dir=lang_dir)
+    console.print(
+        _build_layout_table(
+            statuses,
+            title="Visual Layout & Orientation ONNX Models (--layout / PDF2CSV_LAYOUT)",
+        )
+    )
+    console.print(
+        f"[dim]Layout model directory (PDF2CSV_LANG_DIR): "
+        f"{rich_escape(str(get_layout_dir(lang_dir)))}[/]"
+    )
+    console.print(
+        "[dim]Manage layout models: `pdf2csv-tables layout status`, "
+        "`pdf2csv-tables layout install`, `pdf2csv-tables layout remove`.[/]"
+    )
+
+
+@layout_app.callback()
+def layout_callback(
+    ctx: typer.Context,
+    lang_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--lang-dir",
+            envvar="PDF2CSV_LANG_DIR",
+            help="Directory containing user-installed language packs and downloaded models.",
+        ),
+    ] = None,
+) -> None:
+    """Inspect visual layout & orientation ONNX model status (or invoke a subcommand)."""
+    if ctx.invoked_subcommand is None:
+        _render_layout_table(lang_dir=lang_dir)
+
+
+@layout_app.command("status")
+def layout_status_command(
+    lang_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--lang-dir",
+            envvar="PDF2CSV_LANG_DIR",
+            help="Directory containing user-installed language packs and downloaded models.",
+        ),
+    ] = None,
+) -> None:
+    """Show cache, size, path, and SHA-256 verification status for layout ONNX models."""
+    _render_layout_table(lang_dir=lang_dir)
+
+
+@layout_app.command("install")
+def layout_install_command(
+    lang_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--lang-dir",
+            envvar="PDF2CSV_LANG_DIR",
+            help="Destination directory for downloaded layout ONNX models.",
+        ),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            help="Re-download and re-verify cached layout ONNX models.",
+        ),
+    ] = False,
+) -> None:
+    """Download and SHA-256 verify base visual layout & orientation ONNX models."""
+    dest_dir = get_layout_dir(lang_dir)
+    try:
+        paths = install_layout_models(lang_dir=lang_dir, force=force)
+    except Exception as exc:
+        err_console.print(f"[bold red]Failed to install layout models:[/] {rich_escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+    console.print(
+        f"[green]Installed[/] {len(paths)} layout model(s) -> {rich_escape(str(dest_dir))}"
+    )
+    for model_path in paths:
+        console.print(f"  [dim]-[/] {rich_escape(str(model_path))}")
+
+
+@layout_app.command("remove")
+def layout_remove_command(
+    lang_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--lang-dir",
+            envvar="PDF2CSV_LANG_DIR",
+            help="Directory containing cached layout ONNX models.",
+        ),
+    ] = None,
+) -> None:
+    """Remove cached visual layout & orientation ONNX models."""
+    dest_dir = get_layout_dir(lang_dir)
+    try:
+        removed = remove_layout_models(lang_dir=lang_dir)
+    except Exception as exc:
+        err_console.print(f"[bold red]Failed to remove layout models:[/] {rich_escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+    if removed:
+        console.print(f"[green]Removed cached layout models from[/] {rich_escape(str(dest_dir))}.")
+    else:
+        console.print(f"[yellow]No cached layout models found in[/] {rich_escape(str(dest_dir))}.")
 
 
 def _render_languages_table(lang_dir: Path | None = None) -> None:

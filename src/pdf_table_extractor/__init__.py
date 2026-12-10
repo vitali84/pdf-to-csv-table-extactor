@@ -30,12 +30,18 @@ from pdf_table_extractor.languages import (
     remove_language,
     unregister_language,
 )
+from pdf_table_extractor.layout import (
+    get_layout_status,
+    install_layout_models,
+    remove_layout_models,
+)
 from pdf_table_extractor.models import (
     VALID_CSV_DELIMITERS,
     BoundingBox,
     ExtractedTable,
     ExtractionConfig,
     ExtractionResult,
+    LayoutMode,
     NumberFormatMode,
     PageImage,
     TableGroup,
@@ -76,6 +82,7 @@ __all__ = [
     "LanguagePack",
     "LanguageSpec",
     "LanguageStatus",
+    "LayoutMode",
     "NumberFormatMode",
     "OpenedInputPages",
     "PageImage",
@@ -91,10 +98,12 @@ __all__ = [
     "extract_tables",
     "get_backend",
     "get_languages_dir",
+    "get_layout_status",
     "gpu_install_hints",
     "inspect_pdf_preflight",
     "install_language",
     "install_language_pack_from_path",
+    "install_layout_models",
     "is_auto_language",
     "is_pdf_page_pure_digital",
     "list_languages",
@@ -106,6 +115,7 @@ __all__ = [
     "probe_hardware",
     "register_language",
     "remove_language",
+    "remove_layout_models",
     "resolve_accelerator",
     "unregister_language",
 ]
