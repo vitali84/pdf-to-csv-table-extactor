@@ -2,7 +2,7 @@
 
 Notable changes to `pdf-to-csv-table-extractor`.
 
-## [Unreleased]
+## [1.1.0] - 2026-12-11
 
 ### Added
 - **Visual page-element layout & document orientation (`layout.py`):** Added ONNX Runtime inference for Baidu `PP-LCNet_x1_0_doc_ori_onnx` (`pp_lcnet_doc_ori.onnx`, `0°`/`90°`/`180°`/`270°` orientation classification before deskew) and Conv-INT8 quantized IBM `docling-layout-egret-medium` (`docling_layout_egret_medium.onnx`, 17 DocLayNet classes) hosted on release `layout-models-v1` with SHA-256 verification and `PDF2CSV_OFFLINE=1` enforcement.

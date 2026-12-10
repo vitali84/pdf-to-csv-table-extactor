@@ -173,7 +173,14 @@ from pdf_table_extractor import (
 install_layout_models()
 for status in get_layout_status():
     # status.sha256_ok is None when not installed or when override_active=True
-    print(status.key, status.filename, status.installed, status.sha256_ok, status.override_active, status.path)
+    print(
+        status.key,
+        status.filename,
+        status.installed,
+        status.sha256_ok,
+        status.override_active,
+        status.path,
+    )
 # remove_layout_models()  # clear cached layout models
 
 install_language("he")
