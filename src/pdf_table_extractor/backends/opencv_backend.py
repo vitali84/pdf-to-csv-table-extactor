@@ -25,9 +25,15 @@ from PIL import Image
 from pdf_table_extractor.cv_tables import (
     DetectedGrid,
     OcrToken,
+    _grid_region_coverage,
+    _join_cell_tokens,
     _token_inside_grid,
+    build_roi_scoped_table_grid,
     detect_bordered_tables,
     detect_borderless_tables,
+    filter_bordered_grids_by_layout,
+    has_suspicious_digital_bordered_grid,
+    is_valid_roi_bordered_grid,
     map_tokens_to_table,
 )
 from pdf_table_extractor.hardware import (
@@ -55,8 +61,18 @@ from pdf_table_extractor.languages import (
     resolve_rapidocr_config,
     select_rapidocr_rec_version_and_model,
 )
+from pdf_table_extractor.layout import (
+    ORI_CONFIDENCE_THRESHOLD,
+    LayoutDetector,
+    LayoutRegion,
+    OrientationClassifier,
+    PageLayoutResult,
+    get_shared_layout_detector,
+    get_shared_orientation_classifier,
+)
 from pdf_table_extractor.models import ExtractedTable, ExtractionConfig, PageImage
 from pdf_table_extractor.preprocess import clean_cell_text, deskew_image, preprocess_page
+from pdf_table_extractor.schema import strip_title_banner_rows
 
 _ROCM_PATCH_LOCK = threading.Lock()
 _RAPIDOCR_INIT_LOCK = threading.Lock()
@@ -91,6 +107,18 @@ _ORIENT_HIGH_CONF_SHORTCIRCUIT = 0.82
 _ORIENT_180_MIN_SCORE = 0.75
 _ORIENT_180_MIN_MARGIN = 0.10
 _ORIENT_SIDEWAYS_MIN_SCORE = 0.45
+_LAYOUT_ROI_MIN_PAD_PX = 12
+_LAYOUT_ROI_PAD_RATIO = 0.015
+_LAYOUT_GRID_MATCH_COVERAGE = 0.50
+_LAYOUT_MIN_NATIVE_ROI_TOKENS = 4
+_CAPTION_MIN_SCORE = 0.50
+_CAPTION_MIN_X_OVERLAP = 0.40
+_CAPTION_MIN_GAP_PX = 45.0
+_CAPTION_GAP_HEIGHT_RATIO = 0.045
+_CAPTION_PREFIX_RE = re.compile(
+    r"^(?:table|tab\.?|exhibit|schedule|appendix|chart|figure|fig\.)\b",
+    re.IGNORECASE,
+)
 # Quantize adaptive Det long-side targets to coarse buckets so multi-page documents reuse identical
 # tensor shapes on GPU backends (avoids MIOpen / cuDNN kernel JIT churn across pages).
 _ADAPTIVE_DET_BUCKETS: tuple[int, ...] = (1280, 1600, 1920)
@@ -626,7 +654,9 @@ _AUTO_MIN_NATIVE_CHARS = 4
 _AUTO_MIN_NATIVE_RATIO = 0.35
 _MAX_WHITE_REC_WIDTH = 2048
 _WHITE_REC_BATCH_SIZE = 4
-_WHITE_REC_MAX_WIDTH_RATIO = 3.0
+_WHITE_REC_MAX_WIDTH_RATIO = 2.0
+_RAPIDOCR_MAX_WH_RATIO_JUMP = 1.35
+_MAX_PICTURE_PAGE_AREA_RATIO = 0.85
 
 
 def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
@@ -1590,6 +1620,236 @@ def _scale_detected_grid(
     )
 
 
+def _offset_detected_grid(grid: DetectedGrid, dx: int, dy: int) -> DetectedGrid:
+    """Translate an ROI-local `DetectedGrid` into full-page pixel coordinates."""
+    return DetectedGrid(
+        x1=grid.x1 + dx,
+        y1=grid.y1 + dy,
+        x2=grid.x2 + dx,
+        y2=grid.y2 + dy,
+        row_bounds=tuple(y + dy for y in grid.row_bounds),
+        col_bounds=tuple(x + dx for x in grid.col_bounds),
+        is_borderless=grid.is_borderless,
+        horizontal_merges=grid.horizontal_merges,
+    )
+
+
+def _get_page_gray(page: PageImage) -> np.ndarray:
+    """Return a 2D uint8 grayscale array matching `(page.height, page.width)`."""
+    page_gray = getattr(page, "gray", None)
+    if (
+        isinstance(page_gray, np.ndarray)
+        and page_gray.ndim == 2
+        and page_gray.shape == (page.height, page.width)
+    ):
+        return page_gray
+    img = page.image
+    if img.mode == "L":
+        return np.asarray(img, dtype=np.uint8)
+    rgb_img = img if img.mode == "RGB" else img.convert("RGB")
+    return cv2.cvtColor(np.asarray(rgb_img), cv2.COLOR_RGB2GRAY)
+
+
+def _page_to_rgb_array(page: PageImage) -> np.ndarray:
+    """Convert `page.image` to a `(H, W, 3)` uint8 RGB numpy array without `ensure_full_rgb`."""
+    img = page.image
+    if img.mode == "RGB":
+        return np.asarray(img, dtype=np.uint8)
+    if img.mode == "L":
+        return cv2.cvtColor(np.asarray(img, dtype=np.uint8), cv2.COLOR_GRAY2RGB)
+    return np.asarray(img.convert("RGB"), dtype=np.uint8)
+
+
+def _detect_bordered_tables_compat(
+    page: PageImage, *, gray: np.ndarray | None = None
+) -> list[DetectedGrid]:
+    """Call `detect_bordered_tables`, preserving compatibility with 1-arg test mocks."""
+    if gray is not None and _accepts_kwarg(detect_bordered_tables, "gray"):
+        return detect_bordered_tables(page, gray=gray)
+    return detect_bordered_tables(page)
+
+
+def _looks_like_prose_sentence(text: str) -> bool:
+    stripped = text.strip()
+    return (
+        len(stripped.split()) >= 6
+        and stripped.endswith((".", "!", "?"))
+        and _CAPTION_PREFIX_RE.match(stripped) is None
+    )
+
+
+def _attach_external_captions(
+    tables: Sequence[ExtractedTable],
+    captions: Sequence[LayoutRegion],
+    native_tokens: Sequence[OcrToken],
+    page_w: int,
+    page_h: int,
+    *,
+    rtl: bool,
+) -> None:
+    """Attach nearby external `caption` text from native tokens when `tbl.title is None`."""
+    if not tables or not captions or not native_tokens:
+        return
+    eligible_caps = [c for c in captions if c.score >= _CAPTION_MIN_SCORE]
+    if not eligible_caps:
+        return
+    max_vgap = max(_CAPTION_MIN_GAP_PX, _CAPTION_GAP_HEIGHT_RATIO * float(page_h))
+
+    for tbl in tables:
+        if tbl.title is not None or tbl.bbox is None:
+            continue
+        if (
+            strip_title_banner_rows(tbl.rows, list(tbl.horizontal_merges or ()), None)[2]
+            is not None
+        ):
+            continue
+
+        tx1, ty1, tx2, ty2 = tbl.bbox.to_pixels(page_w, page_h)
+        tbl_w = max(1.0, float(tx2 - tx1))
+        above: list[tuple[float, float, LayoutRegion]] = []
+        below: list[tuple[float, float, LayoutRegion]] = []
+
+        for cap in eligible_caps:
+            x_inter = max(0.0, min(float(tx2), cap.x2) - max(float(tx1), cap.x1))
+            cap_w = max(1.0, cap.x2 - cap.x1)
+            if (x_inter / min(cap_w, tbl_w)) < _CAPTION_MIN_X_OVERLAP:
+                continue
+            if cap.y1 < float(ty1) and -12.0 <= (float(ty1) - cap.y2) <= max_vgap:
+                above.append((max(0.0, float(ty1) - cap.y2), -cap.score, cap))
+            elif cap.y2 > float(ty2) and -12.0 <= (cap.y1 - float(ty2)) <= max_vgap:
+                below.append((max(0.0, cap.y1 - float(ty2)), -cap.score, cap))
+
+        above.sort(key=lambda item: (item[0], item[1]))
+        below.sort(key=lambda item: (item[0], item[1]))
+        for _dist, _neg_sc, cap in (*above, *below):
+            cap_toks = [
+                tok
+                for tok in native_tokens
+                if (cap.x1 - 4.0) <= tok.cx <= (cap.x2 + 4.0)
+                and (cap.y1 - 4.0) <= tok.cy <= (cap.y2 + 4.0)
+                and tok.text.strip()
+            ]
+            if not cap_toks:
+                continue
+            cap_text = _join_cell_tokens(cap_toks, rtl=rtl)
+            if cap_text and not _looks_like_prose_sentence(cap_text):
+                tbl.title = cap_text
+                break
+
+
+def _filter_effective_pictures(
+    pictures: Sequence[LayoutRegion],
+    page_w: int,
+    page_h: int,
+) -> tuple[LayoutRegion, ...]:
+    """Drop catch-all full-page `picture` predictions covering >= 85% of the page canvas."""
+    page_area = float(max(1, page_w * page_h))
+    return tuple(
+        pic
+        for pic in pictures
+        if ((max(0.0, pic.x2 - pic.x1) * max(0.0, pic.y2 - pic.y1)) / page_area)
+        < _MAX_PICTURE_PAGE_AREA_RATIO
+    )
+
+
+def _region_overlap_ratio(a: LayoutRegion, b: LayoutRegion) -> float:
+    """Return intersection area divided by the smaller region's area."""
+    iw = max(0.0, min(a.x2, b.x2) - max(a.x1, b.x1))
+    ih = max(0.0, min(a.y2, b.y2) - max(a.y1, b.y1))
+    if iw <= 0.0 or ih <= 0.0:
+        return 0.0
+    area_a = max(1.0, (a.x2 - a.x1) * (a.y2 - a.y1))
+    area_b = max(1.0, (b.x2 - b.x1) * (b.y2 - b.y1))
+    return (iw * ih) / min(area_a, area_b)
+
+
+def _region_has_3col_borderless_layout(gray: np.ndarray, region: LayoutRegion) -> bool:
+    """Return True if a text block holds >= 3 lines with >= 3 horizontally separated segments."""
+    h, w = gray.shape[:2]
+    rx1, ry1 = max(0, int(region.x1)), max(0, int(region.y1))
+    rx2, ry2 = min(w, int(region.x2)), min(h, int(region.y2))
+    if (rx2 - rx1) < 200 or (ry2 - ry1) < 60:
+        return False
+    roi = gray[ry1:ry2, rx1:rx2]
+    bw = cv2.adaptiveThreshold(roi, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 15, 10)
+    h_k = cv2.getStructuringElement(cv2.MORPH_RECT, (45, 1))
+    v_k = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 45))
+    bw = cv2.subtract(bw, cv2.morphologyEx(bw, cv2.MORPH_OPEN, h_k))
+    bw = cv2.subtract(bw, cv2.morphologyEx(bw, cv2.MORPH_OPEN, v_k))
+    dil_w = max(12, int(round(w * 0.025)))
+    dil = cv2.dilate(bw, cv2.getStructuringElement(cv2.MORPH_RECT, (dil_w, 3)))
+    n_labels, _labels, stats, _ = cv2.connectedComponentsWithStats(dil, connectivity=8)
+    boxes: list[tuple[int, int, int, int]] = []
+    min_cw = max(10, dil_w // 2)
+    for i in range(1, n_labels):
+        cw = int(stats[i, cv2.CC_STAT_WIDTH])
+        ch = int(stats[i, cv2.CC_STAT_HEIGHT])
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        if 8 <= ch <= 80 and cw >= min_cw and area >= 40:
+            x = int(stats[i, cv2.CC_STAT_LEFT])
+            y = int(stats[i, cv2.CC_STAT_TOP])
+            boxes.append((y, y + ch, x, x + cw))
+    if len(boxes) < 9:
+        return False
+    boxes.sort(key=lambda b: (b[0] + b[1]) * 0.5)
+    lines: list[list[tuple[int, int, int, int]]] = []
+    for bx in boxes:
+        cy = (bx[0] + bx[1]) * 0.5
+        ch = bx[1] - bx[0]
+        for ln in lines:
+            lcy = sum((it[0] + it[1]) * 0.5 for it in ln) / len(ln)
+            lh = sum((it[1] - it[0]) for it in ln) / len(ln)
+            if abs(cy - lcy) <= max(6.0, 0.7 * max(ch, lh)):
+                ln.append(bx)
+                break
+        else:
+            lines.append([bx])
+    return sum(1 for ln in lines if len(ln) >= 3) >= 3
+
+
+def _find_promoted_borderless_rois(
+    gray: np.ndarray,
+    layout_res: PageLayoutResult,
+    effective_pictures: Sequence[LayoutRegion],
+) -> list[LayoutRegion]:
+    """Find unruled >=3-column `text`/`list_item` regions missed by layout `table` class."""
+    high_pics = [p for p in effective_pictures if p.score >= 0.55]
+    promoted: list[LayoutRegion] = []
+    for reg in layout_res.regions:
+        if reg.label not in ("text", "list_item"):
+            continue
+        if any(_region_overlap_ratio(reg, tbl) >= 0.25 for tbl in layout_res.tables):
+            continue
+        if any(_region_overlap_ratio(reg, pic) >= 0.25 for pic in high_pics):
+            continue
+        if _region_has_3col_borderless_layout(gray, reg):
+            promoted.append(reg)
+    return promoted
+
+
+def _deskew_only_page(page: PageImage) -> PageImage:
+    """Deskew `page` once after 90/180/270 rotation when `post_skew != 0.0`."""
+    deskewed_img, post_skew = deskew_image(page.image)
+    if post_skew == 0.0:
+        return page
+    return PageImage(
+        page_number=page.page_number,
+        image_index=page.image_index,
+        image=deskewed_img,
+        width=deskewed_img.width,
+        height=deskewed_img.height,
+        source_mode=page.source_mode,
+        skew_angle=post_skew,
+        rotation_angle=page.rotation_angle,
+        native_tokens=None,
+        has_native_text=False,
+        has_raster_scan=page.has_raster_scan,
+        gray=None,
+        render_dpi=page.render_dpi,
+        ensure_full_rgb=None,
+    )
+
+
 class OpenCVBackend:
     """Native OpenCV multi-table grid detector paired with native PDF text & RapidOCR."""
 
@@ -1631,10 +1891,108 @@ class OpenCVBackend:
             holder.clear()
             holder.append(rotated_page)
 
+    @contextlib.contextmanager
+    def _capture_processed_page(self) -> Iterator[list[PageImage]]:
+        """Thread-local per-call capture for final preprocessed/upright `PageImage`."""
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            tls = threading.local()
+            self._tls = tls
+        holder: list[PageImage] = []
+        prev = getattr(tls, "processed_page_out", None)
+        tls.processed_page_out = holder
+        try:
+            yield holder
+        finally:
+            tls.processed_page_out = prev
+
+    def _record_processed_page(self, processed_page: PageImage) -> None:
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            return
+        holder: list[PageImage] | None = getattr(tls, "processed_page_out", None)
+        if holder is not None:
+            holder.clear()
+            holder.append(processed_page)
+
+    @contextlib.contextmanager
+    def _extraction_options(
+        self,
+        *,
+        preprocess: bool = False,
+        layout_pages_out: list[int] | None = None,
+    ) -> Iterator[None]:
+        """Thread-local per-call options for deferred preprocessing and layout-page tracking."""
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            tls = threading.local()
+            self._tls = tls
+        prev_preprocess = getattr(tls, "defer_preprocess", False)
+        prev_layout_out = getattr(tls, "layout_pages_out", None)
+        tls.defer_preprocess = preprocess
+        tls.layout_pages_out = layout_pages_out
+        try:
+            yield
+        finally:
+            tls.defer_preprocess = prev_preprocess
+            tls.layout_pages_out = prev_layout_out
+
     def _has_custom_get_ocr(self) -> bool:
         return (
             "_get_ocr" in self.__dict__
             or getattr(type(self), "_get_ocr", None) is not _DEFAULT_GET_OCR
+        )
+
+    def _has_custom_get_rec_ocr(self) -> bool:
+        return (
+            "_get_rec_ocr" in self.__dict__
+            or getattr(type(self), "_get_rec_ocr", None) is not _DEFAULT_GET_REC_OCR
+        )
+
+    def _has_custom_layout_hooks(self) -> bool:
+        return (
+            "_get_orientation_classifier" in self.__dict__
+            or "_get_layout_detector" in self.__dict__
+            or getattr(type(self), "_get_orientation_classifier", None)
+            is not _DEFAULT_GET_ORIENTATION_CLASSIFIER
+            or getattr(type(self), "_get_layout_detector", None) is not _DEFAULT_GET_LAYOUT_DETECTOR
+        )
+
+    def _has_custom_ocr_hooks(self) -> bool:
+        return (
+            self._has_custom_get_ocr()
+            or "_run_page_ocr" in self.__dict__
+            or getattr(type(self), "_run_page_ocr", None) is not _DEFAULT_RUN_PAGE_OCR
+            or "_run_selective_page_ocr" in self.__dict__
+            or getattr(type(self), "_run_selective_page_ocr", None)
+            is not _DEFAULT_RUN_SELECTIVE_PAGE_OCR
+        )
+
+    def _should_bypass_neural_layout(self) -> bool:
+        return self._has_custom_ocr_hooks() and not self._has_custom_layout_hooks()
+
+    def _get_orientation_classifier(
+        self,
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+    ) -> OrientationClassifier:
+        """Return shared `OrientationClassifier` instance (monkeypatchable test hook)."""
+        _ = accelerator
+        return get_shared_orientation_classifier(
+            lang_dir=config.lang_dir,
+            override_path=config.ori_model_path,
+        )
+
+    def _get_layout_detector(
+        self,
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+    ) -> LayoutDetector:
+        """Return shared `LayoutDetector` instance (monkeypatchable test hook)."""
+        return get_shared_layout_detector(
+            accelerator,
+            lang_dir=config.lang_dir,
+            override_path=config.layout_model_path,
         )
 
     def _effective_ort_threads(self, accelerator: ResolvedAccelerator) -> int | None:
@@ -1915,6 +2273,51 @@ class OpenCVBackend:
         else:
             ocr = self._get_rec_ocr(config, accelerator, resolved)
         try:
+            if (
+                det_ocr is None
+                and not self._has_custom_get_ocr()
+                and not self._has_custom_get_rec_ocr()
+                and hasattr(ocr, "text_rec")
+                and len(crops) > 1
+            ):
+                indexed = sorted(
+                    enumerate(crops),
+                    key=lambda it: (
+                        (it[1].shape[1] / max(1.0, float(it[1].shape[0])))
+                        if it[1].ndim >= 2 and it[1].shape[0] > 0
+                        else 1.0
+                    ),
+                )
+                groups: list[list[tuple[int, np.ndarray]]] = []
+                cur: list[tuple[int, np.ndarray]] = []
+                cur_min = 0.0
+                for idx, crop in indexed:
+                    ratio = (
+                        (crop.shape[1] / max(1.0, float(crop.shape[0])))
+                        if crop.ndim >= 2 and crop.shape[0] > 0
+                        else 1.0
+                    )
+                    if cur and ratio > cur_min * _RAPIDOCR_MAX_WH_RATIO_JUMP:
+                        groups.append(cur)
+                        cur = [(idx, crop)]
+                        cur_min = ratio
+                    else:
+                        if not cur:
+                            cur_min = ratio
+                        cur.append((idx, crop))
+                if cur:
+                    groups.append(cur)
+                if len(groups) > 1:
+                    all_txts = [""] * len(crops)
+                    all_scores = [0.0] * len(crops)
+                    for grp in groups:
+                        grp_res = ocr.recognize_txt([c for _, c in grp])
+                        grp_txts = [str(t) for t in (getattr(grp_res, "txts", None) or ())]
+                        grp_scores = [float(s) for s in (getattr(grp_res, "scores", None) or ())]
+                        for (idx, _c), t, s in zip(grp, grp_txts, grp_scores, strict=False):
+                            all_txts[idx] = t
+                            all_scores[idx] = s
+                    return all_txts, all_scores
             rec_res = ocr.recognize_txt(list(crops))
         except RapidOCRError:
             return [], []
@@ -2963,6 +3366,193 @@ class OpenCVBackend:
         reusable_gray = work_gray if crop_box is None else None
         return _repair_ocr_currency_tokens(tokens, page.image, gray=reusable_gray)
 
+    def _prepare_ocr_page(
+        self,
+        page: PageImage,
+        cache: list[tuple[PageImage, float, float, float, float]] | None = None,
+    ) -> tuple[PageImage, float, float, float, float]:
+        """Upgrade 200-DPI grayscale fast-path page via `ensure_full_rgb` once per page."""
+        if cache:
+            return cache[0]
+        ocr_page = page
+        sx = 1.0
+        sy = 1.0
+        inv_sx = 1.0
+        inv_sy = 1.0
+
+        ensure_rgb = getattr(page, "ensure_full_rgb", None)
+        if callable(ensure_rgb):
+            full_rgb = ensure_rgb()
+            if isinstance(full_rgb, Image.Image):
+                rw, rh = full_rgb.size
+                if (
+                    rw > 0
+                    and rh > 0
+                    and page.width > 0
+                    and page.height > 0
+                    and (rw != page.width or rh != page.height)
+                ):
+                    sx = rw / float(page.width)
+                    sy = rh / float(page.height)
+                    inv_sx = page.width / float(rw)
+                    inv_sy = page.height / float(rh)
+                    scaled_native_tokens = tuple(
+                        OcrToken(
+                            text=t.text,
+                            x1=t.x1 * sx,
+                            y1=t.y1 * sy,
+                            x2=t.x2 * sx,
+                            y2=t.y2 * sy,
+                            confidence=t.confidence,
+                        )
+                        for t in (page.native_tokens or ())
+                    )
+                    ocr_page = PageImage(
+                        page_number=page.page_number,
+                        image_index=page.image_index,
+                        image=full_rgb,
+                        width=rw,
+                        height=rh,
+                        source_mode=page.source_mode,
+                        skew_angle=page.skew_angle,
+                        rotation_angle=page.rotation_angle,
+                        native_tokens=scaled_native_tokens,
+                        has_native_text=page.has_native_text,
+                        has_raster_scan=page.has_raster_scan,
+                    )
+                elif full_rgb is not page.image:
+                    ocr_page = PageImage(
+                        page_number=page.page_number,
+                        image_index=page.image_index,
+                        image=full_rgb,
+                        width=page.width,
+                        height=page.height,
+                        source_mode=page.source_mode,
+                        skew_angle=page.skew_angle,
+                        rotation_angle=page.rotation_angle,
+                        native_tokens=page.native_tokens,
+                        has_native_text=page.has_native_text,
+                        has_raster_scan=page.has_raster_scan,
+                    )
+
+        res = (ocr_page, sx, sy, inv_sx, inv_sy)
+        if cache is not None:
+            cache.append(res)
+        return res
+
+    def _resolve_effective_lang(
+        self,
+        config: ExtractionConfig,
+        resolved: ResolvedRapidOCRLanguage | None,
+        auto_state: AutoLangState | None,
+    ) -> ResolvedRapidOCRLanguage:
+        if auto_state is not None and auto_state.locked and auto_state.resolved is not None:
+            return auto_state.resolved
+        if resolved is not None:
+            return resolved
+        return resolve_rapidocr_config(config.ocr_lang, lang_dir=config.lang_dir)
+
+    def _resolve_rtl_flag(
+        self,
+        config: ExtractionConfig,
+        resolved_lang: ResolvedRapidOCRLanguage | None,
+        is_rtl: bool | None,
+        effective_auto: AutoLangState | None,
+    ) -> bool:
+        if effective_auto is not None and effective_auto.resolved is not None:
+            return bool(effective_auto.resolved.pack and effective_auto.resolved.pack.rtl)
+        if is_rtl is not None:
+            return is_rtl
+        if resolved_lang is not None:
+            return bool(resolved_lang.pack and resolved_lang.pack.rtl)
+        return is_rtl_language(config.ocr_lang, lang_dir=config.lang_dir)
+
+    def _dispatch_selective_ocr(
+        self,
+        page: PageImage,
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+        lang_cfg: ResolvedRapidOCRLanguage,
+        target_grids: Sequence[DetectedGrid],
+        *,
+        detect_borderless: bool,
+        crop_box: tuple[int, int, int, int] | None,
+        auto_state: AutoLangState | None = None,
+        orientation_probe: dict[str, Any] | None = None,
+        use_orientation_probe: bool = True,
+        ocr_page_cache: list[tuple[PageImage, float, float, float, float]] | None = None,
+    ) -> list[OcrToken]:
+        """Run OCR (with lazy `ensure_full_rgb` upgrade + coordinate rescaling) on `page`."""
+        use_legacy_ocr = (
+            "_run_page_ocr" in self.__dict__
+            or getattr(type(self), "_run_page_ocr", None) is not _DEFAULT_RUN_PAGE_OCR
+        )
+        ocr_page, sx, sy, inv_sx, inv_sy = self._prepare_ocr_page(page, cache=ocr_page_cache)
+        if sx != 1.0 or sy != 1.0:
+            rw, rh = ocr_page.width, ocr_page.height
+            ocr_grids: Sequence[DetectedGrid] = [
+                _scale_detected_grid(g, sx, sy, rw, rh) for g in target_grids
+            ]
+            ocr_crop_box = (
+                (
+                    max(0, min(rw, round(crop_box[0] * sx))),
+                    max(0, min(rh, round(crop_box[1] * sy))),
+                    max(0, min(rw, round(crop_box[2] * sx))),
+                    max(0, min(rh, round(crop_box[3] * sy))),
+                )
+                if crop_box is not None
+                else None
+            )
+        else:
+            ocr_grids = target_grids
+            ocr_crop_box = crop_box
+
+        if use_legacy_ocr:
+            out_tokens = self._run_page_ocr(
+                ocr_page, config, accelerator, lang_cfg, crop_box=ocr_crop_box
+            )
+        elif (
+            use_orientation_probe
+            and orientation_probe is not None
+            and _accepts_kwarg(self._run_selective_page_ocr, "orientation_probe")
+        ):
+            out_tokens = self._run_selective_page_ocr(
+                ocr_page,
+                config,
+                accelerator,
+                lang_cfg,
+                bordered_grids=ocr_grids,
+                detect_borderless=detect_borderless,
+                crop_box=ocr_crop_box,
+                auto_state=auto_state,
+                orientation_probe=orientation_probe,
+            )
+        else:
+            out_tokens = self._run_selective_page_ocr(
+                ocr_page,
+                config,
+                accelerator,
+                lang_cfg,
+                bordered_grids=ocr_grids,
+                detect_borderless=detect_borderless,
+                crop_box=ocr_crop_box,
+                auto_state=auto_state,
+            )
+
+        if inv_sx != 1.0 or inv_sy != 1.0:
+            return [
+                OcrToken(
+                    text=t.text,
+                    x1=t.x1 * inv_sx,
+                    y1=t.y1 * inv_sy,
+                    x2=t.x2 * inv_sx,
+                    y2=t.y2 * inv_sy,
+                    confidence=t.confidence,
+                )
+                for t in out_tokens
+            ]
+        return out_tokens
+
     def _get_page_tokens(
         self,
         page: PageImage,
@@ -2985,135 +3575,7 @@ class OpenCVBackend:
             "_run_page_ocr" in self.__dict__
             or getattr(type(self), "_run_page_ocr", None) is not _DEFAULT_RUN_PAGE_OCR
         )
-
-        def _effective_lang_cfg() -> ResolvedRapidOCRLanguage:
-            if auto_state is not None and auto_state.locked and auto_state.resolved is not None:
-                return auto_state.resolved
-            if resolved is not None:
-                return resolved
-            return resolve_rapidocr_config(config.ocr_lang, lang_dir=config.lang_dir)
-
-        def _dispatch_ocr(
-            lang_cfg: ResolvedRapidOCRLanguage,
-            target_grids: Sequence[DetectedGrid],
-            *,
-            detect_borderless: bool,
-            crop_box: tuple[int, int, int, int] | None,
-            use_orientation_probe: bool = True,
-        ) -> list[OcrToken]:
-            ocr_page = page
-            ocr_grids = target_grids
-            ocr_crop_box = crop_box
-            inv_sx = 1.0
-            inv_sy = 1.0
-
-            # If a pure-digital 200-DPI grayscale page unexpectedly falls back to OCR (e.g. a
-            # small pasted raster table), re-render full 250-DPI RGB via `ensure_full_rgb` and
-            # rescale grids/crop_box -> RGB space and resulting tokens back -> page space.
-            ensure_rgb = getattr(page, "ensure_full_rgb", None)
-            if callable(ensure_rgb):
-                full_rgb = ensure_rgb()
-                if isinstance(full_rgb, Image.Image):
-                    rw, rh = full_rgb.size
-                    if (
-                        rw > 0
-                        and rh > 0
-                        and page.width > 0
-                        and page.height > 0
-                        and (rw != page.width or rh != page.height)
-                    ):
-                        sx = rw / float(page.width)
-                        sy = rh / float(page.height)
-                        inv_sx = page.width / float(rw)
-                        inv_sy = page.height / float(rh)
-                        scaled_native_tokens = tuple(
-                            OcrToken(
-                                text=t.text,
-                                x1=t.x1 * sx,
-                                y1=t.y1 * sy,
-                                x2=t.x2 * sx,
-                                y2=t.y2 * sy,
-                                confidence=t.confidence,
-                            )
-                            for t in (page.native_tokens or ())
-                        )
-                        ocr_page = PageImage(
-                            page_number=page.page_number,
-                            image_index=page.image_index,
-                            image=full_rgb,
-                            width=rw,
-                            height=rh,
-                            source_mode=page.source_mode,
-                            native_tokens=scaled_native_tokens,
-                            has_native_text=page.has_native_text,
-                            has_raster_scan=page.has_raster_scan,
-                        )
-                        ocr_grids = [_scale_detected_grid(g, sx, sy, rw, rh) for g in target_grids]
-                        if crop_box is not None:
-                            ocr_crop_box = (
-                                max(0, min(rw, round(crop_box[0] * sx))),
-                                max(0, min(rh, round(crop_box[1] * sy))),
-                                max(0, min(rw, round(crop_box[2] * sx))),
-                                max(0, min(rh, round(crop_box[3] * sy))),
-                            )
-                    elif full_rgb is not page.image:
-                        ocr_page = PageImage(
-                            page_number=page.page_number,
-                            image_index=page.image_index,
-                            image=full_rgb,
-                            width=page.width,
-                            height=page.height,
-                            source_mode=page.source_mode,
-                            native_tokens=page.native_tokens,
-                            has_native_text=page.has_native_text,
-                            has_raster_scan=page.has_raster_scan,
-                        )
-
-            if use_legacy_ocr:
-                out_tokens = self._run_page_ocr(
-                    ocr_page, config, accelerator, lang_cfg, crop_box=ocr_crop_box
-                )
-            elif (
-                use_orientation_probe
-                and orientation_probe is not None
-                and _accepts_kwarg(self._run_selective_page_ocr, "orientation_probe")
-            ):
-                out_tokens = self._run_selective_page_ocr(
-                    ocr_page,
-                    config,
-                    accelerator,
-                    lang_cfg,
-                    bordered_grids=ocr_grids,
-                    detect_borderless=detect_borderless,
-                    crop_box=ocr_crop_box,
-                    auto_state=auto_state,
-                    orientation_probe=orientation_probe,
-                )
-            else:
-                out_tokens = self._run_selective_page_ocr(
-                    ocr_page,
-                    config,
-                    accelerator,
-                    lang_cfg,
-                    bordered_grids=ocr_grids,
-                    detect_borderless=detect_borderless,
-                    crop_box=ocr_crop_box,
-                    auto_state=auto_state,
-                )
-
-            if inv_sx != 1.0 or inv_sy != 1.0:
-                return [
-                    OcrToken(
-                        text=t.text,
-                        x1=t.x1 * inv_sx,
-                        y1=t.y1 * inv_sy,
-                        x2=t.x2 * inv_sx,
-                        y2=t.y2 * inv_sy,
-                        confidence=t.confidence,
-                    )
-                    for t in out_tokens
-                ]
-            return out_tokens
+        ocr_cache: list[tuple[PageImage, float, float, float, float]] = []
 
         if _page_uses_native_text(page, config):
             native_tokens = list(page.native_tokens or ())
@@ -3122,7 +3584,7 @@ class OpenCVBackend:
                     g for g in bordered_grids if _count_populated_grid_cells(g, native_tokens) < 2
                 ]
                 if unpopulated:
-                    lang_cfg = _effective_lang_cfg()
+                    lang_cfg = self._resolve_effective_lang(config, resolved, auto_state)
                     if len(unpopulated) < len(bordered_grids):
                         # Mixed page with both populated native table(s) and raster table(s):
                         # OCR strictly the unpopulated raster grid region and preserve native text.
@@ -3144,12 +3606,18 @@ class OpenCVBackend:
                         target_grids = bordered_grids
                         detect_bl = True
 
-                    ocr_tokens = _dispatch_ocr(
+                    ocr_tokens = self._dispatch_selective_ocr(
+                        page,
+                        config,
+                        accelerator,
                         lang_cfg,
                         target_grids,
                         detect_borderless=detect_bl,
                         crop_box=crop_box,
+                        auto_state=auto_state,
+                        orientation_probe=orientation_probe,
                         use_orientation_probe=(len(unpopulated) == len(bordered_grids)),
+                        ocr_page_cache=ocr_cache,
                     )
                     if crop_box is not None or len(unpopulated) < len(bordered_grids):
                         kept_native = [
@@ -3161,7 +3629,7 @@ class OpenCVBackend:
                     return ocr_tokens, False
             return native_tokens, True
 
-        lang_cfg = _effective_lang_cfg()
+        lang_cfg = self._resolve_effective_lang(config, resolved, auto_state)
         crop_box = None
         if (
             not config.borderless_tables
@@ -3170,15 +3638,61 @@ class OpenCVBackend:
         ):
             crop_box = _compute_table_union_crop(bordered_grids, page.width, page.height)
 
-        tokens = _dispatch_ocr(
+        tokens = self._dispatch_selective_ocr(
+            page,
+            config,
+            accelerator,
             lang_cfg,
             bordered_grids,
             detect_borderless=config.borderless_tables,
             crop_box=crop_box,
+            auto_state=auto_state,
+            orientation_probe=orientation_probe,
+            ocr_page_cache=ocr_cache,
         )
         return tokens, False
 
-    def _extract_with_context(
+    def _rotate_and_deskew_page(
+        self,
+        page: PageImage,
+        angle_cw: int,
+        config: ExtractionConfig,
+        *,
+        run_denoise: bool = False,
+    ) -> PageImage:
+        """Rotate `page` by `angle_cw` CW and run deskew (and optional denoise) once upright."""
+        rotated = _rotate_page_image(page, angle_cw)
+        if run_denoise:
+            rotated = preprocess_page(rotated, deskew=config.deskew, denoise=config.denoise)
+        elif config.deskew:
+            rotated = _deskew_only_page(rotated)
+        self._record_rotated_page(rotated)
+        self._record_processed_page(rotated)
+        return rotated
+
+    def _should_run_digital_layout(
+        self,
+        page: PageImage,
+        config: ExtractionConfig,
+        bordered_grids: Sequence[DetectedGrid],
+        native_tokens: Sequence[OcrToken],
+    ) -> bool:
+        """Apply Row 1 vs Row 2 gating matrix on pure-digital native PDF pages."""
+        if config.layout == "always":
+            return True
+        if bordered_grids:
+            if has_suspicious_digital_bordered_grid(bordered_grids, native_tokens):
+                return True
+            return config.borderless_tables and bool(
+                detect_borderless_tables(page, list(native_tokens), list(bordered_grids))
+            )
+        if not config.borderless_tables:
+            return False
+        return len(native_tokens) >= 6 or bool(
+            detect_borderless_tables(page, list(native_tokens), [])
+        )
+
+    def _extract_legacy_with_context(
         self,
         page: PageImage,
         config: ExtractionConfig,
@@ -3188,7 +3702,7 @@ class OpenCVBackend:
         is_rtl: bool | None = None,
         auto_state: AutoLangState | None = None,
     ) -> tuple[list[ExtractedTable], bool]:
-        """Extract tables from one page reusing optional pre-resolved language metadata."""
+        """Legacy pre-layout extraction path (used when offline unit tests mock OCR hooks)."""
         bordered_grids = detect_bordered_tables(page)
         use_native = _page_uses_native_text(page, config)
         if not bordered_grids and not config.borderless_tables:
@@ -3220,30 +3734,8 @@ class OpenCVBackend:
         if orientation_probe is not None:
             rot_cw = orientation_probe.get("rotate_cw")
             if isinstance(rot_cw, int) and rot_cw in (90, 180, 270):
-                rotated_page = _rotate_page_image(page, rot_cw)
-                # Sideways (90°/270°) horizontal-rule or borderless scans have vertical baselines
-                # before rotation, so initial horizontal Hough deskew may miss or under-correct the
-                # tilt. Re-check deskew once upright (returns 0.0 with no re-warp if already level).
-                if config.deskew:
-                    deskewed_img, post_skew = deskew_image(rotated_page.image)
-                    if post_skew != 0.0:
-                        rotated_page = PageImage(
-                            page_number=rotated_page.page_number,
-                            image_index=rotated_page.image_index,
-                            image=deskewed_img,
-                            width=deskewed_img.width,
-                            height=deskewed_img.height,
-                            source_mode=rotated_page.source_mode,
-                            skew_angle=post_skew,
-                            rotation_angle=rotated_page.rotation_angle,
-                            native_tokens=None,
-                            has_native_text=False,
-                            has_raster_scan=rotated_page.has_raster_scan,
-                            gray=None,
-                            render_dpi=rotated_page.render_dpi,
-                            ensure_full_rgb=None,
-                        )
-                tables, rot_used_native = self._extract_with_context(
+                rotated_page = self._rotate_and_deskew_page(page, rot_cw, config)
+                tables, rot_used_native = self._extract_legacy_with_context(
                     rotated_page,
                     config,
                     accelerator,
@@ -3263,14 +3755,7 @@ class OpenCVBackend:
 
         all_grids.sort(key=lambda g: (g.y1, g.x1))
         min_conf = max(0.0, min(1.0, config.min_confidence / 100.0))
-        if effective_auto is not None and effective_auto.resolved is not None:
-            rtl_flag = bool(effective_auto.resolved.pack and effective_auto.resolved.pack.rtl)
-        elif is_rtl is not None:
-            rtl_flag = is_rtl
-        elif resolved_lang is not None:
-            rtl_flag = bool(resolved_lang.pack and resolved_lang.pack.rtl)
-        else:
-            rtl_flag = is_rtl_language(config.ocr_lang, lang_dir=config.lang_dir)
+        rtl_flag = self._resolve_rtl_flag(config, resolved_lang, is_rtl, effective_auto)
 
         extracted: list[ExtractedTable] = []
         for grid in all_grids:
@@ -3289,6 +3774,841 @@ class OpenCVBackend:
                 extracted.append(tbl)
         return extracted, used_native
 
+    def _extract_layout_regions_and_grids(
+        self,
+        work_page: PageImage,
+        work_gray: np.ndarray,
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+        layout_res: PageLayoutResult,
+        bordered_grids: Sequence[DetectedGrid],
+        *,
+        use_native_layer: bool,
+        allow_ocr: bool,
+        resolved_lang: ResolvedRapidOCRLanguage | None,
+        is_rtl: bool | None,
+        effective_auto: AutoLangState | None,
+        orientation_probe: dict[str, Any] | None,
+    ) -> tuple[list[ExtractedTable], bool, int | None]:
+        """Extract tables via asymmetric layout fusion, ROI OCR/native routing, and captions."""
+        page_w, page_h = work_page.width, work_page.height
+        native_tokens = list(work_page.native_tokens or ()) if use_native_layer else []
+        min_conf = max(0.0, min(1.0, config.min_confidence / 100.0))
+        pad = max(_LAYOUT_ROI_MIN_PAD_PX, round(_LAYOUT_ROI_PAD_RATIO * min(page_w, page_h)))
+        ocr_cache: list[tuple[PageImage, float, float, float, float]] = []
+
+        effective_pics = _filter_effective_pictures(layout_res.pictures, page_w, page_h)
+        vetoed_safe_grids = filter_bordered_grids_by_layout(
+            bordered_grids,
+            table_regions=layout_res.tables,
+            picture_regions=effective_pics,
+        )
+        consumed_grid_indices: set[int] = set()
+        extracted: list[ExtractedTable] = []
+        any_ocr_ran = False
+        can_local_roi_bordered = _accepts_kwarg(detect_bordered_tables, "gray")
+        use_custom_ocr = self._has_custom_ocr_hooks()
+        rtl_flag = self._resolve_rtl_flag(config, resolved_lang, is_rtl, effective_auto)
+
+        def _append_grid(grid: DetectedGrid, tokens: list[OcrToken], *, used_native: bool) -> None:
+            tbl = map_tokens_to_table(
+                grid,
+                tokens,
+                work_page,
+                table_index=len(extracted) + 1,
+                backend_name=self.name,
+                min_confidence=min_conf,
+                implicit_rows=config.implicit_rows,
+                rtl=rtl_flag,
+                track_cell_confidences=not used_native,
+            )
+            if tbl is not None:
+                extracted.append(tbl)
+
+        roi_candidates: list[tuple[LayoutRegion, bool]] = [
+            (reg, False) for reg in layout_res.tables
+        ]
+        if config.borderless_tables:
+            for promo in _find_promoted_borderless_rois(work_gray, layout_res, effective_pics):
+                roi_candidates.append((promo, True))
+        roi_candidates.sort(key=lambda item: (item[0].y1, item[0].x1))
+
+        pending_bordered_grids: list[DetectedGrid] = []
+        seen_bordered_keys: set[tuple[int, int, int, int]] = set()
+
+        def _queue_bordered_grid(grid: DetectedGrid) -> None:
+            pending_bordered_grids.append(grid)
+            seen_bordered_keys.add((grid.x1, grid.y1, grid.x2, grid.y2))
+
+        for table_reg, is_promoted_text in roi_candidates:
+            rx1 = max(0, math.floor(table_reg.x1) - pad)
+            ry1 = max(0, math.floor(table_reg.y1) - pad)
+            rx2 = min(page_w, math.ceil(table_reg.x2) + pad)
+            ry2 = min(page_h, math.ceil(table_reg.y2) + pad)
+            if rx2 <= rx1 or ry2 <= ry1:
+                continue
+            roi_h = ry2 - ry1
+            roi_region = LayoutRegion("roi", 1.0, float(rx1), float(ry1), float(rx2), float(ry2))
+
+            matched_bordered: list[DetectedGrid] = []
+            for g_idx, grid in enumerate(vetoed_safe_grids):
+                if g_idx in consumed_grid_indices:
+                    continue
+                if _grid_region_coverage(grid, roi_region) >= _LAYOUT_GRID_MATCH_COVERAGE:
+                    consumed_grid_indices.add(g_idx)
+                    if is_valid_roi_bordered_grid(grid, roi_h):
+                        matched_bordered.append(grid)
+
+            if not matched_bordered and not is_promoted_text and can_local_roi_bordered:
+                roi_gray = work_gray[ry1:ry2, rx1:rx2]
+                local_raw = detect_bordered_tables(work_page, gray=roi_gray)
+                if local_raw:
+                    local_offset = [_offset_detected_grid(lg, rx1, ry1) for lg in local_raw]
+                    local_filtered = filter_bordered_grids_by_layout(
+                        local_offset,
+                        table_regions=layout_res.tables,
+                        picture_regions=effective_pics,
+                    )
+                    matched_bordered = [
+                        lg for lg in local_filtered if is_valid_roi_bordered_grid(lg, roi_h)
+                    ]
+
+            if not matched_bordered and not config.borderless_tables:
+                continue
+
+            roi_native_tokens = (
+                [tok for tok in native_tokens if rx1 <= tok.cx <= rx2 and ry1 <= tok.cy <= ry2]
+                if native_tokens
+                else []
+            )
+            native_populates_roi = use_native_layer and (
+                len(roi_native_tokens) >= _LAYOUT_MIN_NATIVE_ROI_TOKENS
+                or (
+                    bool(matched_bordered)
+                    and len(roi_native_tokens) >= 2
+                    and all(
+                        _count_populated_grid_cells(g, roi_native_tokens) >= 2
+                        for g in matched_bordered
+                    )
+                )
+            )
+
+            if native_populates_roi or (not allow_ocr and roi_native_tokens):
+                roi_tokens = roi_native_tokens
+                roi_used_native = True
+            elif not allow_ocr:
+                continue
+            elif matched_bordered and not use_custom_ocr:
+                for grid in sorted(matched_bordered, key=lambda g: (g.y1, g.x1)):
+                    key = (grid.x1, grid.y1, grid.x2, grid.y2)
+                    if key not in seen_bordered_keys:
+                        _queue_bordered_grid(grid)
+                continue
+            else:
+                lang_cfg = self._resolve_effective_lang(config, resolved_lang, effective_auto)
+                if matched_bordered:
+                    ocr_grids: Sequence[DetectedGrid] = matched_bordered
+                    ocr_crop_box = (
+                        min(rx1, *(max(0, g.x1 - _TABLE_ROI_PAD_PX) for g in matched_bordered)),
+                        min(ry1, *(max(0, g.y1 - _TABLE_ROI_PAD_PX) for g in matched_bordered)),
+                        max(
+                            rx2, *(min(page_w, g.x2 + _TABLE_ROI_PAD_PX) for g in matched_bordered)
+                        ),
+                        max(
+                            ry2, *(min(page_h, g.y2 + _TABLE_ROI_PAD_PX) for g in matched_bordered)
+                        ),
+                    )
+                else:
+                    ocr_grids = [
+                        DetectedGrid(
+                            x1=rx1,
+                            y1=ry1,
+                            x2=rx2,
+                            y2=ry2,
+                            row_bounds=(ry1, ry2),
+                            col_bounds=(rx1, rx2),
+                            is_borderless=True,
+                        )
+                    ]
+                    ocr_crop_box = (rx1, ry1, rx2, ry2)
+
+                roi_tokens = self._dispatch_selective_ocr(
+                    work_page,
+                    config,
+                    accelerator,
+                    lang_cfg,
+                    ocr_grids,
+                    detect_borderless=False,
+                    crop_box=ocr_crop_box,
+                    auto_state=effective_auto,
+                    orientation_probe=orientation_probe,
+                    use_orientation_probe=orientation_probe is not None,
+                    ocr_page_cache=ocr_cache,
+                )
+                any_ocr_ran = True
+                roi_used_native = False
+                if orientation_probe is not None:
+                    rot_cw = orientation_probe.get("rotate_cw")
+                    if isinstance(rot_cw, int) and rot_cw in (90, 180, 270):
+                        return [], True, rot_cw
+
+            if not roi_tokens:
+                continue
+
+            if matched_bordered:
+                for grid in sorted(matched_bordered, key=lambda g: (g.y1, g.x1)):
+                    _append_grid(grid, roi_tokens, used_native=roi_used_native)
+            elif config.borderless_tables:
+                bl_grids = (
+                    detect_borderless_tables(work_page, roi_tokens, [])
+                    if is_promoted_text
+                    else (
+                        [g]
+                        if (g := build_roi_scoped_table_grid(roi_tokens, rx1, ry1, rx2, ry2))
+                        is not None
+                        else []
+                    )
+                )
+                for bl_grid in bl_grids:
+                    _append_grid(bl_grid, roi_tokens, used_native=roi_used_native)
+
+        # Asymmetric safety net: extract valid non-picture bordered grids missed by layout.
+        for g_idx, grid in enumerate(vetoed_safe_grids):
+            if g_idx in consumed_grid_indices or grid.num_rows < 2:
+                continue
+            grid_has_native = (
+                use_native_layer and _count_populated_grid_cells(grid, native_tokens) >= 2
+            )
+            if grid_has_native or (not allow_ocr and native_tokens):
+                g_tokens = native_tokens
+                g_used_native = True
+            elif not allow_ocr:
+                continue
+            elif not use_custom_ocr:
+                key = (grid.x1, grid.y1, grid.x2, grid.y2)
+                if key not in seen_bordered_keys:
+                    _queue_bordered_grid(grid)
+                continue
+            else:
+                lang_cfg = self._resolve_effective_lang(config, resolved_lang, effective_auto)
+                gx1 = max(0, grid.x1 - _TABLE_ROI_PAD_PX)
+                gy1 = max(0, grid.y1 - _TABLE_ROI_PAD_PX)
+                gx2 = min(page_w, grid.x2 + _TABLE_ROI_PAD_PX)
+                gy2 = min(page_h, grid.y2 + _TABLE_ROI_PAD_PX)
+                g_tokens = self._dispatch_selective_ocr(
+                    work_page,
+                    config,
+                    accelerator,
+                    lang_cfg,
+                    [grid],
+                    detect_borderless=False,
+                    crop_box=(gx1, gy1, gx2, gy2),
+                    auto_state=effective_auto,
+                    orientation_probe=orientation_probe,
+                    use_orientation_probe=orientation_probe is not None,
+                    ocr_page_cache=ocr_cache,
+                )
+                any_ocr_ran = True
+                g_used_native = False
+                if orientation_probe is not None:
+                    rot_cw = orientation_probe.get("rotate_cw")
+                    if isinstance(rot_cw, int) and rot_cw in (90, 180, 270):
+                        return [], True, rot_cw
+
+            if g_tokens:
+                _append_grid(grid, g_tokens, used_native=g_used_native)
+
+        # Run ONE batched selective OCR pass for all unpopulated bordered grids on the page so
+        # multi-table pages share one Det/Rec pass and preserve >=65% full-page adaptive scaling.
+        if pending_bordered_grids:
+            lang_cfg = self._resolve_effective_lang(config, resolved_lang, effective_auto)
+            batched_tokens = self._dispatch_selective_ocr(
+                work_page,
+                config,
+                accelerator,
+                lang_cfg,
+                pending_bordered_grids,
+                detect_borderless=False,
+                crop_box=None,
+                auto_state=effective_auto,
+                orientation_probe=orientation_probe,
+                use_orientation_probe=orientation_probe is not None,
+                ocr_page_cache=ocr_cache,
+            )
+            any_ocr_ran = True
+            if orientation_probe is not None:
+                rot_cw = orientation_probe.get("rotate_cw")
+                if isinstance(rot_cw, int) and rot_cw in (90, 180, 270):
+                    return [], True, rot_cw
+            if batched_tokens:
+                for grid in sorted(pending_bordered_grids, key=lambda g: (g.y1, g.x1)):
+                    _append_grid(grid, batched_tokens, used_native=False)
+
+        if extracted:
+            extracted.sort(
+                key=lambda t: (
+                    t.bbox.y1 if t.bbox else float(t.table_index_on_page),
+                    t.bbox.x1 if t.bbox else 0.0,
+                )
+            )
+            for idx, tbl in enumerate(extracted, start=1):
+                tbl.table_index_on_page = idx
+            if use_native_layer and native_tokens and layout_res.captions:
+                _attach_external_captions(
+                    extracted,
+                    layout_res.captions,
+                    native_tokens,
+                    page_w,
+                    page_h,
+                    rtl=rtl_flag,
+                )
+
+        return extracted, any_ocr_ran, None
+
+    def _run_ocr_orientation_fallback(
+        self,
+        work_page: PageImage,
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+        layout_res: PageLayoutResult,
+        bordered_grids: Sequence[DetectedGrid],
+        *,
+        resolved_lang: ResolvedRapidOCRLanguage | None,
+        is_rtl: bool | None,
+        effective_auto: AutoLangState | None,
+        layout_used: list[bool],
+    ) -> tuple[list[ExtractedTable], bool]:
+        """Fallback OCR `orientation_probe` when `doc_ori` confidence < 0.70 & 0 layout tables."""
+        if not bordered_grids and not config.borderless_tables:
+            return [], False
+
+        orientation_probe: dict[str, Any] = {}
+        tokens, used_native = self._get_page_tokens(
+            work_page,
+            config,
+            accelerator,
+            resolved_lang,
+            list(bordered_grids),
+            auto_state=effective_auto,
+            orientation_probe=orientation_probe,
+        )
+        rot_cw = orientation_probe.get("rotate_cw")
+        if isinstance(rot_cw, int) and rot_cw in (90, 180, 270):
+            rot_page = self._rotate_and_deskew_page(work_page, rot_cw, config)
+            rot_gray = _get_page_gray(rot_page)
+            detector = self._get_layout_detector(config, accelerator)
+            rot_layout = detector.detect(
+                _page_to_rgb_array(rot_page),
+                score_threshold=config.layout_score_threshold,
+            )
+            layout_used[0] = True
+            rot_grids = _detect_bordered_tables_compat(rot_page, gray=rot_gray)
+            extracted, _ocr_ran, _ = self._extract_layout_regions_and_grids(
+                rot_page,
+                rot_gray,
+                config,
+                accelerator,
+                rot_layout,
+                rot_grids,
+                use_native_layer=False,
+                allow_ocr=True,
+                resolved_lang=resolved_lang,
+                is_rtl=is_rtl,
+                effective_auto=effective_auto,
+                orientation_probe=None,
+            )
+            return extracted, False
+
+        if not tokens:
+            return [], used_native
+
+        safe_grids = [
+            g
+            for g in filter_bordered_grids_by_layout(
+                bordered_grids,
+                table_regions=layout_res.tables,
+                picture_regions=_filter_effective_pictures(
+                    layout_res.pictures, work_page.width, work_page.height
+                ),
+            )
+            if g.num_rows >= 2
+        ]
+        if not safe_grids:
+            return [], used_native
+
+        min_conf = max(0.0, min(1.0, config.min_confidence / 100.0))
+        rtl_flag = self._resolve_rtl_flag(config, resolved_lang, is_rtl, effective_auto)
+        fallback_tables: list[ExtractedTable] = []
+        for grid in sorted(safe_grids, key=lambda g: (g.y1, g.x1)):
+            tbl = map_tokens_to_table(
+                grid,
+                tokens,
+                work_page,
+                table_index=len(fallback_tables) + 1,
+                backend_name=self.name,
+                min_confidence=min_conf,
+                implicit_rows=config.implicit_rows,
+                rtl=rtl_flag,
+                track_cell_confidences=not used_native,
+            )
+            if tbl is not None:
+                fallback_tables.append(tbl)
+        return fallback_tables, used_native
+
+    def _finish_after_probe_rotation(
+        self,
+        work_page: PageImage,
+        rot_cw: int,
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+        *,
+        allow_ocr: bool,
+        resolved_lang: ResolvedRapidOCRLanguage | None,
+        is_rtl: bool | None,
+        effective_auto: AutoLangState | None,
+        layout_used: list[bool],
+    ) -> tuple[list[ExtractedTable], bool]:
+        rot_page = self._rotate_and_deskew_page(work_page, rot_cw, config)
+        rot_gray = _get_page_gray(rot_page)
+        detector = self._get_layout_detector(config, accelerator)
+        rot_layout = detector.detect(
+            _page_to_rgb_array(rot_page),
+            score_threshold=config.layout_score_threshold,
+        )
+        layout_used[0] = True
+        rot_grids = _detect_bordered_tables_compat(rot_page, gray=rot_gray)
+        extracted, any_ocr, _ = self._extract_layout_regions_and_grids(
+            rot_page,
+            rot_gray,
+            config,
+            accelerator,
+            rot_layout,
+            rot_grids,
+            use_native_layer=False,
+            allow_ocr=allow_ocr,
+            resolved_lang=resolved_lang,
+            is_rtl=is_rtl,
+            effective_auto=effective_auto,
+            orientation_probe=None,
+        )
+        _ = any_ocr
+        return extracted, (config.text_source == "native")
+
+    def _extract_scanned_with_layout(
+        self,
+        page: PageImage,
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+        *,
+        allow_ocr: bool,
+        resolved_lang: ResolvedRapidOCRLanguage | None,
+        is_rtl: bool | None,
+        effective_auto: AutoLangState | None,
+        preprocess: bool,
+        layout_used: list[bool],
+        already_preprocessed: bool = False,
+    ) -> tuple[list[ExtractedTable], bool]:
+        """Category 4 (Scanned PDF / Image): blank -> doc_ori -> deskew -> egret -> ROI extract."""
+        work_page = page
+        if not already_preprocessed:
+            raw_gray = _get_page_gray(work_page)
+            if _is_blank_page_gray(raw_gray):
+                if preprocess:
+                    self._record_processed_page(work_page)
+                return [], False
+
+        ori_confident = True
+        rotated_initially = False
+        if config.auto_rotate and work_page.rotation_angle == 0:
+            ori_clf = self._get_orientation_classifier(config, accelerator)
+            pred = ori_clf.predict(_page_to_rgb_array(work_page))
+            if pred.confidence >= ORI_CONFIDENCE_THRESHOLD:
+                ori_confident = True
+                if pred.angle_deg != 0 and pred.rotate_cw_to_upright in (90, 180, 270):
+                    work_page = _rotate_page_image(work_page, pred.rotate_cw_to_upright)
+                    rotated_initially = True
+            else:
+                ori_confident = False
+
+        if preprocess:
+            work_page = preprocess_page(work_page, deskew=config.deskew, denoise=config.denoise)
+            self._record_processed_page(work_page)
+        elif rotated_initially:
+            if config.deskew:
+                work_page = _deskew_only_page(work_page)
+            self._record_processed_page(work_page)
+
+        if rotated_initially:
+            self._record_rotated_page(work_page)
+
+        work_gray = _get_page_gray(work_page)
+        if _is_blank_page_gray(work_gray):
+            return [], False
+
+        detector = self._get_layout_detector(config, accelerator)
+        layout_res = detector.detect(
+            _page_to_rgb_array(work_page),
+            score_threshold=config.layout_score_threshold,
+        )
+        layout_used[0] = True
+        bordered_grids = _detect_bordered_tables_compat(work_page, gray=work_gray)
+        has_promoted_rois = config.borderless_tables and bool(
+            _find_promoted_borderless_rois(
+                work_gray,
+                layout_res,
+                _filter_effective_pictures(layout_res.pictures, work_page.width, work_page.height),
+            )
+        )
+
+        if (
+            not layout_res.tables
+            and not has_promoted_rois
+            and not ori_confident
+            and config.auto_rotate
+            and allow_ocr
+            and work_page.rotation_angle == 0
+        ):
+            return self._run_ocr_orientation_fallback(
+                work_page,
+                config,
+                accelerator,
+                layout_res,
+                bordered_grids,
+                resolved_lang=resolved_lang,
+                is_rtl=is_rtl,
+                effective_auto=effective_auto,
+                layout_used=layout_used,
+            )
+
+        probe: dict[str, Any] | None = (
+            {}
+            if (not ori_confident and config.auto_rotate and work_page.rotation_angle == 0)
+            else None
+        )
+        extracted, _any_ocr, rot_cw = self._extract_layout_regions_and_grids(
+            work_page,
+            work_gray,
+            config,
+            accelerator,
+            layout_res,
+            bordered_grids,
+            use_native_layer=False,
+            allow_ocr=allow_ocr,
+            resolved_lang=resolved_lang,
+            is_rtl=is_rtl,
+            effective_auto=effective_auto,
+            orientation_probe=probe,
+        )
+        if rot_cw is not None:
+            return self._finish_after_probe_rotation(
+                work_page,
+                rot_cw,
+                config,
+                accelerator,
+                allow_ocr=allow_ocr,
+                resolved_lang=resolved_lang,
+                is_rtl=is_rtl,
+                effective_auto=effective_auto,
+                layout_used=layout_used,
+            )
+        return extracted, False
+
+    def _extract_with_layout_flow(
+        self,
+        page: PageImage,
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+        *,
+        resolved_lang: ResolvedRapidOCRLanguage | None = None,
+        is_rtl: bool | None = None,
+        auto_state: AutoLangState | None = None,
+        preprocess: bool = False,
+        layout_used: list[bool],
+    ) -> tuple[list[ExtractedTable], bool]:
+        """Run Unified Option B gating, doc_ori-before-deskew, egret-medium, and ROI fusion."""
+        allow_ocr = config.text_source != "native"
+        use_native_layer = config.text_source != "ocr" and bool(
+            page.has_native_text and page.native_tokens
+        )
+        if not allow_ocr and not use_native_layer:
+            if preprocess:
+                work_page = preprocess_page(page, deskew=config.deskew, denoise=config.denoise)
+                self._record_processed_page(work_page)
+            return [], True
+
+        effective_auto = (
+            auto_state
+            if auto_state is not None
+            else (AutoLangState() if is_auto_language(config.ocr_lang) else None)
+        )
+
+        # Category 1 & 2: Pure-digital native PDF page.
+        if use_native_layer and page.source_mode == "render" and not page.has_raster_scan:
+            work_page = (
+                preprocess_page(page, deskew=config.deskew, denoise=config.denoise)
+                if preprocess
+                else page
+            )
+            if preprocess:
+                self._record_processed_page(work_page)
+
+            work_gray = _get_page_gray(work_page)
+            native_tokens = list(work_page.native_tokens or ())
+            bordered_grids = _detect_bordered_tables_compat(work_page, gray=work_gray)
+
+            if not self._should_run_digital_layout(
+                work_page, config, bordered_grids, native_tokens
+            ):
+                if not bordered_grids:
+                    return [], True
+                min_conf = max(0.0, min(1.0, config.min_confidence / 100.0))
+                rtl_flag = self._resolve_rtl_flag(config, resolved_lang, is_rtl, effective_auto)
+                fast_tables: list[ExtractedTable] = []
+                for grid in sorted(bordered_grids, key=lambda g: (g.y1, g.x1)):
+                    tbl = map_tokens_to_table(
+                        grid,
+                        native_tokens,
+                        work_page,
+                        table_index=len(fast_tables) + 1,
+                        backend_name=self.name,
+                        min_confidence=min_conf,
+                        implicit_rows=config.implicit_rows,
+                        rtl=rtl_flag,
+                        track_cell_confidences=False,
+                    )
+                    if tbl is not None:
+                        fast_tables.append(tbl)
+                return fast_tables, True
+
+            detector = self._get_layout_detector(config, accelerator)
+            layout_res = detector.detect(
+                _page_to_rgb_array(work_page),
+                score_threshold=config.layout_score_threshold,
+            )
+            layout_used[0] = True
+            extracted, any_ocr_ran, _ = self._extract_layout_regions_and_grids(
+                work_page,
+                work_gray,
+                config,
+                accelerator,
+                layout_res,
+                bordered_grids,
+                use_native_layer=True,
+                allow_ocr=allow_ocr,
+                resolved_lang=resolved_lang,
+                is_rtl=is_rtl,
+                effective_auto=effective_auto,
+                orientation_probe=None,
+            )
+            used_native = (not allow_ocr) or (not any_ocr_ran)
+            return extracted, used_native
+
+        # Category 3: Hybrid native text + raster scan.
+        if use_native_layer:
+            work_page = (
+                preprocess_page(page, deskew=config.deskew, denoise=config.denoise)
+                if preprocess
+                else page
+            )
+            if preprocess:
+                self._record_processed_page(work_page)
+
+            # If deskewing a tilted stamped scan invalidated native text coordinates, treat as
+            # an already-preprocessed upright scan.
+            if not (work_page.has_native_text and work_page.native_tokens):
+                return self._extract_scanned_with_layout(
+                    work_page,
+                    config,
+                    accelerator,
+                    allow_ocr=allow_ocr,
+                    resolved_lang=resolved_lang,
+                    is_rtl=is_rtl,
+                    effective_auto=effective_auto,
+                    preprocess=False,
+                    layout_used=layout_used,
+                    already_preprocessed=True,
+                )
+
+            work_gray = _get_page_gray(work_page)
+            native_tokens = list(work_page.native_tokens or ())
+            detector = self._get_layout_detector(config, accelerator)
+            layout_res = detector.detect(
+                _page_to_rgb_array(work_page),
+                score_threshold=config.layout_score_threshold,
+            )
+            layout_used[0] = True
+            bordered_grids = _detect_bordered_tables_compat(work_page, gray=work_gray)
+            vetoed_grids = filter_bordered_grids_by_layout(
+                bordered_grids,
+                table_regions=layout_res.tables,
+                picture_regions=_filter_effective_pictures(
+                    layout_res.pictures, work_page.width, work_page.height
+                ),
+            )
+
+            roi_pad = max(
+                _LAYOUT_ROI_MIN_PAD_PX,
+                round(_LAYOUT_ROI_PAD_RATIO * min(work_page.width, work_page.height)),
+            )
+            has_native_table_roi = any(
+                sum(
+                    1
+                    for tok in native_tokens
+                    if (reg.x1 - roi_pad) <= tok.cx <= (reg.x2 + roi_pad)
+                    and (reg.y1 - roi_pad) <= tok.cy <= (reg.y2 + roi_pad)
+                )
+                >= _LAYOUT_MIN_NATIVE_ROI_TOKENS
+                for reg in layout_res.tables
+            )
+            has_native_grid = any(
+                _count_populated_grid_cells(g, native_tokens) >= 2 for g in vetoed_grids
+            )
+            has_native_populated_table = has_native_table_roi or has_native_grid
+
+            ori_confident = True
+            if (
+                not has_native_populated_table
+                and config.auto_rotate
+                and work_page.rotation_angle == 0
+            ):
+                ori_clf = self._get_orientation_classifier(config, accelerator)
+                pred = ori_clf.predict(_page_to_rgb_array(work_page))
+                if pred.confidence >= ORI_CONFIDENCE_THRESHOLD:
+                    ori_confident = True
+                    if pred.angle_deg != 0 and pred.rotate_cw_to_upright in (90, 180, 270):
+                        work_page = self._rotate_and_deskew_page(
+                            work_page, pred.rotate_cw_to_upright, config
+                        )
+                        work_gray = _get_page_gray(work_page)
+                        layout_res = detector.detect(
+                            _page_to_rgb_array(work_page),
+                            score_threshold=config.layout_score_threshold,
+                        )
+                        bordered_grids = _detect_bordered_tables_compat(work_page, gray=work_gray)
+                        use_native_layer = False
+                else:
+                    ori_confident = False
+
+            if (
+                not ori_confident
+                and config.auto_rotate
+                and work_page.rotation_angle == 0
+                and allow_ocr
+                and not layout_res.tables
+                and not vetoed_grids
+                and len(native_tokens) < 12
+            ):
+                return self._run_ocr_orientation_fallback(
+                    work_page,
+                    config,
+                    accelerator,
+                    layout_res,
+                    bordered_grids,
+                    resolved_lang=resolved_lang,
+                    is_rtl=is_rtl,
+                    effective_auto=effective_auto,
+                    layout_used=layout_used,
+                )
+
+            probe: dict[str, Any] | None = (
+                {}
+                if (not ori_confident and config.auto_rotate and work_page.rotation_angle == 0)
+                else None
+            )
+            extracted, any_ocr_ran, rot_cw = self._extract_layout_regions_and_grids(
+                work_page,
+                work_gray,
+                config,
+                accelerator,
+                layout_res,
+                bordered_grids,
+                use_native_layer=use_native_layer,
+                allow_ocr=allow_ocr,
+                resolved_lang=resolved_lang,
+                is_rtl=is_rtl,
+                effective_auto=effective_auto,
+                orientation_probe=probe,
+            )
+            if rot_cw is not None:
+                return self._finish_after_probe_rotation(
+                    work_page,
+                    rot_cw,
+                    config,
+                    accelerator,
+                    allow_ocr=allow_ocr,
+                    resolved_lang=resolved_lang,
+                    is_rtl=is_rtl,
+                    effective_auto=effective_auto,
+                    layout_used=layout_used,
+                )
+            used_native = (not allow_ocr) or (use_native_layer and not any_ocr_ran)
+            return extracted, used_native
+
+        # Category 4: Scanned PDF / Image (or forced `text_source="ocr"`).
+        return self._extract_scanned_with_layout(
+            page,
+            config,
+            accelerator,
+            allow_ocr=allow_ocr,
+            resolved_lang=resolved_lang,
+            is_rtl=is_rtl,
+            effective_auto=effective_auto,
+            preprocess=preprocess,
+            layout_used=layout_used,
+        )
+
+    def _extract_with_context(
+        self,
+        page: PageImage,
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+        *,
+        resolved_lang: ResolvedRapidOCRLanguage | None = None,
+        is_rtl: bool | None = None,
+        auto_state: AutoLangState | None = None,
+    ) -> tuple[list[ExtractedTable], bool]:
+        """Extract tables from one page reusing optional pre-resolved language metadata."""
+        tls = getattr(self, "_tls", None)
+        preprocess = bool(getattr(tls, "defer_preprocess", False)) if tls is not None else False
+        layout_pages_out: list[int] | None = (
+            getattr(tls, "layout_pages_out", None) if tls is not None else None
+        )
+        use_legacy = self._should_bypass_neural_layout()
+        if not use_legacy and not self._has_custom_layout_hooks():
+            raw_gray = _get_page_gray(page)
+            use_legacy = raw_gray.size == 0 or int(raw_gray.min()) == int(raw_gray.max())
+        if use_legacy:
+            work_page = (
+                preprocess_page(page, deskew=config.deskew, denoise=config.denoise)
+                if preprocess
+                else page
+            )
+            if preprocess:
+                self._record_processed_page(work_page)
+            return self._extract_legacy_with_context(
+                work_page,
+                config,
+                accelerator,
+                resolved_lang=resolved_lang,
+                is_rtl=is_rtl,
+                auto_state=auto_state,
+            )
+
+        layout_used = [False]
+        tables, used_native = self._extract_with_layout_flow(
+            page,
+            config,
+            accelerator,
+            resolved_lang=resolved_lang,
+            is_rtl=is_rtl,
+            auto_state=auto_state,
+            preprocess=preprocess,
+            layout_used=layout_used,
+        )
+        if layout_used[0] and layout_pages_out is not None:
+            layout_pages_out.append(page.page_number)
+        return tables, used_native
+
     def extract_with_metadata(
         self,
         page: PageImage,
@@ -3300,13 +4620,21 @@ class OpenCVBackend:
         auto_state: AutoLangState | None = None,
     ) -> tuple[list[ExtractedTable], bool]:
         """Extract tables from one page and report whether native PDF text was used."""
+        if _accepts_kwarg(self._extract_with_context, "auto_state"):
+            return self._extract_with_context(
+                page,
+                config,
+                accelerator,
+                resolved_lang=resolved_lang,
+                is_rtl=is_rtl,
+                auto_state=auto_state,
+            )
         return self._extract_with_context(
             page,
             config,
             accelerator,
             resolved_lang=resolved_lang,
             is_rtl=is_rtl,
-            auto_state=auto_state,
         )
 
     def extract(
@@ -3377,6 +4705,7 @@ class OpenCVBackend:
         resolved_lang: ResolvedRapidOCRLanguage | None = None,
         auto_state: AutoLangState | None = None,
         rotated_pages_out: dict[int, int] | None = None,
+        layout_pages_out: list[int] | None = None,
     ) -> list[tuple[int, int, list[ExtractedTable], bool, PageImage | None]]:
         """Stream pages through a bounded multi-threaded worker window in exact input order.
 
@@ -3448,6 +4777,51 @@ class OpenCVBackend:
         )
         ctx_accepts_auto = _accepts_kwarg(self._extract_with_context, "auto_state")
 
+        def _process_one_page(
+            worker: OpenCVBackend, page: PageImage
+        ) -> tuple[list[ExtractedTable], bool, PageImage | None, PageImage | None, list[int]]:
+            local_layout: list[int] = []
+            if use_direct_context:
+                with (
+                    worker._capture_rotated_page() as rot_holder,
+                    worker._capture_processed_page() as proc_holder,
+                    worker._extraction_options(
+                        preprocess=preprocess, layout_pages_out=local_layout
+                    ),
+                ):
+                    ctx_kwargs: dict[str, Any] = {
+                        "resolved_lang": lang_cfg,
+                        "is_rtl": rtl_flag,
+                    }
+                    if ctx_accepts_auto:
+                        ctx_kwargs["auto_state"] = effective_auto
+                    tables, used_native = worker._extract_with_context(
+                        page, config, accelerator, **ctx_kwargs
+                    )
+                work_page = page
+            else:
+                work_page = (
+                    preprocess_page(page, deskew=config.deskew, denoise=config.denoise)
+                    if preprocess
+                    else page
+                )
+                with (
+                    worker._capture_rotated_page() as rot_holder,
+                    worker._capture_processed_page() as proc_holder,
+                ):
+                    tables, used_native = worker.extract_with_metadata(
+                        work_page, config, accelerator
+                    )
+
+            rot_page = rot_holder[0] if rot_holder else None
+            proc_page = proc_holder[0] if proc_holder else None
+            debug_page = (
+                rot_page
+                if rot_page is not None
+                else (proc_page if proc_page is not None else work_page)
+            )
+            return tables, used_native, rot_page, debug_page, local_layout
+
         if num_workers <= 1:
             results: list[tuple[int, int, list[ExtractedTable], bool, PageImage | None]] = []
             for idx, page in enumerate(pages, start=1):
@@ -3457,38 +4831,13 @@ class OpenCVBackend:
                         max(total_steps, idx),
                         f"Page {page.page_number} (image {page.image_index + 1})",
                     )
-                work_page = (
-                    preprocess_page(page, deskew=config.deskew, denoise=config.denoise)
-                    if preprocess
-                    else page
+                tables, used_native, rot_page, debug_page, local_layout = _process_one_page(
+                    self, page
                 )
-                with self._capture_rotated_page() as rot_holder:
-                    if use_direct_context:
-                        if ctx_accepts_auto:
-                            tables, used_native = self._extract_with_context(
-                                work_page,
-                                config,
-                                accelerator,
-                                resolved_lang=lang_cfg,
-                                is_rtl=rtl_flag,
-                                auto_state=effective_auto,
-                            )
-                        else:
-                            tables, used_native = self._extract_with_context(
-                                work_page,
-                                config,
-                                accelerator,
-                                resolved_lang=lang_cfg,
-                                is_rtl=rtl_flag,
-                            )
-                    else:
-                        tables, used_native = self.extract_with_metadata(
-                            work_page, config, accelerator
-                        )
-                rot_page = rot_holder[0] if rot_holder else None
                 if rot_page is not None and rotated_pages_out is not None:
                     rotated_pages_out[page.page_number] = rot_page.rotation_angle
-                debug_page = rot_page if rot_page is not None else work_page
+                if local_layout and layout_pages_out is not None:
+                    layout_pages_out.extend(local_layout)
                 results.append(
                     (
                         page.page_number,
@@ -3498,7 +4847,7 @@ class OpenCVBackend:
                         debug_page if keep_debug_images else None,
                     )
                 )
-                del page, work_page, rot_page, debug_page
+                del page, rot_page, debug_page
             return results
 
         workers = self._checkout_worker_backends(num_workers)
@@ -3509,47 +4858,22 @@ class OpenCVBackend:
         ordered_results: dict[
             int, tuple[int, int, list[ExtractedTable], bool, PageImage | None]
         ] = {}
+        ordered_layout: dict[int, list[int]] = {}
         progress_lock = threading.Lock()
         completed_count = 0
 
         def _run_one(
             seq_idx: int, page: PageImage
-        ) -> tuple[int, int, int, list[ExtractedTable], bool, PageImage | None]:
+        ) -> tuple[int, int, int, list[ExtractedTable], bool, PageImage | None, list[int]]:
             nonlocal completed_count
             page_num = page.page_number
             img_idx = page.image_index
             worker = worker_queue.get()
             rot_page: PageImage | None = None
             try:
-                work_page = (
-                    preprocess_page(page, deskew=config.deskew, denoise=config.denoise)
-                    if preprocess
-                    else page
+                tables, used_native, rot_page, debug_page, local_layout = _process_one_page(
+                    worker, page
                 )
-                with worker._capture_rotated_page() as rot_holder:
-                    if use_direct_context:
-                        if ctx_accepts_auto:
-                            tables, used_native = worker._extract_with_context(
-                                work_page,
-                                config,
-                                accelerator,
-                                resolved_lang=lang_cfg,
-                                is_rtl=rtl_flag,
-                                auto_state=effective_auto,
-                            )
-                        else:
-                            tables, used_native = worker._extract_with_context(
-                                work_page,
-                                config,
-                                accelerator,
-                                resolved_lang=lang_cfg,
-                                is_rtl=rtl_flag,
-                            )
-                    else:
-                        tables, used_native = worker.extract_with_metadata(
-                            work_page, config, accelerator
-                        )
-                rot_page = rot_holder[0] if rot_holder else None
             finally:
                 worker_queue.put(worker)
 
@@ -3564,7 +4888,6 @@ class OpenCVBackend:
                         max(total_steps, completed_count),
                         f"Page {page_num} (image {img_idx + 1})",
                     )
-            debug_page = rot_page if rot_page is not None else work_page
             return (
                 seq_idx,
                 page_num,
@@ -3572,10 +4895,11 @@ class OpenCVBackend:
                 tables,
                 used_native,
                 debug_page if keep_debug_images else None,
+                local_layout,
             )
 
         in_flight: set[
-            Future[tuple[int, int, int, list[ExtractedTable], bool, PageImage | None]]
+            Future[tuple[int, int, int, list[ExtractedTable], bool, PageImage | None, list[int]]]
         ] = set()
 
         def _drain_completed(wait_all: bool = False) -> None:
@@ -3583,7 +4907,15 @@ class OpenCVBackend:
                 done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
                 for fut in done:
                     in_flight.remove(fut)
-                    seq_idx, page_num, img_idx, tables, used_native, kept_page = fut.result()
+                    (
+                        seq_idx,
+                        page_num,
+                        img_idx,
+                        tables,
+                        used_native,
+                        kept_page,
+                        local_layout,
+                    ) = fut.result()
                     ordered_results[seq_idx] = (
                         page_num,
                         img_idx,
@@ -3591,6 +4923,7 @@ class OpenCVBackend:
                         used_native,
                         kept_page,
                     )
+                    ordered_layout[seq_idx] = local_layout
 
         try:
             with ThreadPoolExecutor(max_workers=num_workers) as executor:
@@ -3609,6 +4942,9 @@ class OpenCVBackend:
         finally:
             self._return_worker_backends(workers)
 
+        if layout_pages_out is not None:
+            for i in range(len(ordered_results)):
+                layout_pages_out.extend(ordered_layout[i])
         return [ordered_results[i] for i in range(len(ordered_results))]
 
     def extract_pages(
@@ -3646,4 +4982,8 @@ class OpenCVBackend:
 
 _DEFAULT_EXTRACT_WITH_METADATA = OpenCVBackend.extract_with_metadata
 _DEFAULT_RUN_PAGE_OCR = OpenCVBackend._run_page_ocr
+_DEFAULT_RUN_SELECTIVE_PAGE_OCR = OpenCVBackend._run_selective_page_ocr
 _DEFAULT_GET_OCR = OpenCVBackend._get_ocr
+_DEFAULT_GET_REC_OCR = OpenCVBackend._get_rec_ocr
+_DEFAULT_GET_ORIENTATION_CLASSIFIER = OpenCVBackend._get_orientation_classifier
+_DEFAULT_GET_LAYOUT_DETECTOR = OpenCVBackend._get_layout_detector

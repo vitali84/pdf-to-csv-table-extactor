@@ -359,6 +359,7 @@ def build_manifest(
         "processed_pages": result.processed_pages,
         "native_text_pages": result.native_text_pages,
         "ocr_pages": result.ocr_pages,
+        "layout_pages": result.layout_pages,
         "raw_table_count": len(result.raw_tables),
         "logical_table_count": len(result.groups),
         "reconciliation": reconciliation,

@@ -30,6 +30,7 @@ from pdf_table_extractor.languages import (
     install_language,
     resolve_rapidocr_config,
 )
+from pdf_table_extractor.layout import get_layout_dir
 from pdf_table_extractor.pdf_loader import OpenedInputPages
 from pdf_table_extractor.schema import group_tables
 from tests.conftest import render_table_page_image, save_images_as_pdf
@@ -330,6 +331,15 @@ def test_auto_detect_empty_lang_dir_never_downloads_and_falls_back_cleanly(
             copied += 1
     if not (rapid_dir / "PP-OCRv6_det_small.onnx").is_file() or copied < 2:
         pytest.skip("Base PP-OCRv6 models not cached locally")
+
+    layout_src_dir = get_layout_dir()
+    layout_dst_dir = isolated_lang_dir / "layout"
+    layout_dst_dir.mkdir(parents=True)
+    for layout_fname in ("pp_lcnet_doc_ori.onnx", "docling_layout_egret_medium.onnx"):
+        src_model = layout_src_dir / layout_fname
+        if not src_model.is_file():
+            pytest.skip("Base layout ONNX models not cached locally")
+        shutil.copy2(src_model, layout_dst_dir / layout_fname)
 
     import requests
 

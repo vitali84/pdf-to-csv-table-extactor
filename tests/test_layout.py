@@ -9,6 +9,7 @@ import threading
 import time
 import urllib.request
 import warnings
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +17,9 @@ from typing import Any
 
 import numpy as np
 import pytest
+from PIL import Image, ImageDraw
 
+from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
 from pdf_table_extractor.hardware import CPU_EP, CUDA_EP, ResolvedAccelerator
 from pdf_table_extractor.layout import (
     _LAYOUT_MODELS,
@@ -37,7 +40,15 @@ from pdf_table_extractor.layout import (
     install_layout_models,
     remove_layout_models,
 )
-from pdf_table_extractor.models import ExtractionConfig, ExtractionResult, LayoutMode
+from pdf_table_extractor.models import (
+    ExtractionConfig,
+    ExtractionResult,
+    LayoutMode,
+    OcrToken,
+    PageImage,
+)
+from pdf_table_extractor.pdf_loader import OpenedInputPages
+from pdf_table_extractor.pipeline import extract_tables
 
 
 class _FakeHTTPResponse:
@@ -688,3 +699,830 @@ def test_shared_layout_cache_no_deadlock_with_install_and_remove(
     assert not mutator.is_alive()
     assert all(not t.is_alive() for t in readers)
     assert stress_errors == []
+
+
+def _draw_bordered_grid_image(
+    width: int,
+    height: int,
+    grids: list[tuple[int, int, int, int, int, int]],
+    *,
+    extra_ink_rects: Sequence[tuple[int, int, int, int]] = (),
+) -> Image.Image:
+    """Render a white RGB image with crisp 3px black grid lines and optional dark ink blocks."""
+    img = Image.new("RGB", (width, height), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    for x1, y1, x2, y2, n_rows, n_cols in grids:
+        for r in range(n_rows + 1):
+            y = round(y1 + (y2 - y1) * r / float(n_rows))
+            draw.line([(x1, y), (x2, y)], fill=(0, 0, 0), width=3)
+        for c in range(n_cols + 1):
+            x = round(x1 + (x2 - x1) * c / float(n_cols))
+            draw.line([(x, y1), (x, y2)], fill=(0, 0, 0), width=3)
+    for rx1, ry1, rx2, ry2 in extra_ink_rects:
+        draw.rectangle([rx1, ry1, rx2, ry2], fill=(20, 20, 20))
+    return img
+
+
+def _make_grid_native_tokens(
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    rows: list[list[str]],
+) -> tuple[OcrToken, ...]:
+    """Place native OcrTokens cleanly inside cell centers for `rows`."""
+    n_rows = len(rows)
+    n_cols = len(rows[0])
+    tokens: list[OcrToken] = []
+    row_h = (y2 - y1) / float(n_rows)
+    col_w = (x2 - x1) / float(n_cols)
+    for r_idx, row in enumerate(rows):
+        for c_idx, val in enumerate(row):
+            if not val:
+                continue
+            cx = x1 + (c_idx + 0.5) * col_w
+            cy = y1 + (r_idx + 0.5) * row_h
+            tokens.append(
+                OcrToken(
+                    text=val,
+                    x1=cx - 30.0,
+                    y1=cy - 10.0,
+                    x2=cx + 30.0,
+                    y2=cy + 10.0,
+                    confidence=1.0,
+                )
+            )
+    return tuple(tokens)
+
+
+def _mock_opened_pages(
+    monkeypatch: pytest.MonkeyPatch,
+    pages: list[PageImage],
+    *,
+    estimated_ocr_pages: int = 0,
+) -> None:
+    """Patch `open_input_pages` in `pipeline` to yield deterministic offline `PageImage`s."""
+
+    def _fake_open(*_args: Any, **_kwargs: Any) -> OpenedInputPages:
+        return OpenedInputPages(
+            total_pages=len(pages),
+            selected_count=len(pages),
+            estimated_ocr_pages=estimated_ocr_pages,
+            source_path=Path("offline_mock.pdf"),
+            warnings=[],
+            pages=iter(pages),
+        )
+
+    monkeypatch.setattr("pdf_table_extractor.pipeline.open_input_pages", _fake_open)
+
+
+def _forbid_network_and_onnx(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"Offline integration test hit network/ONNX: {args} {kwargs}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _boom)
+    monkeypatch.setattr("pdf_table_extractor.layout.ensure_layout_model", _boom)
+
+
+def _noop_deskew(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _passthru(img: Image.Image, **_kw: Any) -> tuple[Image.Image, float]:
+        return img, 0.0
+
+    monkeypatch.setattr("pdf_table_extractor.preprocess.deskew_image", _passthru)
+    monkeypatch.setattr("pdf_table_extractor.backends.opencv_backend.deskew_image", _passthru)
+
+
+def test_pure_digital_clean_bordered_skips_layout_zero_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_network_and_onnx(monkeypatch)
+    rows = [["Item", "Qty", "Price"], ["Widget", "4", "$10"], ["Gadget", "2", "$25"]]
+    img = _draw_bordered_grid_image(1000, 1200, [(100, 120, 700, 360, 3, 3)])
+    tokens = _make_grid_native_tokens(100, 120, 700, 360, rows)
+    page = PageImage(1, 0, img, 1000, 1200, "render", native_tokens=tokens, has_native_text=True)
+
+    detect_calls = 0
+    ori_calls = 0
+
+    class _SpyOri:
+        def predict(self, _rgb: np.ndarray) -> OrientationPrediction:
+            nonlocal ori_calls
+            ori_calls += 1
+            return OrientationPrediction(0, 0, 0.99)
+
+    class _SpyDetector:
+        def detect(self, _rgb: np.ndarray, *, score_threshold: float = 0.45) -> PageLayoutResult:
+            nonlocal detect_calls
+            _ = score_threshold
+            detect_calls += 1
+            return PageLayoutResult((), (), (), ())
+
+    monkeypatch.setattr(OpenCVBackend, "_get_orientation_classifier", lambda *_a, **_kw: _SpyOri())
+    monkeypatch.setattr(OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _SpyDetector())
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_run_selective_page_ocr",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("OCR must not run")),
+    )
+
+    for workers in (1, 2):
+        detect_calls = 0
+        ori_calls = 0
+        _mock_opened_pages(monkeypatch, [replace(page)], estimated_ocr_pages=0)
+        res = extract_tables(
+            "dummy.pdf",
+            ExtractionConfig(device="cpu", layout="auto", workers=workers),
+            backend=OpenCVBackend(),
+        )
+        assert detect_calls == 0
+        assert ori_calls == 0
+        assert res.layout_pages == 0
+        assert res.native_text_pages == 1
+        assert res.ocr_pages == 0
+        assert len(res.groups) == 1
+        assert res.groups[0].csv_rows() == rows
+
+
+def test_pure_digital_always_mode_runs_layout(monkeypatch: pytest.MonkeyPatch) -> None:
+    _forbid_network_and_onnx(monkeypatch)
+    rows = [["Item", "Qty", "Price"], ["Widget", "4", "$10"], ["Gadget", "2", "$25"]]
+    img = _draw_bordered_grid_image(1000, 1200, [(100, 120, 700, 360, 3, 3)])
+    tokens = _make_grid_native_tokens(100, 120, 700, 360, rows)
+    page = PageImage(1, 0, img, 1000, 1200, "render", native_tokens=tokens, has_native_text=True)
+
+    detect_calls = 0
+    ori_calls = 0
+    tbl_reg = LayoutRegion("table", 0.95, 95.0, 115.0, 705.0, 365.0)
+
+    class _SpyOri:
+        def predict(self, _rgb: np.ndarray) -> OrientationPrediction:
+            nonlocal ori_calls
+            ori_calls += 1
+            return OrientationPrediction(0, 0, 0.99)
+
+    class _SpyDetector:
+        def detect(self, _rgb: np.ndarray, *, score_threshold: float = 0.45) -> PageLayoutResult:
+            nonlocal detect_calls
+            _ = score_threshold
+            detect_calls += 1
+            return PageLayoutResult((tbl_reg,), (tbl_reg,), (), ())
+
+    monkeypatch.setattr(OpenCVBackend, "_get_orientation_classifier", lambda *_a, **_kw: _SpyOri())
+    monkeypatch.setattr(OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _SpyDetector())
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_run_selective_page_ocr",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("OCR must not run")),
+    )
+    _mock_opened_pages(monkeypatch, [page], estimated_ocr_pages=0)
+
+    res = extract_tables(
+        "dummy.pdf",
+        ExtractionConfig(device="cpu", layout="always", workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert detect_calls == 1
+    assert ori_calls == 0
+    assert res.layout_pages == 1
+    assert res.native_text_pages == 1
+    assert res.ocr_pages == 0
+    assert len(res.groups) == 1
+    assert res.groups[0].csv_rows() == rows
+
+    from pdf_table_extractor.exporter import build_manifest
+
+    assert build_manifest(res, {})["layout_pages"] == 1
+
+
+def test_pure_digital_1row_zebra_banner_and_sparse_chart_trigger_layout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_network_and_onnx(monkeypatch)
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_run_selective_page_ocr",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("OCR must not run")),
+    )
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("doc_ori not needed on digital")),
+    )
+
+    # Case A: 1-row shaded banner grid at top of 4-row zebra borderless table.
+    zebra_rows = [
+        ["Code", "Product", "Total"],
+        ["A1", "Sensor", "$100"],
+        ["A2", "Motor", "$200"],
+        ["A3", "Relay", "$300"],
+    ]
+    zebra_img = _draw_bordered_grid_image(1000, 1200, [(100, 100, 700, 160, 1, 3)])
+    zebra_tokens = _make_grid_native_tokens(100, 100, 700, 340, zebra_rows)
+    zebra_page = PageImage(
+        1, 0, zebra_img, 1000, 1200, "render", native_tokens=zebra_tokens, has_native_text=True
+    )
+
+    detect_calls = 0
+    zebra_tbl_reg = LayoutRegion("table", 0.93, 95.0, 95.0, 705.0, 345.0)
+
+    class _ZebraDetector:
+        def detect(self, _rgb: np.ndarray, *, score_threshold: float = 0.45) -> PageLayoutResult:
+            nonlocal detect_calls
+            _ = score_threshold
+            detect_calls += 1
+            return PageLayoutResult((zebra_tbl_reg,), (zebra_tbl_reg,), (), ())
+
+    monkeypatch.setattr(OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _ZebraDetector())
+    _mock_opened_pages(monkeypatch, [zebra_page], estimated_ocr_pages=0)
+    res_zebra = extract_tables(
+        "zebra.pdf",
+        ExtractionConfig(device="cpu", layout="auto", workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert detect_calls == 1
+    assert res_zebra.layout_pages == 1
+    assert res_zebra.native_text_pages == 1
+    assert len(res_zebra.groups) == 1
+    assert res_zebra.groups[0].csv_rows() == zebra_rows
+
+    # Case B: 5x6 sparse gridded chart (< 25% fill) + clean 3x2 real bordered table.
+    chart_rows = [["0", "", "", "", "", ""], ["", "", "10", "", "", ""]]
+    real_rows = [["Metric", "Value"], ["Temp", "22C"], ["Load", "80%"]]
+    chart_img = _draw_bordered_grid_image(
+        1000,
+        1200,
+        [(100, 100, 700, 400, 5, 6), (100, 500, 700, 740, 3, 2)],
+    )
+    chart_tokens = (
+        OcrToken("0", 120, 120, 150, 145, 1.0),
+        OcrToken("10", 320, 240, 360, 265, 1.0),
+        *_make_grid_native_tokens(100, 500, 700, 740, real_rows),
+    )
+    _ = chart_rows
+    chart_page = PageImage(
+        1, 0, chart_img, 1000, 1200, "render", native_tokens=chart_tokens, has_native_text=True
+    )
+
+    detect_calls = 0
+    pic_reg = LayoutRegion("picture", 0.90, 95.0, 95.0, 705.0, 405.0)
+    real_reg = LayoutRegion("table", 0.94, 95.0, 495.0, 705.0, 745.0)
+
+    class _ChartDetector:
+        def detect(self, _rgb: np.ndarray, *, score_threshold: float = 0.45) -> PageLayoutResult:
+            nonlocal detect_calls
+            _ = score_threshold
+            detect_calls += 1
+            return PageLayoutResult((pic_reg, real_reg), (real_reg,), (pic_reg,), ())
+
+    monkeypatch.setattr(OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _ChartDetector())
+    _mock_opened_pages(monkeypatch, [chart_page], estimated_ocr_pages=0)
+    res_chart = extract_tables(
+        "chart.pdf",
+        ExtractionConfig(device="cpu", layout="auto", workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert detect_calls == 1
+    assert res_chart.layout_pages == 1
+    assert len(res_chart.groups) == 1
+    assert res_chart.groups[0].csv_rows() == real_rows
+
+
+def test_scanned_non_table_page_skips_ocr_completely(monkeypatch: pytest.MonkeyPatch) -> None:
+    _forbid_network_and_onnx(monkeypatch)
+    scan_img = _draw_bordered_grid_image(
+        800,
+        1000,
+        [],
+        extra_ink_rects=[(100, 120, 680, 145), (100, 180, 650, 205), (100, 240, 690, 265)],
+    )
+    scan_page = PageImage(1, 0, scan_img, 800, 1000, "image")
+
+    ori_calls = 0
+    detect_calls = 0
+
+    class _UprightOri:
+        def predict(self, _rgb: np.ndarray) -> OrientationPrediction:
+            nonlocal ori_calls
+            ori_calls += 1
+            return OrientationPrediction(0, 0, 0.92)
+
+    class _ProseDetector:
+        def detect(self, _rgb: np.ndarray, *, score_threshold: float = 0.45) -> PageLayoutResult:
+            nonlocal detect_calls
+            _ = score_threshold
+            detect_calls += 1
+            txt = LayoutRegion("text", 0.95, 90.0, 110.0, 700.0, 280.0)
+            return PageLayoutResult((txt,), (), (), ())
+
+    monkeypatch.setattr(
+        OpenCVBackend, "_get_orientation_classifier", lambda *_a, **_kw: _UprightOri()
+    )
+    monkeypatch.setattr(OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _ProseDetector())
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_run_selective_page_ocr",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("OCR must be skipped")),
+    )
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_run_page_ocr",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Legacy OCR must be skipped")),
+    )
+    _mock_opened_pages(monkeypatch, [scan_page], estimated_ocr_pages=1)
+
+    res = extract_tables(
+        "prose_scan.pdf",
+        ExtractionConfig(device="cpu", layout="auto", workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert ori_calls == 1
+    assert detect_calls == 1
+    assert res.groups == []
+    assert res.layout_pages == 1
+    assert res.ocr_pages == 1
+    assert res.rotated_pages == {}
+
+
+def test_scanned_rotated_90_cw_rotates_before_deskew_and_runs_layout_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_network_and_onnx(monkeypatch)
+    # 1000x800 sideways (90 deg CW) scan; after 270 deg CW upright rotation becomes 800x1000.
+    events: list[tuple[str, Any]] = []
+
+    class _Rot90Ori:
+        def predict(self, rgb: np.ndarray) -> OrientationPrediction:
+            events.append(("ori", (rgb.shape[1], rgb.shape[0])))
+            return OrientationPrediction(90, 270, 0.92)
+
+    def _spy_deskew(image: Image.Image, *, max_angle: float = 15.0) -> tuple[Image.Image, float]:
+        _ = max_angle
+        events.append(("deskew", image.size))
+        return image, 0.0
+
+    class _UprightTableDetector:
+        def detect(self, rgb: np.ndarray, *, score_threshold: float = 0.45) -> PageLayoutResult:
+            _ = score_threshold
+            events.append(("detect", (rgb.shape[1], rgb.shape[0])))
+            tbl = LayoutRegion("table", 0.94, 80.0, 120.0, 720.0, 420.0)
+            return PageLayoutResult((tbl,), (tbl,), (), ())
+
+    ocr_calls: list[tuple[tuple[int, int], tuple[int, int, int, int] | None, bool]] = []
+
+    def _fake_selective_ocr(
+        _self: OpenCVBackend,
+        page: PageImage,
+        _cfg: ExtractionConfig,
+        _acc: ResolvedAccelerator,
+        _resolved: Any,
+        *,
+        bordered_grids: Any,
+        detect_borderless: bool,
+        crop_box: tuple[int, int, int, int] | None = None,
+        auto_state: Any = None,
+        orientation_probe: dict[str, Any] | None = None,
+    ) -> list[OcrToken]:
+        _ = (bordered_grids, auto_state, orientation_probe)
+        ocr_calls.append(((page.width, page.height), crop_box, detect_borderless))
+        return [
+            OcrToken("Item", 120, 150, 240, 185, 0.98),
+            OcrToken("Qty", 460, 150, 560, 185, 0.98),
+            OcrToken("Bolt", 120, 260, 240, 295, 0.97),
+            OcrToken("12", 460, 260, 560, 295, 0.97),
+        ]
+
+    monkeypatch.setattr(
+        OpenCVBackend, "_get_orientation_classifier", lambda *_a, **_kw: _Rot90Ori()
+    )
+    monkeypatch.setattr(
+        OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _UprightTableDetector()
+    )
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _fake_selective_ocr)
+    monkeypatch.setattr("pdf_table_extractor.preprocess.deskew_image", _spy_deskew)
+    monkeypatch.setattr("pdf_table_extractor.backends.opencv_backend.deskew_image", _spy_deskew)
+
+    for workers in (1, 2):
+        events.clear()
+        ocr_calls.clear()
+        # Draw dark bars inside the 1000x800 sideways page (non-blank).
+        sideways_img = _draw_bordered_grid_image(
+            1000,
+            800,
+            [],
+            extra_ink_rects=[(150, 120, 350, 680), (450, 120, 650, 680)],
+        )
+        scan_page = PageImage(1, 0, sideways_img, 1000, 800, "image")
+        _mock_opened_pages(monkeypatch, [scan_page], estimated_ocr_pages=1)
+        res = extract_tables(
+            "rot90.pdf",
+            ExtractionConfig(device="cpu", layout="auto", deskew=True, workers=workers),
+            backend=OpenCVBackend(),
+        )
+        assert events == [
+            ("ori", (1000, 800)),
+            ("deskew", (800, 1000)),
+            ("detect", (800, 1000)),
+        ]
+        assert len(ocr_calls) == 1
+        assert ocr_calls[0][0] == (800, 1000)
+        assert ocr_calls[0][1] is not None
+        assert ocr_calls[0][2] is False
+        assert res.rotated_pages == {1: 270}
+        assert res.layout_pages == 1
+        assert res.ocr_pages == 1
+        assert len(res.groups) == 1
+        assert res.groups[0].csv_rows() == [["Item", "Qty"], ["Bolt", "12"]]
+
+
+def test_scanned_rtl_low_ori_conf_0_tables_falls_back_to_ocr_orientation_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_network_and_onnx(monkeypatch)
+    _noop_deskew(monkeypatch)
+
+    class _LowConfOri:
+        def predict(self, _rgb: np.ndarray) -> OrientationPrediction:
+            return OrientationPrediction(180, 180, 0.49)
+
+    monkeypatch.setattr(
+        OpenCVBackend, "_get_orientation_classifier", lambda *_a, **_kw: _LowConfOri()
+    )
+
+    # Part A: doc_ori conf=0.49 (< 0.70) and egret-medium finds 0 tables on upside-down page ->
+    # MUST NOT short-circuit to []; MUST invoke OCR with orientation_probe and recover after 180°!
+    detect_calls_a = 0
+    seen_probes_a: list[bool] = []
+
+    class _RtlZeroThenOneDetector:
+        def detect(self, _rgb: np.ndarray, *, score_threshold: float = 0.45) -> PageLayoutResult:
+            nonlocal detect_calls_a
+            _ = score_threshold
+            detect_calls_a += 1
+            if detect_calls_a == 1:
+                return PageLayoutResult((), (), (), ())
+            tbl = LayoutRegion("table", 0.91, 80.0, 120.0, 720.0, 420.0)
+            return PageLayoutResult((tbl,), (tbl,), (), ())
+
+    def _rtl_probe_ocr(
+        _self: OpenCVBackend,
+        page: PageImage,
+        _cfg: ExtractionConfig,
+        _acc: ResolvedAccelerator,
+        _resolved: Any,
+        *,
+        bordered_grids: Any,
+        detect_borderless: bool,
+        crop_box: tuple[int, int, int, int] | None = None,
+        auto_state: Any = None,
+        orientation_probe: dict[str, Any] | None = None,
+    ) -> list[OcrToken]:
+        _ = (bordered_grids, detect_borderless, crop_box, auto_state)
+        seen_probes_a.append(orientation_probe is not None)
+        if page.rotation_angle == 0:
+            assert orientation_probe is not None
+            orientation_probe["rotate_cw"] = 180
+            return []
+        return [
+            OcrToken("שם", 500, 150, 620, 185, 0.96),
+            OcrToken("כמות", 150, 150, 270, 185, 0.96),
+            OcrToken("פריט", 500, 260, 620, 295, 0.95),
+            OcrToken("7", 150, 260, 240, 295, 0.95),
+        ]
+
+    monkeypatch.setattr(
+        OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _RtlZeroThenOneDetector()
+    )
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _rtl_probe_ocr)
+
+    scan_img = _draw_bordered_grid_image(800, 1000, [], extra_ink_rects=[(100, 150, 700, 400)])
+    _mock_opened_pages(
+        monkeypatch, [PageImage(1, 0, scan_img, 800, 1000, "image")], estimated_ocr_pages=1
+    )
+    res_a = extract_tables(
+        "rtl_180_0tbl.pdf",
+        ExtractionConfig(device="cpu", auto_rotate=True, ocr_lang="he", workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert seen_probes_a == [True, False]
+    assert detect_calls_a == 2
+    assert res_a.rotated_pages == {1: 180}
+    assert res_a.layout_pages == 1
+    assert len(res_a.groups) == 1
+
+    # Part B: doc_ori conf=0.49 and egret-medium finds >= 1 table -> orientation_probe MUST still
+    # be passed into ROI OCR so upside-down RTL tables still rotate upright cleanly.
+    seen_probes_b: list[bool] = []
+
+    class _AlwaysTableDetector:
+        def detect(self, _rgb: np.ndarray, *, score_threshold: float = 0.45) -> PageLayoutResult:
+            _ = score_threshold
+            tbl = LayoutRegion("table", 0.91, 80.0, 120.0, 720.0, 420.0)
+            return PageLayoutResult((tbl,), (tbl,), (), ())
+
+    def _rtl_roi_probe_ocr(
+        _self: OpenCVBackend,
+        page: PageImage,
+        _cfg: ExtractionConfig,
+        _acc: ResolvedAccelerator,
+        _resolved: Any,
+        *,
+        bordered_grids: Any,
+        detect_borderless: bool,
+        crop_box: tuple[int, int, int, int] | None = None,
+        auto_state: Any = None,
+        orientation_probe: dict[str, Any] | None = None,
+    ) -> list[OcrToken]:
+        _ = (bordered_grids, detect_borderless, crop_box, auto_state)
+        seen_probes_b.append(orientation_probe is not None)
+        if page.rotation_angle == 0:
+            assert orientation_probe is not None
+            orientation_probe["rotate_cw"] = 180
+            return []
+        return [
+            OcrToken("שם", 500, 150, 620, 185, 0.96),
+            OcrToken("כמות", 150, 150, 270, 185, 0.96),
+            OcrToken("פריט", 500, 260, 620, 295, 0.95),
+            OcrToken("7", 150, 260, 240, 295, 0.95),
+        ]
+
+    monkeypatch.setattr(
+        OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _AlwaysTableDetector()
+    )
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _rtl_roi_probe_ocr)
+    _mock_opened_pages(
+        monkeypatch, [PageImage(1, 0, scan_img, 800, 1000, "image")], estimated_ocr_pages=1
+    )
+    res_b = extract_tables(
+        "rtl_180_1tbl.pdf",
+        ExtractionConfig(device="cpu", auto_rotate=True, ocr_lang="he", workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert seen_probes_b == [True, False]
+    assert res_b.rotated_pages == {1: 180}
+    assert res_b.layout_pages == 1
+    assert len(res_b.groups) == 1
+
+
+def test_hybrid_photo_report_preserves_native_tokens_while_bates_rotated_scan_rotates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_network_and_onnx(monkeypatch)
+    _noop_deskew(monkeypatch)
+
+    # Subcase A: Hybrid page with upright native table + large photo -> doc_ori NOT called,
+    # native table extracted with 0 ms OCR, photo bordered FP vetoed.
+    photo_img = _draw_bordered_grid_image(
+        800,
+        1000,
+        [(80, 80, 680, 280, 3, 2), (80, 420, 680, 860, 4, 4)],
+    )
+    native_rows = [["Metric", "Result"], ["CBR", "94%"], ["Pass", "OK"]]
+    native_toks = _make_grid_native_tokens(80, 80, 680, 280, native_rows)
+    photo_page = PageImage(
+        1,
+        0,
+        photo_img,
+        800,
+        1000,
+        "render",
+        native_tokens=native_toks,
+        has_native_text=True,
+        has_raster_scan=True,
+    )
+
+    tbl_reg = LayoutRegion("table", 0.94, 75.0, 75.0, 685.0, 285.0)
+    pic_reg = LayoutRegion("picture", 0.92, 75.0, 415.0, 685.0, 865.0)
+
+    class _PhotoDetector:
+        def detect(self, _rgb: np.ndarray, *, score_threshold: float = 0.45) -> PageLayoutResult:
+            _ = score_threshold
+            return PageLayoutResult((tbl_reg, pic_reg), (tbl_reg,), (pic_reg,), ())
+
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(
+            predict=lambda _rgb: (_ for _ in ()).throw(
+                AssertionError("doc_ori must NOT be called when native-populated table exists")
+            )
+        ),
+    )
+    monkeypatch.setattr(OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _PhotoDetector())
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_run_selective_page_ocr",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("OCR must NOT run on photo page")),
+    )
+    _mock_opened_pages(monkeypatch, [photo_page], estimated_ocr_pages=1)
+
+    res_photo = extract_tables(
+        "photo_report.pdf",
+        ExtractionConfig(device="cpu", layout="auto", auto_rotate=True, workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert res_photo.native_text_pages == 1
+    assert res_photo.ocr_pages == 0
+    assert res_photo.layout_pages == 1
+    assert res_photo.rotated_pages == {}
+    assert len(res_photo.groups) == 1
+    assert res_photo.groups[0].csv_rows() == native_rows
+
+    # Subcase B: Hybrid page with tiny native Bates stamp + 0 native-populated tables (90° CW
+    # rotated raster scan) -> doc_ori IS called, rotates 270° CW, re-runs egret-medium, OCRs table.
+    bates_sideways_img = _draw_bordered_grid_image(
+        1000, 800, [], extra_ink_rects=[(150, 120, 750, 620)]
+    )
+    bates_page = PageImage(
+        1,
+        0,
+        bates_sideways_img,
+        1000,
+        800,
+        "render",
+        native_tokens=(OcrToken("BATES-0042", 20, 20, 140, 45, 1.0),),
+        has_native_text=True,
+        has_raster_scan=True,
+    )
+
+    ori_calls = 0
+    bates_detect_sizes: list[tuple[int, int]] = []
+
+    class _BatesOri:
+        def predict(self, _rgb: np.ndarray) -> OrientationPrediction:
+            nonlocal ori_calls
+            ori_calls += 1
+            return OrientationPrediction(90, 270, 0.93)
+
+    class _BatesDetector:
+        def detect(self, rgb: np.ndarray, *, score_threshold: float = 0.45) -> PageLayoutResult:
+            _ = score_threshold
+            bates_detect_sizes.append((rgb.shape[1], rgb.shape[0]))
+            if rgb.shape[1] == 1000:
+                return PageLayoutResult((), (), (), ())
+            reg = LayoutRegion("table", 0.92, 80.0, 120.0, 720.0, 420.0)
+            return PageLayoutResult((reg,), (reg,), (), ())
+
+    def _bates_ocr(
+        _self: OpenCVBackend,
+        page: PageImage,
+        _cfg: ExtractionConfig,
+        _acc: ResolvedAccelerator,
+        _resolved: Any,
+        *,
+        bordered_grids: Any,
+        detect_borderless: bool,
+        crop_box: tuple[int, int, int, int] | None = None,
+        auto_state: Any = None,
+        orientation_probe: dict[str, Any] | None = None,
+    ) -> list[OcrToken]:
+        _ = (bordered_grids, detect_borderless, crop_box, auto_state, orientation_probe)
+        assert (page.width, page.height) == (800, 1000)
+        return [
+            OcrToken("Code", 120, 150, 240, 185, 0.98),
+            OcrToken("Amount", 460, 150, 600, 185, 0.98),
+            OcrToken("B-1", 120, 260, 240, 295, 0.97),
+            OcrToken("$99", 460, 260, 560, 295, 0.97),
+        ]
+
+    monkeypatch.setattr(
+        OpenCVBackend, "_get_orientation_classifier", lambda *_a, **_kw: _BatesOri()
+    )
+    monkeypatch.setattr(OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _BatesDetector())
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _bates_ocr)
+    _mock_opened_pages(monkeypatch, [bates_page], estimated_ocr_pages=1)
+
+    res_bates = extract_tables(
+        "bates_rotated.pdf",
+        ExtractionConfig(device="cpu", layout="auto", auto_rotate=True, workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert ori_calls == 1
+    assert bates_detect_sizes == [(1000, 800), (800, 1000)]
+    assert res_bates.layout_pages == 1
+    assert res_bates.rotated_pages == {1: 270}
+    assert res_bates.ocr_pages == 1
+    assert res_bates.native_text_pages == 0
+    assert len(res_bates.groups) == 1
+    assert res_bates.groups[0].csv_rows() == [["Code", "Amount"], ["B-1", "$99"]]
+
+
+def test_no_borderless_skips_unbordered_layout_table_rois(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_network_and_onnx(monkeypatch)
+    _noop_deskew(monkeypatch)
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(predict=lambda _rgb: OrientationPrediction(0, 0, 0.95)),
+    )
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_run_selective_page_ocr",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("OCR must not run")),
+    )
+
+    # Case A: Unbordered layout table ROI with borderless_tables=False -> 0 OCR calls, [].
+    unbordered_img = _draw_bordered_grid_image(
+        800, 1000, [], extra_ink_rects=[(120, 200, 680, 420)]
+    )
+    tbl_reg = LayoutRegion("table", 0.91, 100.0, 180.0, 700.0, 440.0)
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda _rgb, **_kw: PageLayoutResult((tbl_reg,), (tbl_reg,), (), ())
+        ),
+    )
+    _mock_opened_pages(
+        monkeypatch, [PageImage(1, 0, unbordered_img, 800, 1000, "image")], estimated_ocr_pages=1
+    )
+    res_unbordered = extract_tables(
+        "unbordered_no_bl.pdf",
+        ExtractionConfig(device="cpu", borderless_tables=False, workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert res_unbordered.groups == []
+    assert res_unbordered.layout_pages == 1
+
+    # Case B: Bordered grid overlapped by picture + borderless_tables=False -> FP vetoed, [].
+    chart_img = _draw_bordered_grid_image(800, 1000, [(100, 120, 650, 520, 4, 4)])
+    pic_reg = LayoutRegion("picture", 0.92, 95.0, 115.0, 655.0, 525.0)
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda _rgb, **_kw: PageLayoutResult((pic_reg,), (), (pic_reg,), ())
+        ),
+    )
+    _mock_opened_pages(
+        monkeypatch, [PageImage(1, 0, chart_img, 800, 1000, "image")], estimated_ocr_pages=1
+    )
+    res_chart = extract_tables(
+        "chart_no_bl.pdf",
+        ExtractionConfig(device="cpu", borderless_tables=False, workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert res_chart.groups == []
+    assert res_chart.layout_pages == 1
+
+
+def test_caption_box_attaches_external_title_from_native_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_network_and_onnx(monkeypatch)
+    tbl_rows = [["Quarter", "Revenue"], ["Q1", "$1.2M"], ["Q2", "$1.5M"]]
+    cap_tokens = (
+        OcrToken("Table", 110, 172, 165, 194, 1.0),
+        OcrToken("1:", 172, 172, 195, 194, 1.0),
+        OcrToken("Quarterly", 202, 172, 295, 194, 1.0),
+        OcrToken("Revenue", 302, 172, 390, 194, 1.0),
+    )
+    tbl_tokens = _make_grid_native_tokens(100, 216, 700, 390, tbl_rows)
+    page = PageImage(
+        1,
+        0,
+        Image.new("RGB", (800, 1000), (255, 255, 255)),
+        800,
+        1000,
+        "render",
+        native_tokens=(*cap_tokens, *tbl_tokens),
+        has_native_text=True,
+    )
+
+    cap_reg = LayoutRegion("caption", 0.88, 100.0, 170.0, 410.0, 196.0)
+    tbl_reg = LayoutRegion("table", 0.94, 100.0, 216.0, 700.0, 390.0)
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("doc_ori not needed")),
+    )
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda _rgb, **_kw: PageLayoutResult(
+                (cap_reg, tbl_reg), (tbl_reg,), (), (cap_reg,)
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_run_selective_page_ocr",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("OCR must not run")),
+    )
+    _mock_opened_pages(monkeypatch, [page], estimated_ocr_pages=0)
+
+    res = extract_tables(
+        "caption_table.pdf",
+        ExtractionConfig(device="cpu", layout="auto", workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert res.layout_pages == 1
+    assert res.native_text_pages == 1
+    assert res.ocr_pages == 0
+    assert len(res.raw_tables) == 1
+    assert res.raw_tables[0].title == "Table 1: Quarterly Revenue"
+    assert len(res.groups) == 1
+    assert res.groups[0].title == "Table 1: Quarterly Revenue"
+    assert res.groups[0].csv_rows() == tbl_rows

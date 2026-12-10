@@ -7,11 +7,13 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 from itertools import islice
 from pathlib import Path
+from typing import Any
 
 from PIL import Image
 
 from pdf_table_extractor.backends import TableExtractionBackend, get_backend
 from pdf_table_extractor.backends.opencv_backend import (
+    _DEFAULT_EXTRACT_WITH_METADATA,
     AutoLangState,
     OpenCVBackend,
     _accepts_kwarg,
@@ -149,6 +151,7 @@ def extract_tables(
     processed_page_set: set[int] = set()
     raw_tables: list[ExtractedTable] = []
     rotated_pages: dict[int, int] = {}
+    layout_pages_list: list[int] = []
     native_text_pages = 0
     ocr_pages = 0
     ocr_tables_count = 0
@@ -269,6 +272,65 @@ def extract_tables(
                 else:
                     deferred_debug_pages.append((kept_page, list(page_tables)))
 
+        def _run_opencv_page(
+            raw_page: PageImage,
+            *,
+            eff_resolved: ResolvedRapidOCRLanguage | None,
+            eff_rtl: bool,
+            meta_accepts_auto: bool,
+            uses_default_extract_meta: bool,
+        ) -> tuple[list[ExtractedTable], bool, PageImage]:
+            assert isinstance(active_backend, OpenCVBackend)
+            if uses_default_extract_meta:
+                input_page = raw_page
+                opt_ctx = active_backend._extraction_options(
+                    preprocess=True, layout_pages_out=layout_pages_list
+                )
+            else:
+                input_page = preprocess_page(raw_page, deskew=cfg.deskew, denoise=cfg.denoise)
+                opt_ctx = active_backend._extraction_options(
+                    preprocess=False, layout_pages_out=None
+                )
+
+            with (
+                active_backend._capture_rotated_page() as rot_holder,
+                active_backend._capture_processed_page() as proc_holder,
+                opt_ctx,
+            ):
+                if auto_state is not None and meta_accepts_auto:
+                    page_tables, used_native = active_backend.extract_with_metadata(
+                        input_page,
+                        cfg,
+                        accelerator,
+                        resolved_lang=eff_resolved,
+                        is_rtl=eff_rtl,
+                        auto_state=auto_state,
+                    )
+                else:
+                    page_tables, used_native = active_backend.extract_with_metadata(
+                        input_page,
+                        cfg,
+                        accelerator,
+                        resolved_lang=eff_resolved,
+                        is_rtl=eff_rtl,
+                    )
+            rot_page = rot_holder[0] if rot_holder else None
+            proc_page = proc_holder[0] if proc_holder else None
+            if rot_page is not None:
+                rotated_pages[raw_page.page_number] = rot_page.rotation_angle
+            debug_page = (
+                rot_page
+                if rot_page is not None
+                else (proc_page if proc_page is not None else input_page)
+            )
+            return page_tables, used_native, debug_page
+
+        uses_default_extract_meta = isinstance(active_backend, OpenCVBackend) and (
+            "extract_with_metadata" not in active_backend.__dict__
+            and getattr(type(active_backend), "extract_with_metadata", None)
+            is _DEFAULT_EXTRACT_WITH_METADATA
+        )
+
         if use_parallel_batch and isinstance(active_backend, OpenCVBackend):
             pages_iter = iter(opened.pages)
             prefetched_count = 0
@@ -279,6 +341,9 @@ def extract_tables(
             )
             stream_accepts_rot = _accepts_kwarg(
                 active_backend.extract_pages_streaming, "rotated_pages_out"
+            )
+            stream_accepts_layout = _accepts_kwarg(
+                active_backend.extract_pages_streaming, "layout_pages_out"
             )
             # When ocr_lang="auto" and OCR pages are expected, probe sequentially until the first
             # text-bearing OCR page locks the script so all parallel worker threads immediately
@@ -297,37 +362,21 @@ def extract_tables(
                             max(total_steps, prefetched_count),
                             f"Page {next_page.page_number} (image {next_page.image_index + 1})",
                         )
-                    prepared = preprocess_page(next_page, deskew=cfg.deskew, denoise=cfg.denoise)
-                    with active_backend._capture_rotated_page() as rot_holder:
-                        if meta_accepts_auto:
-                            page_tables, used_native = active_backend.extract_with_metadata(
-                                prepared,
-                                cfg,
-                                accelerator,
-                                resolved_lang=resolved_lang,
-                                is_rtl=is_rtl,
-                                auto_state=auto_state,
-                            )
-                        else:
-                            page_tables, used_native = active_backend.extract_with_metadata(
-                                prepared,
-                                cfg,
-                                accelerator,
-                                resolved_lang=resolved_lang,
-                                is_rtl=is_rtl,
-                            )
-                    rot_page = rot_holder[0] if rot_holder else None
-                    if rot_page is not None:
-                        rotated_pages[prepared.page_number] = rot_page.rotation_angle
-                    debug_page = rot_page if rot_page is not None else prepared
+                    page_tables, used_native, debug_page = _run_opencv_page(
+                        next_page,
+                        eff_resolved=resolved_lang,
+                        eff_rtl=is_rtl,
+                        meta_accepts_auto=meta_accepts_auto,
+                        uses_default_extract_meta=uses_default_extract_meta,
+                    )
                     _record_page_result(
-                        prepared.page_number,
-                        prepared.image_index,
+                        next_page.page_number,
+                        next_page.image_index,
                         page_tables,
                         used_native,
                         debug_page if _want_more_debug() else None,
                     )
-                    del next_page, prepared, rot_page, debug_page
+                    del next_page, debug_page
                 if auto_state.locked and auto_state.resolved is not None:
                     resolved_lang = auto_state.resolved
 
@@ -349,56 +398,22 @@ def extract_tables(
                                 lbl,
                             )
 
-                    if auto_state is not None and stream_accepts_auto and stream_accepts_rot:
-                        return active_backend.extract_pages_streaming(
-                            batch_iter,
-                            stream_cfg,
-                            accelerator,
-                            total_pages=batch_total,
-                            estimated_ocr_pages=max(0, ocr_candidate_count - ocr_pages),
-                            on_progress=_offset_progress if on_progress is not None else None,
-                            preprocess=True,
-                            keep_debug_images=batch_keep_debug,
-                            resolved_lang=resolved_lang,
-                            auto_state=auto_state,
-                            rotated_pages_out=rotated_pages,
-                        )
+                    stream_kwargs: dict[str, Any] = {
+                        "total_pages": batch_total,
+                        "estimated_ocr_pages": max(0, ocr_candidate_count - ocr_pages),
+                        "on_progress": _offset_progress if on_progress is not None else None,
+                        "preprocess": True,
+                        "keep_debug_images": batch_keep_debug,
+                        "resolved_lang": resolved_lang,
+                    }
                     if auto_state is not None and stream_accepts_auto:
-                        return active_backend.extract_pages_streaming(
-                            batch_iter,
-                            stream_cfg,
-                            accelerator,
-                            total_pages=batch_total,
-                            estimated_ocr_pages=max(0, ocr_candidate_count - ocr_pages),
-                            on_progress=_offset_progress if on_progress is not None else None,
-                            preprocess=True,
-                            keep_debug_images=batch_keep_debug,
-                            resolved_lang=resolved_lang,
-                            auto_state=auto_state,
-                        )
+                        stream_kwargs["auto_state"] = auto_state
                     if stream_accepts_rot:
-                        return active_backend.extract_pages_streaming(
-                            batch_iter,
-                            stream_cfg,
-                            accelerator,
-                            total_pages=batch_total,
-                            estimated_ocr_pages=max(0, ocr_candidate_count - ocr_pages),
-                            on_progress=_offset_progress if on_progress is not None else None,
-                            preprocess=True,
-                            keep_debug_images=batch_keep_debug,
-                            resolved_lang=resolved_lang,
-                            rotated_pages_out=rotated_pages,
-                        )
+                        stream_kwargs["rotated_pages_out"] = rotated_pages
+                    if stream_accepts_layout:
+                        stream_kwargs["layout_pages_out"] = layout_pages_list
                     return active_backend.extract_pages_streaming(
-                        batch_iter,
-                        stream_cfg,
-                        accelerator,
-                        total_pages=batch_total,
-                        estimated_ocr_pages=max(0, ocr_candidate_count - ocr_pages),
-                        on_progress=_offset_progress if on_progress is not None else None,
-                        preprocess=True,
-                        keep_debug_images=batch_keep_debug,
-                        resolved_lang=resolved_lang,
+                        batch_iter, stream_cfg, accelerator, **stream_kwargs
                     )
 
                 if not keep_debug_images or not _want_more_debug():
@@ -503,7 +518,6 @@ def extract_tables(
                         max(total_steps, idx),
                         f"Page {page.page_number} (image {page.image_index + 1})",
                     )
-                prepared = preprocess_page(page, deskew=cfg.deskew, denoise=cfg.denoise)
 
                 if isinstance(active_backend, OpenCVBackend):
                     eff_resolved = (
@@ -516,29 +530,23 @@ def extract_tables(
                         if eff_resolved is not None
                         else is_rtl
                     )
-                    with active_backend._capture_rotated_page() as seq_rot_holder:
-                        if auto_state is not None and seq_meta_accepts_auto:
-                            page_tables, used_native = active_backend.extract_with_metadata(
-                                prepared,
-                                cfg,
-                                accelerator,
-                                resolved_lang=eff_resolved,
-                                is_rtl=eff_rtl,
-                                auto_state=auto_state,
-                            )
-                        else:
-                            page_tables, used_native = active_backend.extract_with_metadata(
-                                prepared,
-                                cfg,
-                                accelerator,
-                                resolved_lang=eff_resolved,
-                                is_rtl=eff_rtl,
-                            )
-                    seq_rot_page = seq_rot_holder[0] if seq_rot_holder else None
-                    if seq_rot_page is not None:
-                        rotated_pages[prepared.page_number] = seq_rot_page.rotation_angle
-                    debug_page = seq_rot_page if seq_rot_page is not None else prepared
+                    page_tables, used_native, debug_page = _run_opencv_page(
+                        page,
+                        eff_resolved=eff_resolved,
+                        eff_rtl=eff_rtl,
+                        meta_accepts_auto=seq_meta_accepts_auto,
+                        uses_default_extract_meta=uses_default_extract_meta,
+                    )
+                    _record_page_result(
+                        page.page_number,
+                        page.image_index,
+                        page_tables,
+                        used_native,
+                        debug_page if _want_more_debug() else None,
+                    )
+                    del page, debug_page
                 else:
+                    prepared = preprocess_page(page, deskew=cfg.deskew, denoise=cfg.denoise)
                     page_tables = active_backend.extract(prepared, cfg, accelerator)
                     used_native_flag: bool | None = None
                     _record_page_result(
@@ -549,16 +557,6 @@ def extract_tables(
                         prepared if _want_more_debug() else None,
                     )
                     del page, prepared
-                    continue
-
-                _record_page_result(
-                    prepared.page_number,
-                    prepared.image_index,
-                    page_tables,
-                    used_native,
-                    debug_page if _want_more_debug() else None,
-                )
-                del page, prepared, seq_rot_page, debug_page
         warnings.extend(opened.warnings)
 
     # If a hybrid/stamped page dynamically fell back to OCR under `auto`, still surface any
@@ -674,6 +672,7 @@ def extract_tables(
         default_normalize_numbers=cfg.normalize_numbers,
         native_text_pages=native_text_pages,
         ocr_pages=ocr_pages,
+        layout_pages=len(layout_pages_list),
         detected_ocr_lang=detected_ocr_lang,
         rotated_pages=sorted_rotated,
     )
