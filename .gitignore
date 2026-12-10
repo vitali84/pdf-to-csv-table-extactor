@@ -35,3 +35,15 @@ benchmarks/results.json
 
 # Git worktrees
 .worktrees/
+
+# AI / agent planning & scratch artifacts
+.superpowers/
+docs/superpowers/
+docs/plans/
+docs/specs/
+plans/
+.claude/
+.cursor/
+.gemini/
+CLAUDE.md
+AGENTS.md

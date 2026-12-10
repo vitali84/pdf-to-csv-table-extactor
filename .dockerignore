@@ -15,3 +15,14 @@ tests
 images
 benchmarks
 *.tmp
+.worktrees
+.superpowers
+.claude
+.cursor
+.gemini
+docs/superpowers
+docs/plans
+docs/specs
+plans
+CLAUDE.md
+AGENTS.md

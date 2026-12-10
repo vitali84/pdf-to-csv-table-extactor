@@ -4,9 +4,6 @@ site_url: https://pdf-to-csv-table-extactor.readthedocs.io/en/latest/
 repo_url: https://github.com/vitali84/pdf-to-csv-table-extactor
 repo_name: vitali84/pdf-to-csv-table-extactor
 
-exclude_docs: |
-  superpowers/
-
 theme:
   name: material
   palette:
