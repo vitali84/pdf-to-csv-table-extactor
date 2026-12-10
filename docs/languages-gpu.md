@@ -52,7 +52,7 @@ Layout models (`pp_lcnet_doc_ori.onnx`, CPU INT8 `docling_layout_egret_medium.on
 
 ## GPU Acceleration
 
-Digital PDFs run in milliseconds on CPU via the native PDF text layer (`layout="auto"` skips layout ONNX with `0 ms` overhead on clean bordered pages). GPU acceleration matters for scanned PDFs, image folders, and `--text-source ocr`, where OCR accounts for most of runtime (~1.2×–2.0× total speedup over multi-core CPU; up to ~2.1× on the OCR stage).
+Digital PDFs run in milliseconds on CPU via the native PDF text layer (`layout="auto"` skips layout ONNX with `0 ms` overhead on clean bordered pages). GPU acceleration matters for scanned PDFs, image folders, and `--text-source ocr`, where OCR accounts for most of runtime (~1.2×–2.4× total speedup over multi-core CPU; up to ~2.6× on the OCR stage).
 
 Layout model selection & execution providers:
 - `PP-LCNet_x1_0_doc_ori` (`~1 ms`) always runs on `CPUExecutionProvider`.

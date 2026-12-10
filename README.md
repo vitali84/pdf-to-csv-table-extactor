@@ -409,21 +409,21 @@ docker compose --profile rocm run --rm rocm extract /data/report.pdf -o /data/ou
 
 ### Auto mode vs. forced CPU OCR
 
-Measured on an `Intel Core Ultra 7 270K Plus` (24 cores), Python `3.14.10`, ONNX Runtime `1.32.0`, 250 DPI (`v1.0.6`):
+Measured on an `Intel Core Ultra 7 270K Plus` (24 cores), Python `3.14.4`, ONNX Runtime `1.32.0`, 250 DPI (`v1.1.0`, unified `doc_ori` + `egret-medium` Conv-INT8 `reduce_range=True` layout-gated pipeline):
 
 | Sample | Pages | Rows | Default (`--text-source auto`) | CPU OCR (`--text-source ocr`) | Notes |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| `multiple_tables.pdf` (2 tables + prose) | 1 | 10 | 0.02 s | 0.25 s | Digital PDF |
-| `foo.pdf` (prose + 7-col table) | 1 | 5 | 0.03 s | 0.30 s | Digital PDF |
-| `twotables_1.pdf` (2 tables + prose) | 1 | 5 | 0.04 s | 1.33 s | Digital PDF |
-| `background_checks.pdf` (dense 56×25) | 1 | 56 | 0.06 s | 3.12 s | Digital PDF |
-| `warn_report.pdf` (all 16 pages) | 16 | 643 | 0.26 s (60.8 p/s) | 13.97 s | Digital PDF (auto workers) |
-| `foo_scanned.pdf` (tilted JPEG scan) | 1 | 5 | 0.32 s (`--no-borderless`) / 0.47 s | 0.27 s / 0.43 s | Image-only scan |
+| `multiple_tables.pdf` (2 tables + prose) | 1 | 10 | 0.02 s | 0.27 s | Digital PDF (`layout_pages=0`) |
+| `foo.pdf` (prose + 7-col table) | 1 | 5 | 0.04 s | 0.25 s | Digital PDF (`layout_pages=0`) |
+| `twotables_1.pdf` (2 tables + prose) | 1 | 5 | 0.03 s | 1.06 s | Digital PDF (`layout_pages=0`) |
+| `background_checks.pdf` (dense 56×25) | 1 | 56 | 0.04 s | 2.89 s | Digital PDF (`layout_pages=0`) |
+| `warn_report.pdf` (all 16 pages) | 16 | 643 | 0.27 s (59.4 p/s) | 14.35 s | Digital PDF (auto workers) |
+| `foo_scanned.pdf` (tilted JPEG scan) | 1 | 5 | 0.50 s | 0.48 s | Image-only scan (`doc_ori` + layout + ROI OCR) |
 
 Scaling notes:
-- `warn_report.pdf` (`--text-source auto`): `workers=1` **0.54 s** → `workers=0` (auto) **0.26 s** (60.8 pages/s).
-- `warn_report.pdf` (`--text-source ocr`): `workers=1` **19.21 s** → `workers=0` (4 workers) **13.97 s**.
-- 2-core cap (`taskset -c 0,1`): `foo_scanned.pdf` takes **1.79 s** default (**0.91 s** `--no-borderless`, down from 6.08 s in `v1.0.3`); 16-page `warn_report.pdf` (`--text-source auto -j 2`) finishes in **0.49 s** (32.8 pages/s).
+- `warn_report.pdf` (`--text-source auto`): `workers=1` **0.66 s** → `workers=0` (auto) **0.27 s** (59.4 pages/s, `layout_pages=0`).
+- `warn_report.pdf` (`--text-source ocr`): `workers=1` **17.54 s** → `workers=0` (4 workers) **14.35 s**.
+- 2-core cap (`taskset -c 0,1`): `foo_scanned.pdf` takes **1.61 s** default (**1.53 s** `--no-borderless`, faster than `v1.0.6`'s 1.79 s even with visual layout gating); 16-page `warn_report.pdf` (`--text-source auto -j 2`) finishes in **0.50 s** (31.9 pages/s).
 
 ### Pure OCR: CPU vs. GPU (`--text-source ocr`)
 
@@ -431,12 +431,12 @@ Run via `benchmarks/benchmark.py --text-source ocr` (single-worker stage breakdo
 
 | Sample | Pages | Rows (CPU / GPU) | CPU Total | GPU Total (RX 9070 XT) | Total Speedup | CPU OCR | GPU OCR | OCR Speedup |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `multiple_tables.pdf` | 1 | 10 / 10 | 0.25 s | 0.17 s | 1.42× | 184 ms | 116 ms | 1.58× |
-| `foo_scanned.pdf` | 1 | 5 / 5 | 0.43 s | 0.30 s | 1.45× | 316 ms | 191 ms | 1.65× |
-| `foo.pdf` | 1 | 5 / 5 | 0.30 s | 0.24 s | 1.24× | 195 ms | 148 ms | 1.32× |
-| `twotables_1.pdf` | 1 | 5 / 5 | 1.33 s | 0.66 s | 2.01× | 1,184 ms | 575 ms | 2.06× |
-| `background_checks.pdf` | 1 | 56 / 56 | 3.12 s | 2.27 s | 1.38× | 3,000 ms | 2,158 ms | 1.39× |
-| `warn_report.pdf` | 16 | 643 / 643 | 18.35 s | 11.53 s | 1.59× | 16,288 ms | 9,529 ms | 1.71× |
+| `multiple_tables.pdf` | 1 | 10 / 10 | 0.27 s | 0.14 s | 1.86× | 208 ms | 101 ms | 2.05× |
+| `foo_scanned.pdf` | 1 | 5 / 5 | 0.48 s | 0.26 s | 1.83× | 353 ms | 175 ms | 2.01× |
+| `foo.pdf` | 1 | 5 / 5 | 0.25 s | 0.21 s | 1.20× | 151 ms | 116 ms | 1.30× |
+| `twotables_1.pdf` | 1 | 5 / 5 | 1.06 s | 0.45 s | 2.35× | 958 ms | 372 ms | 2.57× |
+| `background_checks.pdf` | 1 | 56 / 56 | 2.89 s | 1.44 s | 2.01× | 2,764 ms | 1,322 ms | 2.09× |
+| `warn_report.pdf` | 16 | 643 / 643 | 17.54 s | 9.81 s | 1.79× | 15,474 ms | 7,824 ms | 1.98× |
 
 Run locally:
 
