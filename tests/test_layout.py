@@ -1526,3 +1526,291 @@ def test_caption_box_attaches_external_title_from_native_tokens(
     assert len(res.groups) == 1
     assert res.groups[0].title == "Table 1: Quarterly Revenue"
     assert res.groups[0].csv_rows() == tbl_rows
+
+
+def test_blank_scanned_page_exits_before_preprocess_ori_layout_and_ocr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_network_and_onnx(monkeypatch)
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.preprocess_page",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("preprocess_page must not run")),
+    )
+    monkeypatch.setattr(
+        "pdf_table_extractor.backends.opencv_backend.preprocess_page",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("preprocess_page must not run")),
+    )
+    monkeypatch.setattr(
+        "pdf_table_extractor.preprocess.deskew_image",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("deskew_image must not run")),
+    )
+    monkeypatch.setattr(
+        "pdf_table_extractor.backends.opencv_backend.deskew_image",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("deskew_image must not run")),
+    )
+    monkeypatch.setattr(
+        "pdf_table_extractor.backends.opencv_backend.get_shared_orientation_classifier",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("doc_ori must not run on blank")),
+    )
+    monkeypatch.setattr(
+        "pdf_table_extractor.backends.opencv_backend.get_shared_layout_detector",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("egret-medium must not run on blank")
+        ),
+    )
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_det_ocr",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("OCR Det must not run on blank")),
+    )
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_rec_ocr",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("OCR Rec must not run on blank")),
+    )
+
+    blank_img = Image.new("RGB", (800, 1000), (255, 255, 255))
+    for layout_mode in ("auto", "always"):
+        for workers in (1, 2):
+            blank_page = PageImage(1, 0, blank_img, 800, 1000, "image")
+            _mock_opened_pages(monkeypatch, [blank_page], estimated_ocr_pages=1)
+            res = extract_tables(
+                "blank.pdf",
+                ExtractionConfig(
+                    device="cpu",
+                    layout=layout_mode,  # type: ignore[arg-type]
+                    deskew=True,
+                    auto_rotate=True,
+                    workers=workers,
+                ),
+                backend=OpenCVBackend(),
+            )
+            assert res.groups == []
+            assert res.layout_pages == 0
+            assert res.rotated_pages == {}
+
+    # Also verify blank fast-exit with custom layout/OCR hooks active & text_source="native".
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("doc_ori must not run on blank")),
+    )
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("egret-medium must not run on blank")
+        ),
+    )
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_run_selective_page_ocr",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("OCR must not run on blank")),
+    )
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_run_page_ocr",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("Legacy OCR must not run on blank")
+        ),
+    )
+    for text_src in ("auto", "native"):
+        _mock_opened_pages(
+            monkeypatch,
+            [PageImage(1, 0, blank_img, 800, 1000, "image")],
+            estimated_ocr_pages=1 if text_src == "auto" else 0,
+        )
+        res_hook = extract_tables(
+            "blank_hooks.pdf",
+            ExtractionConfig(device="cpu", text_source=text_src, deskew=True, workers=1),  # type: ignore[arg-type]
+            backend=OpenCVBackend(),
+        )
+        assert res_hook.groups == []
+        assert res_hook.layout_pages == 0
+
+
+def test_promoted_3col_aligned_text_region_borderless_recall_and_no_borderless_skip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.conftest import _load_font
+
+    _forbid_network_and_onnx(monkeypatch)
+    _noop_deskew(monkeypatch)
+
+    # Render a bare 3-column vertically aligned whitespace table (4 rows x 3 columns).
+    col_xs = [120, 520, 920]
+    row_ys = [220, 290, 360, 430]
+    rows = [
+        ["Employee", "Department", "Extension"],
+        ["Alice Cohen", "Finance", "4102"],
+        ["David Miller", "Operations", "4218"],
+        ["Sarah Patel", "Logistics", "4390"],
+    ]
+    tbl_img = Image.new("RGB", (1400, 1000), (255, 255, 255))
+    draw = ImageDraw.Draw(tbl_img)
+    font = _load_font(26)
+    for y, row in zip(row_ys, rows, strict=True):
+        for x, cell in zip(col_xs, row, strict=True):
+            draw.text((x, y), cell, fill=(0, 0, 0), font=font)
+
+    text_reg = LayoutRegion("text", 0.86, 100.0, 200.0, 1200.0, 480.0)
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(predict=lambda _rgb: OrientationPrediction(0, 0, 0.96)),
+    )
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda _rgb, **_kw: PageLayoutResult((text_reg,), (), (), ())
+        ),
+    )
+
+    seen_crops: list[tuple[tuple[int, int, int, int] | None, bool]] = []
+
+    def _mock_roi_ocr(
+        _self: OpenCVBackend,
+        _page: PageImage,
+        _cfg: ExtractionConfig,
+        _acc: ResolvedAccelerator,
+        _resolved: Any,
+        *,
+        bordered_grids: Any,
+        detect_borderless: bool,
+        crop_box: tuple[int, int, int, int] | None = None,
+        auto_state: Any = None,
+        orientation_probe: dict[str, Any] | None = None,
+    ) -> list[OcrToken]:
+        _ = (bordered_grids, auto_state, orientation_probe)
+        seen_crops.append((crop_box, detect_borderless))
+        tokens: list[OcrToken] = []
+        for r_idx, row in enumerate(rows):
+            y1 = row_ys[r_idx]
+            for c_idx, cell in enumerate(row):
+                x1 = col_xs[c_idx]
+                tokens.append(
+                    OcrToken(cell, float(x1), float(y1), float(x1 + 150), float(y1 + 28), 0.98)
+                )
+        return tokens
+
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _mock_roi_ocr)
+    _mock_opened_pages(
+        monkeypatch, [PageImage(1, 0, tbl_img, 1400, 1000, "image")], estimated_ocr_pages=1
+    )
+    res_bl = extract_tables(
+        "aligned_3col_text.pdf",
+        ExtractionConfig(device="cpu", borderless_tables=True, workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert len(seen_crops) == 1
+    assert seen_crops[0][0] is not None
+    assert seen_crops[0][1] is False
+    assert res_bl.layout_pages == 1
+    assert len(res_bl.groups) == 1
+    assert res_bl.groups[0].csv_rows() == rows
+
+    # borderless_tables=False must NOT promote "text" regions and must skip OCR cleanly.
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_run_selective_page_ocr",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("OCR must not run")),
+    )
+    _mock_opened_pages(
+        monkeypatch, [PageImage(1, 0, tbl_img, 1400, 1000, "image")], estimated_ocr_pages=1
+    )
+    res_no_bl = extract_tables(
+        "aligned_3col_text_nobl.pdf",
+        ExtractionConfig(device="cpu", borderless_tables=False, workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert res_no_bl.groups == []
+    assert res_no_bl.layout_pages == 1
+
+
+def test_2col_prose_and_jagged_bullets_in_text_list_item_not_promoted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.conftest import _load_font
+
+    _forbid_network_and_onnx(monkeypatch)
+    _noop_deskew(monkeypatch)
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(predict=lambda _rgb: OrientationPrediction(0, 0, 0.95)),
+    )
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_run_selective_page_ocr",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("OCR must not run on prose/bullets")
+        ),
+    )
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_run_page_ocr",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("OCR must not run on prose/bullets")
+        ),
+    )
+
+    font = _load_font(24)
+
+    # Part A: 2-column prose block labeled "text" -> only 2 column bands -> NOT promoted.
+    prose_img = Image.new("RGB", (1400, 1000), (255, 255, 255))
+    pdraw = ImageDraw.Draw(prose_img)
+    for r in range(5):
+        y = 160 + r * 58
+        pdraw.text((100, y), "Quarterly regional operations revenue", fill=(0, 0, 0), font=font)
+        pdraw.text((740, y), "expanded across all service segments.", fill=(0, 0, 0), font=font)
+    prose_reg = LayoutRegion("text", 0.94, 80.0, 140.0, 1300.0, 480.0)
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda _rgb, **_kw: PageLayoutResult((prose_reg,), (), (), ())
+        ),
+    )
+    _mock_opened_pages(
+        monkeypatch, [PageImage(1, 0, prose_img, 1400, 1000, "image")], estimated_ocr_pages=1
+    )
+    res_prose = extract_tables(
+        "two_col_prose.pdf",
+        ExtractionConfig(device="cpu", borderless_tables=True, workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert res_prose.groups == []
+    assert res_prose.layout_pages == 1
+
+    # Part B: Jagged 3-segment bullet list labeled "list_item" -> unaligned x -> NOT promoted.
+    bullet_img = Image.new("RGB", (1400, 1000), (255, 255, 255))
+    bdraw = ImageDraw.Draw(bullet_img)
+    jagged_lines = [
+        [(100, "- Alpha"), (320, "metric check"), (640, "completed")],
+        [(100, "- Beta"), (470, "pipeline sync"), (880, "verified")],
+        [(100, "- Gamma"), (290, "backup job"), (750, "pending")],
+        [(100, "- Delta"), (520, "audit trail"), (940, "archived")],
+    ]
+    for r, segs in enumerate(jagged_lines):
+        y = 160 + r * 60
+        for x, txt in segs:
+            bdraw.text((x, y), txt, fill=(0, 0, 0), font=font)
+    bullet_reg = LayoutRegion("list_item", 0.91, 80.0, 140.0, 1180.0, 420.0)
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda _rgb, **_kw: PageLayoutResult((bullet_reg,), (), (), ())
+        ),
+    )
+    _mock_opened_pages(
+        monkeypatch, [PageImage(1, 0, bullet_img, 1400, 1000, "image")], estimated_ocr_pages=1
+    )
+    res_bullets = extract_tables(
+        "jagged_bullets.pdf",
+        ExtractionConfig(device="cpu", borderless_tables=True, workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert res_bullets.groups == []
+    assert res_bullets.layout_pages == 1

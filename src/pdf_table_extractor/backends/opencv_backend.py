@@ -1764,11 +1764,13 @@ def _region_overlap_ratio(a: LayoutRegion, b: LayoutRegion) -> float:
 
 
 def _region_has_3col_borderless_layout(gray: np.ndarray, region: LayoutRegion) -> bool:
-    """Return True if a text block holds >= 3 lines with >= 3 horizontally separated segments."""
+    """Return True if `region` holds >= 3 rows aligned across >= 3 disjoint column bands."""
     h, w = gray.shape[:2]
     rx1, ry1 = max(0, int(region.x1)), max(0, int(region.y1))
     rx2, ry2 = min(w, int(region.x2)), min(h, int(region.y2))
-    if (rx2 - rx1) < 200 or (ry2 - ry1) < 60:
+    roi_w = rx2 - rx1
+    roi_h = ry2 - ry1
+    if roi_w < 200 or roi_h < 60:
         return False
     roi = gray[ry1:ry2, rx1:rx2]
     bw = cv2.adaptiveThreshold(roi, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 15, 10)
@@ -1804,7 +1806,58 @@ def _region_has_3col_borderless_layout(gray: np.ndarray, region: LayoutRegion) -
                 break
         else:
             lines.append([bx])
-    return sum(1 for ln in lines if len(ln) >= 3) >= 3
+
+    multi_lines = [sorted(ln, key=lambda b: b[2]) for ln in lines if len(ln) >= 3]
+    if len(multi_lines) < 3:
+        return False
+
+    # Project segment X-intervals across candidate rows into disjoint vertical column bands.
+    all_segs = [(bx[2], bx[3], row_idx) for row_idx, ln in enumerate(multi_lines) for bx in ln]
+    all_segs.sort(key=lambda item: (item[0], item[1]))
+    gap_pad = max(6, int(round(roi_w * 0.005)))
+    bands: list[list[Any]] = []
+    for sx1, sx2, row_idx in all_segs:
+        if bands and sx1 <= bands[-1][1] + gap_pad:
+            bands[-1][1] = max(bands[-1][1], sx2)
+            bands[-1][2].append((sx1, sx2, row_idx))
+        else:
+            bands.append([sx1, sx2, [(sx1, sx2, row_idx)]])
+    if len(bands) < 3:
+        return False
+
+    # Keep only narrow bands with consistent left/right/center x-alignment across >= 3 rows.
+    align_tol = max(18.0, 0.02 * float(roi_w))
+    aligned_band_count = 0
+    row_band_hits: dict[int, set[int]] = {}
+    for band_idx, (bx1, bx2, segs) in enumerate(bands):
+        if (bx2 - bx1) > 0.45 * float(roi_w):
+            continue
+        by_row: dict[int, tuple[int, int]] = {}
+        for sx1, sx2, r_idx in segs:
+            if r_idx in by_row:
+                px1, px2 = by_row[r_idx]
+                by_row[r_idx] = (min(px1, sx1), max(px2, sx2))
+            else:
+                by_row[r_idx] = (sx1, sx2)
+        if len(by_row) < 3:
+            continue
+        x1s = [span[0] for span in by_row.values()]
+        x2s = [span[1] for span in by_row.values()]
+        cxs = [0.5 * (span[0] + span[1]) for span in by_row.values()]
+        edge_spread = min(
+            float(max(x1s) - min(x1s)),
+            float(max(x2s) - min(x2s)),
+            float(max(cxs) - min(cxs)),
+        )
+        if edge_spread > align_tol:
+            continue
+        aligned_band_count += 1
+        for r_idx in by_row:
+            row_band_hits.setdefault(r_idx, set()).add(band_idx)
+
+    if aligned_band_count < 3:
+        return False
+    return sum(1 for hits in row_band_hits.values() if len(hits) >= 3) >= 3
 
 
 def _find_promoted_borderless_rois(
@@ -1969,7 +2022,10 @@ class OpenCVBackend:
         )
 
     def _should_bypass_neural_layout(self) -> bool:
-        return self._has_custom_ocr_hooks() and not self._has_custom_layout_hooks()
+        has_custom_grid = detect_bordered_tables is not _DEFAULT_DETECT_BORDERED_TABLES
+        return (
+            self._has_custom_ocr_hooks() or has_custom_grid
+        ) and not self._has_custom_layout_hooks()
 
     def _get_orientation_classifier(
         self,
@@ -4332,8 +4388,11 @@ class OpenCVBackend:
         )
         if not allow_ocr and not use_native_layer:
             if preprocess:
-                work_page = preprocess_page(page, deskew=config.deskew, denoise=config.denoise)
-                self._record_processed_page(work_page)
+                if _is_blank_page_gray(_get_page_gray(page)):
+                    self._record_processed_page(page)
+                else:
+                    work_page = preprocess_page(page, deskew=config.deskew, denoise=config.denoise)
+                    self._record_processed_page(work_page)
             return [], True
 
         effective_auto = (
@@ -4574,9 +4633,6 @@ class OpenCVBackend:
             getattr(tls, "layout_pages_out", None) if tls is not None else None
         )
         use_legacy = self._should_bypass_neural_layout()
-        if not use_legacy and not self._has_custom_layout_hooks():
-            raw_gray = _get_page_gray(page)
-            use_legacy = raw_gray.size == 0 or int(raw_gray.min()) == int(raw_gray.max())
         if use_legacy:
             work_page = (
                 preprocess_page(page, deskew=config.deskew, denoise=config.denoise)
@@ -4980,6 +5036,7 @@ class OpenCVBackend:
         ]
 
 
+_DEFAULT_DETECT_BORDERED_TABLES = detect_bordered_tables
 _DEFAULT_EXTRACT_WITH_METADATA = OpenCVBackend.extract_with_metadata
 _DEFAULT_RUN_PAGE_OCR = OpenCVBackend._run_page_ocr
 _DEFAULT_RUN_SELECTIVE_PAGE_OCR = OpenCVBackend._run_selective_page_ocr
