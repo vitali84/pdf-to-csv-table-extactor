@@ -4,18 +4,20 @@
 
 ---
 
-## 1. Visual Page Element Layout Model (`docling_layout_egret_medium.onnx`)
+## 1. Visual Page Element Layout Model (`docling_layout_egret_medium.onnx` / `docling_layout_egret_medium_fp32.onnx`)
 
 - **Upstream Project:** IBM [`docling-project/docling-layout-egret-medium`](https://huggingface.co/docling-project/docling-layout-egret-medium) (part of [Docling](https://github.com/docling-project/docling))
 - **Pinned Upstream Commit:** `77ede7cc7bed96d853c58f319734803d6ea2ea5c`
 - **License:** Apache License, Version 2.0 (`Apache-2.0`)
-- **Distribution Artifact (`layout-models-v1`):** `docling_layout_egret_medium.onnx` (Conv-INT8, 40,417,849 bytes)
-- **SHA-256:** `c5a474446767e0c8a59fa25ecf590cdb2be8b03e7fc1ec94d0a8ef88810e08e2`
+- **CPU Distribution Artifact (`layout-models-v2`):** `docling_layout_egret_medium.onnx` (Conv-INT8 `reduce_range=True`, 40,417,849 bytes)
+- **CPU SHA-256:** `5aacfb776ae319125ef4c84ab65bff8b34be9cd9ec87b40e34c6f6f4bfe621c5`
+- **GPU Distribution Artifact (`layout-models-v2`):** `docling_layout_egret_medium_fp32.onnx` (FP32 for CUDA/ROCm/MIGraphX GPU EPs, 78,509,702 bytes)
+- **GPU SHA-256:** `7861634ce106bd1d80534e6f62bf15512f4077ed9639b71cbadc54292860b79b`
 - **Academic Citations:**
   - Nikolaos Livathinos, Christoph Auer, Ahmed Nassar, Rafael Teixeira de Lima, Maksym Lysak, Brown Ebouky, Cesar Berrospi, Michele Dolfi, Panagiotis Vagenas, Matteo Omenetti, Kasper Dinkla, Yusik Kim, Valery Weber, Lucas Morin, Ingmar Meijer, Viktor Kuropiatnyk, Tim Strohmeyer, A. Said Gurbuz, and Peter W. J. Staar. *"Advanced Layout Analysis Models for Docling"*, [arXiv:2509.11720](https://arxiv.org/abs/2509.11720) (2025).
   - Deep Search Team. *"Docling Technical Report"*, [arXiv:2408.09869](https://arxiv.org/abs/2408.09869) (2024).
 - **Modification Notice (Apache-2.0 Section 4(b)):**
-  > `docling_layout_egret_medium.onnx` was converted and quantized by `pdf-to-csv-table-extractor` (`scripts/export_egret_onnx.py`) from the upstream IBM `docling-project/docling-layout-egret-medium` SafeTensors weights (`DFineForObjectDetection`, commit `77ede7cc7bed96d853c58f319734803d6ea2ea5c`). The model was exported to static opset-17 ONNX (`pixel_values: float32[1, 3, 640, 640]` -> `logits: float32[1, 300, 17]`, `pred_boxes: float32[1, 300, 4]`) and quantized using static QDQ Conv-INT8 quantization (`QInt8` per-channel weights, `QUInt8` activations, MinMax calibrated on 16 representative document pages, keeping all transformer encoder/decoder attention and head `MatMul` operations in FP32). Verified at 31/31 table-count parity and 0.0112 mean IoU delta against the self-exported FP32 ONNX baseline on the 31-page parity corpus.
+  > `docling_layout_egret_medium_fp32.onnx` and `docling_layout_egret_medium.onnx` were converted and quantized by `pdf-to-csv-table-extractor` (`scripts/export_egret_onnx.py`) from the upstream IBM `docling-project/docling-layout-egret-medium` SafeTensors weights (`DFineForObjectDetection`, commit `77ede7cc7bed96d853c58f319734803d6ea2ea5c`). The model was exported to static opset-17 FP32 ONNX (`docling_layout_egret_medium_fp32.onnx`, selected automatically on GPU ONNX Runtime execution providers; `pixel_values: float32[1, 3, 640, 640]` -> `logits: float32[1, 300, 17]`, `pred_boxes: float32[1, 300, 4]`) and quantized to static QDQ Conv-INT8 (`docling_layout_egret_medium.onnx`, selected automatically on CPU; 7-bit `reduce_range=True` `QInt8` per-channel weights `[-64, 64]` for non-VNNI x86-64 AVX2/AVX-512 `VPMADDUBSW` safety, `QUInt8` activations, MinMax calibrated on 16 representative document pages, keeping all transformer encoder/decoder attention and head `MatMul` operations in FP32). Verified at 31/31 table-count parity and 0.0153 mean IoU delta against the self-exported FP32 ONNX baseline on the 31-page parity corpus.
 
 ---
 
@@ -32,9 +34,9 @@
 - **Upstream Model Card:** Baidu [`PaddlePaddle/PP-LCNet_x1_0_doc_ori_onnx`](https://huggingface.co/PaddlePaddle/PP-LCNet_x1_0_doc_ori_onnx) (part of [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR))
 - **Pinned Upstream Commit:** `7330ab7039123e46af2dc03154b9969aa412c61d`
 - **License:** Apache License, Version 2.0 (`Apache-2.0`)
-- **Distribution Artifact (`layout-models-v1`):** `pp_lcnet_doc_ori.onnx` (6,788,069 bytes)
+- **Distribution Artifact (`layout-models-v2`):** `pp_lcnet_doc_ori.onnx` (6,788,069 bytes)
 - **SHA-256:** `af9a0a4f317ff0709ce752067807f819cb15d883f8ecad89f28df1c6ee2d9c92`
-- **Modification Notice:** Unmodified mirror of upstream `inference.onnx` from commit `7330ab7039123e46af2dc03154b9969aa412c61d` hosted on the `layout-models-v1` release for single-origin reliability and SHA-256 verification.
+- **Modification Notice:** Unmodified mirror of upstream `inference.onnx` from commit `7330ab7039123e46af2dc03154b9969aa412c61d` hosted on the `layout-models-v2` release for single-origin reliability and SHA-256 verification.
 
 ---
 

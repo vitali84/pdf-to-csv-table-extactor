@@ -1000,6 +1000,31 @@ def export_fp32_onnx(fp32_path: Path) -> tuple[float, float]:
     return max_logits_diff, max_boxes_diff
 
 
+def _verify_int8_reduce_range(model_path: Path) -> None:
+    """Ensure every INT8 Conv weight tensor fits in [-64, 64] for non-VNNI VPMADDUBSW safety.
+
+    On x86-64 CPUs without VNNI (e.g., AVX2-only AMD EPYC Milan / older Intel), ONNX Runtime's
+    U8S8 `QLinearConv` kernel uses `VPMADDUBSW` (`uint8 * int8 + uint8 * int8 -> saturating int16`).
+    Restricting signed weights to 7 bits (`[-64, 64]` via `reduce_range=True`) bounds every pair sum
+    to `255 * 64 * 2 = 32,640 <= 32,767`, preventing silent 16-bit saturation on white page pixels.
+    """
+    proto = onnx.load(str(model_path))
+    int8_tensors = [
+        onnx.numpy_helper.to_array(init)
+        for init in proto.graph.initializer
+        if init.data_type == onnx.TensorProto.INT8
+    ]
+    if not int8_tensors:
+        raise RuntimeError(f"{model_path.name}: expected INT8 initializers in quantized model.")
+    global_min = min(int(arr.min()) for arr in int8_tensors)
+    global_max = max(int(arr.max()) for arr in int8_tensors)
+    if global_min < -64 or global_max > 64:
+        raise RuntimeError(
+            f"{model_path.name}: INT8 weight range [{global_min}, {global_max}] exceeds "
+            "[-64, 64] (`reduce_range=True` required for non-VNNI x86-64 VPMADDUBSW safety)."
+        )
+
+
 def quantize_conv_int8(
     fp32_path: Path,
     int8_path: Path,
@@ -1008,8 +1033,8 @@ def quantize_conv_int8(
 ) -> None:
     """Produce static QDQ Conv-INT8 ONNX calibrated on 16 representative pages."""
     print(
-        f"[3/5] Quantizing Conv ops to static QDQ INT8 "
-        f"({len(CALIBRATION_SPECS)} calibration pages; MatMul ops remain FP32)..."
+        f"[3/5] Quantizing Conv ops to static QDQ INT8 (reduce_range=True; "
+        f"{len(CALIBRATION_SPECS)} calibration pages; MatMul ops remain FP32)..."
     )
     calib_tensors = [
         preprocess_egret(load_spec_rgb(spec, ori_sess, ori_input_name))
@@ -1017,6 +1042,8 @@ def quantize_conv_int8(
     ]
     # Note: we intentionally bypass `quant_pre_process()` because ORT's pre-quant graph
     # rewrites distort HGNetV2 LearnableAffineBlock scales and degrade dense-table detection.
+    # `reduce_range=True` (7-bit signed weights [-64, 64]) is mandatory so U8S8 QLinearConv never
+    # saturates `VPMADDUBSW` (int16) on non-VNNI x86-64 AVX2/AVX-512 CPUs.
     quantize_static(
         model_input=str(fp32_path),
         model_output=str(int8_path),
@@ -1024,11 +1051,13 @@ def quantize_conv_int8(
         quant_format=QuantFormat.QDQ,
         calibrate_method=CalibrationMethod.MinMax,
         per_channel=True,
+        reduce_range=True,
         weight_type=QuantType.QInt8,
         activation_type=QuantType.QUInt8,
         op_types_to_quantize=["Conv"],
     )
     _verify_onnx_contract(int8_path)
+    _verify_int8_reduce_range(int8_path)
 
 
 def _create_cpu_session(model_path: Path, *, intra_threads: int) -> ort.InferenceSession:
@@ -1154,6 +1183,7 @@ def build_notice_text(
     *,
     winning_variant: str,
     egret_sha256: str,
+    egret_fp32_sha256: str,
     doc_ori_sha256: str,
     parity_score: int,
     mean_iou_delta: float,
@@ -1162,13 +1192,16 @@ def build_notice_text(
     if winning_variant == "INT8":
         egret_mod = (
             "Converted from IBM `docling-project/docling-layout-egret-medium` SafeTensors "
-            f"weights (commit `{EGRET_REVISION}`) to static opset-17 ONNX "
-            "(`pixel_values: [1, 3, 640, 640]` -> `logits: [1, 300, 17]`, "
-            "`pred_boxes: [1, 300, 4]`) and quantized via static QDQ Conv-INT8 "
-            "(per-channel QInt8 weights, QUInt8 activations, MinMax calibrated on 16 "
-            "representative document pages; transformer encoder/decoder/head MatMul ops "
-            f"retained in FP32). Verified at {parity_score}/31 table-count parity and "
-            f"{mean_iou_delta:.4f} mean IoU delta vs. FP32 by `scripts/export_egret_onnx.py`."
+            f"weights (commit `{EGRET_REVISION}`) to static opset-17 FP32 ONNX "
+            "(`docling_layout_egret_medium_fp32.onnx`, used on GPU CUDA/ROCm/MIGraphX EPs; "
+            "`pixel_values: [1, 3, 640, 640]` -> `logits: [1, 300, 17]`, "
+            "`pred_boxes: [1, 300, 4]`) and quantized to static QDQ Conv-INT8 "
+            "(`docling_layout_egret_medium.onnx`, used on CPU EPs; per-channel 7-bit "
+            "`reduce_range=True` QInt8 weights [-64, 64] for non-VNNI x86-64 AVX2/AVX-512 "
+            "VPMADDUBSW safety, QUInt8 activations, MinMax calibrated on 16 representative "
+            "document pages; transformer encoder/decoder/head MatMul ops retained in FP32). "
+            f"Verified at {parity_score}/31 table-count parity and {mean_iou_delta:.4f} mean "
+            "IoU delta vs. FP32 by `scripts/export_egret_onnx.py`."
         )
     else:
         egret_mod = (
@@ -1180,7 +1213,7 @@ def build_notice_text(
             "`scripts/export_egret_onnx.py`."
         )
 
-    return f"""Layout Base Models v1 — Third-Party Attribution & Modification Notices
+    return f"""Layout Base Models v2 — Third-Party Attribution & Modification Notices
 ======================================================================
 
 This release bundles Apache License 2.0 layout and document orientation ONNX
@@ -1198,8 +1231,10 @@ models redistributed for `pdf-to-csv-table-extractor`
      "Advanced Layout Analysis Models for Docling", arXiv:2509.11720 (2025),
      https://arxiv.org/abs/2509.11720
    - Docling project: https://github.com/docling-project/docling (arXiv:2408.09869)
-   - Artifact: `docling_layout_egret_medium.onnx` ({winning_variant})
-   - SHA-256: `{egret_sha256}`
+   - CPU Artifact: `docling_layout_egret_medium.onnx` ({winning_variant})
+   - CPU SHA-256: `{egret_sha256}`
+   - GPU Artifact: `docling_layout_egret_medium_fp32.onnx` (FP32)
+   - GPU SHA-256: `{egret_fp32_sha256}`
    - Modification Notice (Apache-2.0 Section 4(b)):
      {egret_mod}
 
@@ -1224,35 +1259,40 @@ def write_release_bundle(
     *,
     output_dir: Path,
     winning_model_path: Path,
+    fp32_model_path: Path,
     winning_variant: str,
     doc_ori_src: Path,
     parity_score: int,
     mean_iou_delta: float,
 ) -> dict[str, str]:
-    """Write all 5 release files and SHA256SUMS.txt into `output_dir`."""
+    """Write all 6 release files (CPU INT8, GPU FP32, doc_ori, license, notice, sums)."""
     output_dir.mkdir(parents=True, exist_ok=True)
     egret_dst = output_dir / "docling_layout_egret_medium.onnx"
+    egret_fp32_dst = output_dir / "docling_layout_egret_medium_fp32.onnx"
     ori_dst = output_dir / "pp_lcnet_doc_ori.onnx"
     license_dst = output_dir / "APACHE-2.0-LICENSE.txt"
     notice_dst = output_dir / "NOTICE.txt"
     sums_dst = output_dir / "SHA256SUMS.txt"
 
     shutil.copyfile(winning_model_path, egret_dst)
+    shutil.copyfile(fp32_model_path, egret_fp32_dst)
     shutil.copyfile(doc_ori_src, ori_dst)
     license_dst.write_text(APACHE_2_0_LICENSE, encoding="utf-8")
 
     egret_sha = sha256_file(egret_dst)
+    egret_fp32_sha = sha256_file(egret_fp32_dst)
     ori_sha = sha256_file(ori_dst)
     notice_text = build_notice_text(
         winning_variant=winning_variant,
         egret_sha256=egret_sha,
+        egret_fp32_sha256=egret_fp32_sha,
         doc_ori_sha256=ori_sha,
         parity_score=parity_score,
         mean_iou_delta=mean_iou_delta,
     )
     notice_dst.write_text(notice_text, encoding="utf-8")
 
-    artifacts = [egret_dst, ori_dst, license_dst, notice_dst]
+    artifacts = [egret_dst, egret_fp32_dst, ori_dst, license_dst, notice_dst]
     checksums: dict[str, str] = {}
     lines: list[str] = []
     for path in sorted(artifacts, key=lambda p: p.name):
@@ -1383,10 +1423,11 @@ def main(argv: list[str] | None = None) -> int:
             "as docling_layout_egret_medium.onnx"
         )
 
-        print(f"\n[5/5] Staging 5 release artifacts in {output_dir}...")
+        print(f"\n[5/5] Staging 6 release artifacts in {output_dir}...")
         checksums = write_release_bundle(
             output_dir=output_dir,
             winning_model_path=winning_path,
+            fp32_model_path=fp32_path,
             winning_variant=winning_variant,
             doc_ori_src=doc_ori_cached,
             parity_score=int8_pass if int8_gate_passed else fp32_pass,

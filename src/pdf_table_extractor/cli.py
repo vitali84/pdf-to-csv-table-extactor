@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, cast
 
 import typer
 from rich.console import Console
@@ -34,10 +34,12 @@ from pdf_table_extractor.languages import (
 )
 from pdf_table_extractor.layout import (
     LayoutModelStatus,
+    LayoutVariant,
     get_layout_dir,
     get_layout_status,
     install_layout_models,
     remove_layout_models,
+    resolve_layout_model_key,
 )
 from pdf_table_extractor.models import (
     VALID_CSV_DELIMITERS,
@@ -675,9 +677,10 @@ def doctor_command() -> None:
         f"{rich_escape(str(get_layout_dir()))} "
         f"({len(installed_layout)}/{len(layout_statuses)} model(s) cached/installed)",
     )
+    active_layout_key = resolve_layout_model_key(acc)
     info.add_row(
         "Layout ONNX Provider",
-        rich_escape(f"layout={acc.onnx_primary_provider}, ori={CPU_EP}"),
+        rich_escape(f"layout={acc.onnx_primary_provider} ({active_layout_key}), ori={CPU_EP}"),
     )
     console.print(info)
     console.print(
@@ -701,7 +704,8 @@ def doctor_command() -> None:
 
 _LAYOUT_MODEL_DISPLAY_NAMES: dict[str, str] = {
     "ori": "doc_ori",
-    "layout": "egret_medium",
+    "layout": "egret_medium [CPU INT8]",
+    "layout_fp32": "egret_medium [GPU FP32]",
 }
 
 
@@ -748,7 +752,12 @@ def _build_layout_table(
             sha_str,
         ]
         if active_provider is not None:
-            provider = CPU_EP if st.key == "ori" else active_provider
+            if st.key == "ori":
+                provider = CPU_EP
+            elif st.key == "layout_fp32":
+                provider = active_provider if active_provider != CPU_EP else "GPU EP (CUDA/ROCm)"
+            else:
+                provider = CPU_EP
             row.append(rich_escape(provider))
         row.append(rich_escape(str(st.path)))
         tbl.add_row(*row)
@@ -838,12 +847,30 @@ def layout_install_command(
             help="Re-download and re-verify cached layout ONNX models.",
         ),
     ] = False,
+    variant: Annotated[
+        str,
+        typer.Option(
+            "--variant",
+            help=(
+                "Layout model variant to install: auto (CPU INT8, plus GPU FP32 if a GPU ONNX "
+                "provider is installed), cpu (INT8), gpu (FP32), or all."
+            ),
+        ),
+    ] = "auto",
 ) -> None:
     """Download and SHA-256 verify base visual layout & orientation ONNX models."""
+    normalized_variant = variant.strip().lower()
+    if normalized_variant not in ("auto", "cpu", "gpu", "all"):
+        err_console.print(
+            f"[bold red]Invalid --variant:[/] {rich_escape(variant)} "
+            "(expected: auto, cpu, gpu, or all)."
+        )
+        raise typer.Exit(code=2)
+    eff_variant: LayoutVariant = cast(LayoutVariant, normalized_variant)
     eff_lang_dir = _resolve_ctx_lang_dir(ctx, lang_dir)
     dest_dir = get_layout_dir(eff_lang_dir)
     try:
-        paths = install_layout_models(lang_dir=eff_lang_dir, force=force)
+        paths = install_layout_models(lang_dir=eff_lang_dir, force=force, variant=eff_variant)
     except Exception as exc:
         err_console.print(f"[bold red]Failed to install layout models:[/] {rich_escape(str(exc))}")
         raise typer.Exit(code=1) from exc

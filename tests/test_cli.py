@@ -570,8 +570,10 @@ def test_cli_layout_status_install_remove(tmp_path: Path, monkeypatch: pytest.Mo
         calls.append(("status", lang_dir))
         return fake_statuses
 
-    def _fake_install(*, lang_dir: Path | str | None = None, force: bool = False) -> list[Path]:
-        calls.append(("install", (lang_dir, force)))
+    def _fake_install(
+        *, lang_dir: Path | str | None = None, force: bool = False, variant: str = "auto"
+    ) -> list[Path]:
+        calls.append(("install", (lang_dir, force, variant)))
         return [
             layout_dir / "pp_lcnet_doc_ori.onnx",
             layout_dir / "docling_layout_egret_medium.onnx",
@@ -601,11 +603,18 @@ def test_cli_layout_status_install_remove(tmp_path: Path, monkeypatch: pytest.Mo
 
     res_install = runner.invoke(
         app,
-        ["layout", "install", "--lang-dir", str(custom_lang_dir), "--force"],
+        ["layout", "install", "--lang-dir", str(custom_lang_dir), "--force", "--variant", "all"],
         env={"COLUMNS": "200"},
     )
     assert res_install.exit_code == 0, res_install.stdout
     assert "Installed" in res_install.stdout
+
+    res_bad_variant = runner.invoke(
+        app,
+        ["layout", "install", "--variant", "tpu"],
+        env={"COLUMNS": "200"},
+    )
+    assert res_bad_variant.exit_code == 2
 
     res_remove = runner.invoke(
         app,
@@ -618,7 +627,7 @@ def test_cli_layout_status_install_remove(tmp_path: Path, monkeypatch: pytest.Mo
     assert calls == [
         ("status", None),
         ("status", custom_lang_dir),
-        ("install", (custom_lang_dir, True)),
+        ("install", (custom_lang_dir, True, "all")),
         ("remove", custom_lang_dir),
     ]
 
@@ -635,8 +644,9 @@ def test_cli_layout_status_install_remove(tmp_path: Path, monkeypatch: pytest.Mo
     assert "No cached layout models" in res_remove_empty.stdout
 
     def _fake_install_fail(
-        *, lang_dir: Path | str | None = None, force: bool = False
+        *, lang_dir: Path | str | None = None, force: bool = False, variant: str = "auto"
     ) -> list[Path]:
+        _ = (lang_dir, force, variant)
         raise RuntimeError("offline")
 
     monkeypatch.setattr("pdf_table_extractor.cli.install_layout_models", _fake_install_fail)
@@ -685,6 +695,7 @@ def test_public_exports_include_layout_helpers() -> None:
     import pdf_table_extractor
     from pdf_table_extractor import (
         LayoutMode,
+        LayoutVariant,
         get_layout_status,
         install_layout_models,
         remove_layout_models,
@@ -692,6 +703,7 @@ def test_public_exports_include_layout_helpers() -> None:
 
     for name in (
         "LayoutMode",
+        "LayoutVariant",
         "get_layout_status",
         "install_layout_models",
         "remove_layout_models",
@@ -699,6 +711,7 @@ def test_public_exports_include_layout_helpers() -> None:
         assert name in pdf_table_extractor.__all__
 
     assert LayoutMode is not None
+    assert LayoutVariant is not None
     assert callable(get_layout_status)
     assert callable(install_layout_models)
     assert callable(remove_layout_models)
@@ -729,7 +742,10 @@ def test_cli_callback_lang_dir_forwarding_to_subcommands(
             )
         ]
 
-    def _fake_install(*, lang_dir: Path | str | None = None, force: bool = False) -> list[Path]:
+    def _fake_install(
+        *, lang_dir: Path | str | None = None, force: bool = False, variant: str = "auto"
+    ) -> list[Path]:
+        _ = variant
         layout_calls.append(("install", (lang_dir, force)))
         base = Path(lang_dir) if lang_dir is not None else parent_dir
         return [base / "layout" / "pp_lcnet_doc_ori.onnx"]

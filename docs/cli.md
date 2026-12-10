@@ -93,7 +93,7 @@ pdf2csv-tables doctor
 pdf2csv-tables layout
 pdf2csv-tables layout status
 pdf2csv-tables layout install
-pdf2csv-tables layout install --force --lang-dir /opt/languages
+pdf2csv-tables layout install --variant all --force --lang-dir /opt/languages
 pdf2csv-tables layout remove
 
 # List, pre-download (use --engine onnx|torch|both for ROCm PyTorch weights), add, or remove languages

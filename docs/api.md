@@ -155,13 +155,14 @@ In `"non_numeric"` mode, plain signed numbers and global currencies (`-$42.50`, 
 
 ## Installing or Managing Layout Models & Languages in Code
 
-Manage the base visual layout and document orientation ONNX models (`pp_lcnet_doc_ori.onnx` and `docling_layout_egret_medium.onnx`) programmatically (respects `PDF2CSV_LANG_DIR`, `PDF2CSV_LAYOUT_MODEL`, `PDF2CSV_ORI_MODEL`, and `PDF2CSV_OFFLINE=1`):
+Manage the base visual layout and document orientation ONNX models (`pp_lcnet_doc_ori.onnx`, CPU Conv-INT8 `docling_layout_egret_medium.onnx`, and GPU FP32 `docling_layout_egret_medium_fp32.onnx`) programmatically (respects `PDF2CSV_LANG_DIR`, `PDF2CSV_LAYOUT_MODEL`, `PDF2CSV_ORI_MODEL`, and `PDF2CSV_OFFLINE=1`):
 
 ```python
 from pathlib import Path
 from pdf_table_extractor import (
     LanguagePack,
     LayoutMode,
+    LayoutVariant,
     get_layout_status,
     install_language,
     install_layout_models,
@@ -170,7 +171,8 @@ from pdf_table_extractor import (
 )
 
 # Pre-download & SHA-256 verify layout/orientation ONNX models into <lang_dir>/layout/
-install_layout_models()
+# variant: "auto" (CPU INT8, plus GPU FP32 when a GPU ORT provider is available), "cpu", "gpu", or "all"
+install_layout_models(variant="auto")
 for status in get_layout_status():
     # status.sha256_ok is None when not installed or when override_active=True
     print(

@@ -266,11 +266,12 @@ See [CLI Usage](https://pdf-to-csv-table-extactor.readthedocs.io/en/latest/cli/)
 
 ### 6. OCR languages, layout models & offline cache
 
-OCR defaults to English (`en`). Layout models (`pp_lcnet_doc_ori.onnx`, ~6.8 MB, and `docling_layout_egret_medium.onnx`, ~40.4 MB Conv-INT8) and built-in OCR packs download on first use from pinned HTTPS releases with SHA-256 verification, or can be pre-installed for offline runs and `--lang auto`:
+OCR defaults to English (`en`). Layout models (`pp_lcnet_doc_ori.onnx`, ~6.8 MB; `docling_layout_egret_medium.onnx`, ~40.4 MB `reduce_range` Conv-INT8 auto-selected on CPU; and `docling_layout_egret_medium_fp32.onnx`, ~78.5 MB FP32 auto-selected on CUDA/ROCm/MIGraphX GPU providers) and built-in OCR packs download on first use from pinned HTTPS releases with SHA-256 verification, or can be pre-installed for offline runs and `--lang auto`:
 
 ```bash
 pdf2csv-tables layout                              # show layout & orientation ONNX cache status
-pdf2csv-tables layout install                      # pre-download & SHA-256 verify layout models
+pdf2csv-tables layout install                      # pre-download & SHA-256 verify layout models (auto: CPU INT8, + GPU FP32 if GPU EP installed)
+pdf2csv-tables layout install --variant all        # pre-download both CPU INT8 and GPU FP32 variants
 pdf2csv-tables layout remove                       # clear cached layout ONNX models
 pdf2csv-tables languages                           # list built-in, cached, custom & plugin packs
 pdf2csv-tables languages install de ru he ar ja    # pre-download for offline use / --lang auto
@@ -352,7 +353,7 @@ res.export_csvs("output/", write_manifest=True, utf8_bom=True)
 res.export_zip("output/all_tables.zip")
 ```
 
-See [Python API](https://pdf-to-csv-table-extactor.readthedocs.io/en/latest/api/) for `LayoutMode`, `install_layout_models`, `get_layout_status`, `remove_layout_models`, `VerificationError`, `normalize_european_number`, `probe_hardware`, `LanguagePack`, and resource limits.
+See [Python API](https://pdf-to-csv-table-extactor.readthedocs.io/en/latest/api/) for `LayoutMode`, `LayoutVariant`, `install_layout_models`, `get_layout_status`, `remove_layout_models`, `VerificationError`, `normalize_european_number`, `probe_hardware`, `LanguagePack`, and resource limits.
 
 ## GPU Acceleration (CUDA & ROCm)
 

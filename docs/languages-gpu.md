@@ -30,7 +30,9 @@ Pass `--lang auto` (or `ExtractionConfig(ocr_lang="auto")`) when the document la
 
 ```bash
 # Pre-download & SHA-256 verify base visual layout + orientation ONNX models
+# (--variant auto installs CPU INT8, plus GPU FP32 if a GPU ONNX provider is installed)
 pdf2csv-tables layout install
+pdf2csv-tables layout install --variant all
 pdf2csv-tables layout status
 
 # Pre-download OCR models for offline use or --lang auto
@@ -46,15 +48,15 @@ pdf2csv-tables languages add hy --model ./armenian_rec.onnx --dict ./armenian_ke
 pdf2csv-tables languages
 ```
 
-Layout models (`pp_lcnet_doc_ori.onnx` and `docling_layout_egret_medium.onnx`) cache under `<lang_dir>/layout/` (overridable via `PDF2CSV_ORI_MODEL` / `PDF2CSV_LAYOUT_MODEL`, with `PDF2CSV_OFFLINE=1` forbidding runtime downloads). Third-party packages can register language packs via the `pdf_table_extractor.languages` entry-point group.
+Layout models (`pp_lcnet_doc_ori.onnx`, CPU INT8 `docling_layout_egret_medium.onnx`, and GPU FP32 `docling_layout_egret_medium_fp32.onnx`) cache under `<lang_dir>/layout/` (overridable via `PDF2CSV_ORI_MODEL` / `PDF2CSV_LAYOUT_MODEL`, with `PDF2CSV_OFFLINE=1` forbidding runtime downloads). Third-party packages can register language packs via the `pdf_table_extractor.languages` entry-point group.
 
 ## GPU Acceleration
 
 Digital PDFs run in milliseconds on CPU via the native PDF text layer (`layout="auto"` skips layout ONNX with `0 ms` overhead on clean bordered pages). GPU acceleration matters for scanned PDFs, image folders, and `--text-source ocr`, where OCR accounts for most of runtime (~1.2×–2.0× total speedup over multi-core CPU; up to ~2.1× on the OCR stage).
 
-Layout model execution providers:
+Layout model selection & execution providers:
 - `PP-LCNet_x1_0_doc_ori` (`~1 ms`) always runs on `CPUExecutionProvider`.
-- `docling-layout-egret-medium` (Conv-INT8 ONNX) runs on `CUDAExecutionProvider` on NVIDIA CUDA, `MIGraphXExecutionProvider` on AMD MIGraphX (when installed), and `CPUExecutionProvider` on CPU and AMD ROCm PyTorch HIP setups (where RapidOCR runs on ROCm GPU).
+- `docling-layout-egret-medium` automatically selects **Conv-INT8 (`reduce_range=True`, 40.4 MB)** on `CPUExecutionProvider` (fast across x86-64 VNNI, non-VNNI AVX2, and ARM64) and **native FP32 (78.5 MB)** on `CUDAExecutionProvider` / `MIGraphXExecutionProvider` / `ROCMExecutionProvider` (avoiding GPU QDQ kernel overhead). On AMD ROCm PyTorch HIP setups without `onnxruntime-rocm`, RapidOCR runs on ROCm GPU while layout uses CPU Conv-INT8.
 
 ### NVIDIA CUDA
 

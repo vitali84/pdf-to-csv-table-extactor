@@ -31,6 +31,7 @@ from pdf_table_extractor.languages import (
     unregister_language,
 )
 from pdf_table_extractor.layout import (
+    LayoutVariant,
     get_layout_status,
     install_layout_models,
     remove_layout_models,
@@ -83,6 +84,7 @@ __all__ = [
     "LanguageSpec",
     "LanguageStatus",
     "LayoutMode",
+    "LayoutVariant",
     "NumberFormatMode",
     "OpenedInputPages",
     "PageImage",

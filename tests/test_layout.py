@@ -642,13 +642,19 @@ def test_install_status_remove_layout_models(
 
     ori_bytes = b"fake-pp-lcnet-doc-ori-onnx"
     egret_bytes = b"fake-docling-layout-egret-medium-onnx"
+    egret_fp32_bytes = b"fake-docling-layout-egret-medium-fp32-onnx"
     ori_sha = hashlib.sha256(ori_bytes).hexdigest()
     egret_sha = hashlib.sha256(egret_bytes).hexdigest()
+    egret_fp32_sha = hashlib.sha256(egret_fp32_bytes).hexdigest()
 
     monkeypatch.setitem(_LAYOUT_MODELS, "ori", replace(_LAYOUT_MODELS["ori"], sha256=ori_sha))
     monkeypatch.setitem(
         _LAYOUT_MODELS, "layout", replace(_LAYOUT_MODELS["layout"], sha256=egret_sha)
     )
+    monkeypatch.setitem(
+        _LAYOUT_MODELS, "layout_fp32", replace(_LAYOUT_MODELS["layout_fp32"], sha256=egret_fp32_sha)
+    )
+    monkeypatch.setattr("pdf_table_extractor.layout._has_gpu_ort_provider", lambda: False)
 
     http_calls: list[str] = []
 
@@ -659,13 +665,19 @@ def test_install_status_remove_layout_models(
             return _FakeHTTPResponse(ori_bytes)
         if url == _LAYOUT_MODELS["layout"].url:
             return _FakeHTTPResponse(egret_bytes)
+        if url == _LAYOUT_MODELS["layout_fp32"].url:
+            return _FakeHTTPResponse(egret_fp32_bytes)
         raise AssertionError(f"Unexpected URL requested: {url}")
 
     monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
 
     before_statuses = get_layout_status(tmp_path)
     assert all(isinstance(st, LayoutModelStatus) for st in before_statuses)
-    assert {st.key: st.installed for st in before_statuses} == {"ori": False, "layout": False}
+    assert {st.key: st.installed for st in before_statuses} == {
+        "ori": False,
+        "layout": False,
+        "layout_fp32": False,
+    }
     assert all(st.sha256_ok is None and st.size_bytes is None for st in before_statuses)
 
     installed_paths = install_layout_models(lang_dir=tmp_path)
@@ -689,13 +701,22 @@ def test_install_status_remove_layout_models(
     assert after_statuses["layout"].sha256_ok is True
     assert after_statuses["layout"].size_bytes == len(egret_bytes)
     assert after_statuses["layout"].override_active is False
+    assert after_statuses["layout_fp32"].installed is False
+
+    # Installing --variant all adds the GPU FP32 model while reusing cached ori + CPU INT8.
+    all_paths = install_layout_models(lang_dir=tmp_path, variant="all")
+    assert len(all_paths) == 3
+    assert len(http_calls) == 3
+    assert get_layout_status(tmp_path)[2].installed is True
+    assert get_layout_status(tmp_path)[2].sha256_ok is True
 
     assert remove_layout_models(lang_dir=tmp_path) is True
-    assert all(not p.exists() for p in installed_paths)
+    assert all(not p.exists() for p in all_paths)
     assert remove_layout_models(lang_dir=tmp_path) is False
     assert {st.key: st.installed for st in get_layout_status(tmp_path)} == {
         "ori": False,
         "layout": False,
+        "layout_fp32": False,
     }
 
 
@@ -2664,3 +2685,161 @@ def test_upright_low_ori_conf_borderless_fallback_extracts_table_and_vetoes_pict
         ["Bolt", "12"],
         ["Nut", "24"],
     ]
+
+
+def test_export_script_enforces_int8_reduce_range_for_non_vnni_x86_safety() -> None:
+    """Export script must keep `reduce_range=True` + weight-range check for AVX2 VPMADDUBSW."""
+    import ast
+
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "export_egret_onnx.py"
+    tree = ast.parse(script_path.read_text(encoding="utf-8"))
+    quant_fn = next(
+        (
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "quantize_conv_int8"
+        ),
+        None,
+    )
+    assert quant_fn is not None, "quantize_conv_int8 not found in scripts/export_egret_onnx.py"
+
+    quantize_calls = [
+        node
+        for node in ast.walk(quant_fn)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "quantize_static"
+    ]
+    assert len(quantize_calls) == 1
+    kw_map = {kw.arg: kw.value for kw in quantize_calls[0].keywords}
+    assert "reduce_range" in kw_map, "quantize_static must explicitly set reduce_range=True"
+    rr_val = kw_map["reduce_range"]
+    assert isinstance(rr_val, ast.Constant) and rr_val.value is True
+
+    called_names = {
+        node.func.id
+        for node in ast.walk(quant_fn)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert "_verify_int8_reduce_range" in called_names
+    assert "layout-models-v2" in _LAYOUT_MODELS["layout"].url
+    assert "layout-models-v2" in _LAYOUT_MODELS["layout_fp32"].url
+    assert "layout-models-v2" in _LAYOUT_MODELS["ori"].url
+
+
+def test_dual_layout_model_auto_selection_cpu_int8_vs_gpu_fp32(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CPU EPs auto-select reduce_range INT8; GPU ONNX EPs auto-select FP32; overrides win."""
+    from pdf_table_extractor.hardware import MIGRAPHX_EP, ROCM_EP
+    from pdf_table_extractor.layout import resolve_layout_model_key
+
+    monkeypatch.delenv("PDF2CSV_OFFLINE", raising=False)
+    monkeypatch.delenv("PDF2CSV_LAYOUT_MODEL", raising=False)
+    monkeypatch.delenv("PDF2CSV_ORI_MODEL", raising=False)
+
+    cpu_acc = ResolvedAccelerator("cpu", "cpu", 0, (CPU_EP,), CPU_EP, "cpu")
+    rocm_torch_only = ResolvedAccelerator("rocm", "rocm", 0, (CPU_EP,), CPU_EP, "cuda:0")
+    cuda_acc = ResolvedAccelerator("cuda", "cuda", 0, (CUDA_EP, CPU_EP), CUDA_EP, "cuda:0")
+    rocm_ort_acc = ResolvedAccelerator("rocm", "rocm", 0, (ROCM_EP, CPU_EP), ROCM_EP, "cuda:0")
+    migraphx_acc = ResolvedAccelerator(
+        "rocm", "rocm", 0, (MIGRAPHX_EP, CPU_EP), MIGRAPHX_EP, "cuda:0"
+    )
+
+    assert resolve_layout_model_key(None) == "layout"
+    assert resolve_layout_model_key(cpu_acc) == "layout"
+    assert resolve_layout_model_key(rocm_torch_only) == "layout"
+    assert resolve_layout_model_key(cuda_acc) == "layout_fp32"
+    assert resolve_layout_model_key(rocm_ort_acc) == "layout_fp32"
+    assert resolve_layout_model_key(migraphx_acc) == "layout_fp32"
+
+    layout_dir = tmp_path / "layout"
+    layout_dir.mkdir(parents=True)
+    int8_bytes = b"fake-int8-layout"
+    fp32_bytes = b"fake-fp32-layout"
+    ori_bytes = b"fake-ori-layout"
+    monkeypatch.setitem(
+        _LAYOUT_MODELS,
+        "ori",
+        replace(_LAYOUT_MODELS["ori"], sha256=hashlib.sha256(ori_bytes).hexdigest()),
+    )
+    monkeypatch.setitem(
+        _LAYOUT_MODELS,
+        "layout",
+        replace(_LAYOUT_MODELS["layout"], sha256=hashlib.sha256(int8_bytes).hexdigest()),
+    )
+    monkeypatch.setitem(
+        _LAYOUT_MODELS,
+        "layout_fp32",
+        replace(_LAYOUT_MODELS["layout_fp32"], sha256=hashlib.sha256(fp32_bytes).hexdigest()),
+    )
+    (layout_dir / _LAYOUT_MODELS["layout"].filename).write_bytes(int8_bytes)
+    (layout_dir / _LAYOUT_MODELS["layout_fp32"].filename).write_bytes(fp32_bytes)
+
+    loaded_models: list[tuple[str, list[Any]]] = []
+
+    class _RecordingSession:
+        def __init__(self, model_path: str, **_kwargs: Any) -> None:
+            loaded_models.append((Path(model_path).name, list(_kwargs.get("providers", []))))
+
+        def get_inputs(self) -> list[Any]:
+            return [SimpleNamespace(name="pixel_values")]
+
+    monkeypatch.setattr("onnxruntime.InferenceSession", _RecordingSession)
+
+    det_cpu = get_shared_layout_detector(cpu_acc, lang_dir=tmp_path)
+    det_rocm_torch = get_shared_layout_detector(rocm_torch_only, lang_dir=tmp_path)
+    det_cuda = get_shared_layout_detector(cuda_acc, lang_dir=tmp_path)
+
+    assert det_cpu is det_rocm_torch
+    assert det_cpu.model_path.name == "docling_layout_egret_medium.onnx"
+    assert det_cuda.model_path.name == "docling_layout_egret_medium_fp32.onnx"
+    assert loaded_models == [
+        ("docling_layout_egret_medium.onnx", [CPU_EP]),
+        ("docling_layout_egret_medium_fp32.onnx", [CUDA_EP, CPU_EP]),
+    ]
+
+    # Explicit override wins on GPU as well as CPU.
+    custom_model = tmp_path / "custom_egret.onnx"
+    custom_model.write_bytes(b"custom-onnx")
+    det_override = get_shared_layout_detector(
+        cuda_acc, lang_dir=tmp_path, override_path=custom_model
+    )
+    assert det_override.model_path == custom_model
+
+    # install_layout_models variant matrix ("auto" GPU vs CPU, "gpu", "cpu", invalid).
+    install_dir = tmp_path / "variants"
+
+    def _variant_urlopen(req: Any, **_kwargs: Any) -> _FakeHTTPResponse:
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if url == _LAYOUT_MODELS["ori"].url:
+            return _FakeHTTPResponse(ori_bytes)
+        if url == _LAYOUT_MODELS["layout"].url:
+            return _FakeHTTPResponse(int8_bytes)
+        if url == _LAYOUT_MODELS["layout_fp32"].url:
+            return _FakeHTTPResponse(fp32_bytes)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _variant_urlopen)
+    monkeypatch.setattr("pdf_table_extractor.layout._has_gpu_ort_provider", lambda: True)
+    gpu_auto = install_layout_models(lang_dir=install_dir, variant="auto")
+    assert [p.name for p in gpu_auto] == [
+        "pp_lcnet_doc_ori.onnx",
+        "docling_layout_egret_medium.onnx",
+        "docling_layout_egret_medium_fp32.onnx",
+    ]
+
+    gpu_only = install_layout_models(lang_dir=install_dir, variant="gpu")
+    assert [p.name for p in gpu_only] == [
+        "pp_lcnet_doc_ori.onnx",
+        "docling_layout_egret_medium_fp32.onnx",
+    ]
+
+    cpu_only = install_layout_models(lang_dir=install_dir, variant="cpu")
+    assert [p.name for p in cpu_only] == [
+        "pp_lcnet_doc_ori.onnx",
+        "docling_layout_egret_medium.onnx",
+    ]
+
+    with pytest.raises(ValueError, match="Unsupported layout model variant"):
+        install_layout_models(lang_dir=install_dir, variant="tpu")  # type: ignore[arg-type]

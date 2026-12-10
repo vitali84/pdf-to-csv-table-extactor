@@ -31,7 +31,10 @@ from pdf_table_extractor.hardware import (
 )
 from pdf_table_extractor.languages import get_languages_dir
 
-LayoutModelKey = Literal["ori", "layout"]
+LayoutModelKey = Literal["ori", "layout", "layout_fp32"]
+LayoutVariant = Literal["auto", "cpu", "gpu", "all"]
+_VALID_LAYOUT_VARIANTS: tuple[LayoutVariant, ...] = ("auto", "cpu", "gpu", "all")
+_GPU_ORT_EPS: tuple[str, ...] = (CUDA_EP, MIGRAPHX_EP, ROCM_EP)
 
 ORI_CONFIDENCE_THRESHOLD: float = 0.70
 _ORI_RESIZE_SHORT_SIDE = 256
@@ -87,7 +90,7 @@ _LAYOUT_MODELS: dict[LayoutModelKey, _LayoutModelSpec] = {
         filename="pp_lcnet_doc_ori.onnx",
         url=(
             "https://github.com/vitali84/pdf-to-csv-table-extactor/"
-            "releases/download/layout-models-v1/pp_lcnet_doc_ori.onnx"
+            "releases/download/layout-models-v2/pp_lcnet_doc_ori.onnx"
         ),
         sha256="af9a0a4f317ff0709ce752067807f819cb15d883f8ecad89f28df1c6ee2d9c92",
         max_bytes=16 * 1024 * 1024,
@@ -99,16 +102,61 @@ _LAYOUT_MODELS: dict[LayoutModelKey, _LayoutModelSpec] = {
         filename="docling_layout_egret_medium.onnx",
         url=(
             "https://github.com/vitali84/pdf-to-csv-table-extactor/"
-            "releases/download/layout-models-v1/docling_layout_egret_medium.onnx"
+            "releases/download/layout-models-v2/docling_layout_egret_medium.onnx"
         ),
-        sha256="c5a474446767e0c8a59fa25ecf590cdb2be8b03e7fc1ec94d0a8ef88810e08e2",
+        sha256="5aacfb776ae319125ef4c84ab65bff8b34be9cd9ec87b40e34c6f6f4bfe621c5",
         max_bytes=96 * 1024 * 1024,
         env_var="PDF2CSV_LAYOUT_MODEL",
         config_field="layout_model_path",
     ),
+    "layout_fp32": _LayoutModelSpec(
+        key="layout_fp32",
+        filename="docling_layout_egret_medium_fp32.onnx",
+        url=(
+            "https://github.com/vitali84/pdf-to-csv-table-extactor/"
+            "releases/download/layout-models-v2/docling_layout_egret_medium_fp32.onnx"
+        ),
+        sha256="7861634ce106bd1d80534e6f62bf15512f4077ed9639b71cbadc54292860b79b",
+        max_bytes=128 * 1024 * 1024,
+        env_var="PDF2CSV_LAYOUT_MODEL",
+        config_field="layout_model_path",
+    ),
 }
-_LAYOUT_MODEL_KEYS: tuple[LayoutModelKey, ...] = ("ori", "layout")
+_LAYOUT_MODEL_KEYS: tuple[LayoutModelKey, ...] = ("ori", "layout", "layout_fp32")
 _LAYOUT_DOWNLOAD_LOCK = threading.Lock()
+
+
+def resolve_layout_model_key(accelerator: ResolvedAccelerator | None) -> LayoutModelKey:
+    """Select FP32 ONNX for GPU ONNX Runtime EPs and `reduce_range=True` INT8 for CPU."""
+    if accelerator is not None and accelerator.onnx_primary_provider != CPU_EP:
+        return "layout_fp32"
+    return "layout"
+
+
+def _has_gpu_ort_provider() -> bool:
+    """Return True when the installed ONNX Runtime exposes a CUDA/ROCm/MIGraphX GPU provider."""
+    try:
+        import onnxruntime as ort
+
+        available = set(ort.get_available_providers())
+    except Exception:
+        return False
+    return any(ep in available for ep in _GPU_ORT_EPS)
+
+
+def _resolve_install_keys(variant: LayoutVariant) -> tuple[LayoutModelKey, ...]:
+    if variant == "cpu":
+        return ("ori", "layout")
+    if variant == "gpu":
+        return ("ori", "layout_fp32")
+    if variant == "all":
+        return ("ori", "layout", "layout_fp32")
+    if variant == "auto":
+        return ("ori", "layout", "layout_fp32") if _has_gpu_ort_provider() else ("ori", "layout")
+    raise ValueError(
+        f"Unsupported layout model variant: {variant!r}. "
+        f"Expected one of {', '.join(_VALID_LAYOUT_VARIANTS)}."
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,7 +223,9 @@ def _sha256_file(path: Path) -> str:
 def _get_spec(key: LayoutModelKey) -> _LayoutModelSpec:
     spec = _LAYOUT_MODELS.get(key)
     if spec is None:
-        raise ValueError(f"Unknown layout model key: {key!r}. Expected 'ori' or 'layout'.")
+        raise ValueError(
+            f"Unknown layout model key: {key!r}. Expected 'ori', 'layout', or 'layout_fp32'."
+        )
     return spec
 
 
@@ -196,9 +246,14 @@ def _resolve_target_model_path(
 
 
 def _offline_error(spec: _LayoutModelSpec, target_path: Path, *, reason: str) -> RuntimeError:
+    install_cmd = (
+        "pdf2csv-tables layout install --variant gpu"
+        if spec.key == "layout_fp32"
+        else "pdf2csv-tables layout install"
+    )
     return RuntimeError(
         f"Layout model {spec.filename!r} {reason} at {target_path} and PDF2CSV_OFFLINE is "
-        f"enabled. Run `pdf2csv-tables layout install` to cache base models locally, or set "
+        f"enabled. Run `{install_cmd}` to cache base models locally, or set "
         f"{spec.env_var} / ExtractionConfig.{spec.config_field}."
     )
 
@@ -291,7 +346,7 @@ def ensure_layout_model(
 
 
 def get_layout_status(lang_dir: Path | str | None = None) -> list[LayoutModelStatus]:
-    """Return cache, size, SHA-256 verification, and override status for both base models."""
+    """Return cache, size, SHA-256 verification, and override status for base layout models."""
     statuses: list[LayoutModelStatus] = []
     for key in _LAYOUT_MODEL_KEYS:
         spec = _LAYOUT_MODELS[key]
@@ -321,14 +376,24 @@ def install_layout_models(
     *,
     lang_dir: Path | str | None = None,
     force: bool = False,
+    variant: LayoutVariant = "auto",
 ) -> list[Path]:
-    """Download and SHA-256 verify base layout/orientation ONNX models into `<lang_dir>/layout/`."""
+    """Download and SHA-256 verify base layout/orientation ONNX models into `<lang_dir>/layout/`.
+
+    `variant`:
+      - `"auto"` (default): installs `doc_ori` + CPU INT8 (`layout`), plus GPU FP32
+        (`layout_fp32`) when a GPU ONNX Runtime provider (`CUDA`/`ROCm`/`MIGraphX`) is installed.
+      - `"cpu"`: installs `doc_ori` + CPU INT8 (`reduce_range=True`, 47.2 MB total).
+      - `"gpu"`: installs `doc_ori` + GPU FP32 (85.3 MB total).
+      - `"all"`: installs `doc_ori` + CPU INT8 + GPU FP32 (125.7 MB total).
+    """
+    keys = _resolve_install_keys(variant)
     layout_dir = get_layout_dir(lang_dir)
     installed: list[Path] = []
     downloaded = False
     with _LAYOUT_DOWNLOAD_LOCK:
         try:
-            for key in _LAYOUT_MODEL_KEYS:
+            for key in keys:
                 spec = _LAYOUT_MODELS[key]
                 target_path = layout_dir / spec.filename
                 if (
@@ -703,15 +768,16 @@ def get_shared_layout_detector(
     )
     providers = _resolve_ort_providers(accelerator)
     provider_key = _provider_cache_key(providers)
+    model_key = resolve_layout_model_key(accelerator)
     target_path, _ = _resolve_target_model_path(
-        "layout", lang_dir=lang_dir, override_path=override_path
+        model_key, lang_dir=lang_dir, override_path=override_path
     )
-    cache_key = ("layout", _path_cache_key(target_path), provider_key, eff_threads)
+    cache_key = (model_key, _path_cache_key(target_path), provider_key, eff_threads)
     cached = _SHARED_LAYOUT_CACHE.get(cache_key)
     if cached is not None:
         return cast(LayoutDetector, cached)
 
-    model_path = ensure_layout_model("layout", lang_dir=lang_dir, override_path=override_path)
+    model_path = ensure_layout_model(model_key, lang_dir=lang_dir, override_path=override_path)
     return cast(
         LayoutDetector,
         _SHARED_LAYOUT_CACHE.get_or_create(
