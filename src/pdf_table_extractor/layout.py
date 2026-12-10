@@ -289,16 +289,17 @@ def ensure_layout_model(
 
 def get_layout_status(lang_dir: Path | str | None = None) -> list[LayoutModelStatus]:
     """Return cache, size, SHA-256 verification, and override status for both base models."""
-    layout_dir = get_layout_dir(lang_dir)
     statuses: list[LayoutModelStatus] = []
     for key in _LAYOUT_MODEL_KEYS:
         spec = _LAYOUT_MODELS[key]
-        env_val = os.environ.get(spec.env_var, "").strip()
-        override_active = bool(env_val)
-        path = Path(env_val).expanduser() if override_active else layout_dir / spec.filename
+        path, override_active = _resolve_target_model_path(key, lang_dir=lang_dir)
         installed = path.is_file()
         size_bytes = path.stat().st_size if installed else None
-        sha256_ok = (_sha256_file(path) == spec.sha256.strip().lower()) if installed else None
+        sha256_ok = (
+            (_sha256_file(path) == spec.sha256.strip().lower())
+            if (installed and not override_active)
+            else None
+        )
         statuses.append(
             LayoutModelStatus(
                 key=spec.key,
@@ -322,19 +323,21 @@ def install_layout_models(
     layout_dir = get_layout_dir(lang_dir)
     installed: list[Path] = []
     with _LAYOUT_DOWNLOAD_LOCK:
-        for key in _LAYOUT_MODEL_KEYS:
-            spec = _LAYOUT_MODELS[key]
-            target_path = layout_dir / spec.filename
-            if (
-                not force
-                and target_path.is_file()
-                and _sha256_file(target_path) == spec.sha256.strip().lower()
-            ):
-                installed.append(target_path)
-                continue
-            installed.append(_download_verified_model(spec, target_path))
-        if force:
-            _SHARED_LAYOUT_CACHE.clear()
+        try:
+            for key in _LAYOUT_MODEL_KEYS:
+                spec = _LAYOUT_MODELS[key]
+                target_path = layout_dir / spec.filename
+                if (
+                    not force
+                    and target_path.is_file()
+                    and _sha256_file(target_path) == spec.sha256.strip().lower()
+                ):
+                    installed.append(target_path)
+                    continue
+                installed.append(_download_verified_model(spec, target_path))
+        finally:
+            if force:
+                _SHARED_LAYOUT_CACHE.clear()
     return installed
 
 
@@ -462,13 +465,17 @@ class OrientationClassifier:
             raise RuntimeError(
                 f"Unexpected doc_ori output shape {raw_probs.shape!r}; expected >= 4 classes."
             )
-        idx = int(np.argmax(probs[: len(_ORI_ANGLES)]))
+        probs_4 = probs[: len(_ORI_ANGLES)]
+        idx = int(np.argmax(probs_4))
+        conf = float(probs_4[idx])
+        if not bool(np.all(np.isfinite(probs_4))) or not math.isfinite(conf):
+            return OrientationPrediction(angle_deg=0, rotate_cw_to_upright=0, confidence=0.0)
         angle_deg = _ORI_ANGLES[idx]
         rotate_cw = (360 - angle_deg) % 360
         return OrientationPrediction(
             angle_deg=angle_deg,
             rotate_cw_to_upright=rotate_cw,
-            confidence=float(probs[idx]),
+            confidence=conf,
         )
 
 
@@ -539,6 +546,7 @@ class LayoutDetector:
         """Detect visual document elements in `rgb` and return post-processed `PageLayoutResult`."""
         if (
             isinstance(score_threshold, bool)
+            or not isinstance(score_threshold, (int, float))
             or not math.isfinite(score_threshold)
             or not (0.0 <= score_threshold <= 1.0)
         ):

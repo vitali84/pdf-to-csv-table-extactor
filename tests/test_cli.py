@@ -702,3 +702,113 @@ def test_public_exports_include_layout_helpers() -> None:
     assert callable(get_layout_status)
     assert callable(install_layout_models)
     assert callable(remove_layout_models)
+
+
+def test_cli_callback_lang_dir_forwarding_to_subcommands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pdf_table_extractor.layout import LayoutModelStatus
+
+    parent_dir = tmp_path / "parent_langs"
+    override_dir = tmp_path / "sub_langs"
+    layout_calls: list[tuple[str, object]] = []
+    lang_calls: list[tuple[str, object]] = []
+
+    def _fake_status(lang_dir: Path | str | None = None) -> list[LayoutModelStatus]:
+        layout_calls.append(("status", lang_dir))
+        base = Path(lang_dir) if lang_dir is not None else parent_dir
+        return [
+            LayoutModelStatus(
+                key="ori",
+                filename="pp_lcnet_doc_ori.onnx",
+                path=base / "layout" / "pp_lcnet_doc_ori.onnx",
+                installed=False,
+                size_bytes=None,
+                sha256_ok=None,
+                override_active=False,
+            )
+        ]
+
+    def _fake_install(*, lang_dir: Path | str | None = None, force: bool = False) -> list[Path]:
+        layout_calls.append(("install", (lang_dir, force)))
+        base = Path(lang_dir) if lang_dir is not None else parent_dir
+        return [base / "layout" / "pp_lcnet_doc_ori.onnx"]
+
+    def _fake_remove(*, lang_dir: Path | str | None = None) -> bool:
+        layout_calls.append(("remove", lang_dir))
+        return False
+
+    def _fake_list_langs(lang_dir: Path | str | None = None) -> list[object]:
+        lang_calls.append(("list", lang_dir))
+        return []
+
+    def _fake_remove_lang(code: str, lang_dir: Path | str | None = None) -> bool:
+        lang_calls.append(("remove", (code, lang_dir)))
+        return True
+
+    monkeypatch.setattr("pdf_table_extractor.cli.get_layout_status", _fake_status)
+    monkeypatch.setattr("pdf_table_extractor.cli.install_layout_models", _fake_install)
+    monkeypatch.setattr("pdf_table_extractor.cli.remove_layout_models", _fake_remove)
+    monkeypatch.setattr("pdf_table_extractor.cli.list_languages", _fake_list_langs)
+    monkeypatch.setattr("pdf_table_extractor.cli.remove_language", _fake_remove_lang)
+
+    assert (
+        runner.invoke(
+            app, ["layout", "--lang-dir", str(parent_dir), "status"], env={"COLUMNS": "200"}
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            app, ["layout", "--lang-dir", str(parent_dir), "install"], env={"COLUMNS": "200"}
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            app, ["layout", "--lang-dir", str(parent_dir), "remove"], env={"COLUMNS": "200"}
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            app,
+            ["layout", "--lang-dir", str(parent_dir), "status", "--lang-dir", str(override_dir)],
+            env={"COLUMNS": "200"},
+        ).exit_code
+        == 0
+    )
+    assert layout_calls == [
+        ("status", parent_dir),
+        ("install", (parent_dir, False)),
+        ("remove", parent_dir),
+        ("status", override_dir),
+    ]
+
+    assert (
+        runner.invoke(
+            app, ["languages", "--lang-dir", str(parent_dir), "list"], env={"COLUMNS": "200"}
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            app,
+            ["languages", "--lang-dir", str(parent_dir), "remove", "de"],
+            env={"COLUMNS": "200"},
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            app,
+            ["languages", "--lang-dir", str(parent_dir), "list", "--lang-dir", str(override_dir)],
+            env={"COLUMNS": "200"},
+        ).exit_code
+        == 0
+    )
+    assert lang_calls == [
+        ("list", parent_dir),
+        ("remove", ("de", parent_dir)),
+        ("list", override_dir),
+    ]

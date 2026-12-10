@@ -2155,3 +2155,206 @@ def test_oversized_layout_table_roi_preserves_bordered_grid_without_duplication(
     assert len(seen_crops) == 1
     assert len(res_with_bl.groups) == 1
     assert res_with_bl.groups[0].csv_rows() == rows
+
+
+def test_stacked_tables_caption_ownership_and_thread_budget_forwarding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two-pass caption ownership stops upper tables stealing lower tables' `above` captions,
+    and OpenCVBackend forwards ORT intra_threads uniformly to shared layout/ori caches.
+    """
+    from pdf_table_extractor.backends.opencv_backend import _attach_external_captions
+    from pdf_table_extractor.models import BoundingBox, ExtractedTable
+
+    # 1. Stacked tables: caption at y=[275..298] sits within max_vgap of BOTH Table 1's bottom
+    #    (y=260) and Table 2's top (y=320). Pass 1 must assign it to Table 2 (`above`), leaving
+    #    Table 1 untitled, while Table 3 (below-only caption) still receives its `below` caption.
+    t1 = ExtractedTable(
+        page_number=1,
+        image_index=0,
+        table_index_on_page=1,
+        rows=[["A", "B"], ["1", "2"]],
+        bbox=BoundingBox.from_pixels(100, 100, 700, 260, 800, 1000),
+    )
+    t2 = ExtractedTable(
+        page_number=1,
+        image_index=0,
+        table_index_on_page=2,
+        rows=[["C", "D"], ["3", "4"]],
+        bbox=BoundingBox.from_pixels(100, 320, 700, 480, 800, 1000),
+    )
+    t3 = ExtractedTable(
+        page_number=1,
+        image_index=0,
+        table_index_on_page=3,
+        rows=[["E", "F"], ["5", "6"]],
+        bbox=BoundingBox.from_pixels(100, 560, 700, 720, 800, 1000),
+    )
+    captions = (
+        LayoutRegion("caption", 0.91, 100.0, 275.0, 420.0, 298.0),
+        LayoutRegion("caption", 0.89, 100.0, 735.0, 420.0, 758.0),
+    )
+    tokens = (
+        OcrToken("Table", 110, 278, 160, 295, 1.0),
+        OcrToken("2:", 166, 278, 185, 295, 1.0),
+        OcrToken("Breakdown", 192, 278, 320, 295, 1.0),
+        OcrToken("Table", 110, 738, 160, 755, 1.0),
+        OcrToken("3:", 166, 738, 185, 755, 1.0),
+        OcrToken("Appendix", 192, 738, 300, 755, 1.0),
+    )
+    _attach_external_captions([t1, t2, t3], captions, tokens, 800, 1000, rtl=False)
+    assert t1.title is None
+    assert t2.title == "Table 2: Breakdown"
+    assert t3.title == "Table 3: Appendix"
+
+    # 2. Thread-budget forwarding: backend forwards intra_threads (capped at 4 for doc_ori) and
+    #    multi-worker pools share a single cached session per model in _SHARED_LAYOUT_CACHE.
+    monkeypatch.delenv("PDF2CSV_ORI_MODEL", raising=False)
+    monkeypatch.delenv("PDF2CSV_LAYOUT_MODEL", raising=False)
+    ori_bytes = b"thread-ori-bytes"
+    egret_bytes = b"thread-egret-bytes"
+    monkeypatch.setitem(
+        _LAYOUT_MODELS,
+        "ori",
+        replace(_LAYOUT_MODELS["ori"], sha256=hashlib.sha256(ori_bytes).hexdigest()),
+    )
+    monkeypatch.setitem(
+        _LAYOUT_MODELS,
+        "layout",
+        replace(_LAYOUT_MODELS["layout"], sha256=hashlib.sha256(egret_bytes).hexdigest()),
+    )
+    layout_dir = tmp_path / "layout"
+    layout_dir.mkdir(parents=True)
+    (layout_dir / _LAYOUT_MODELS["ori"].filename).write_bytes(ori_bytes)
+    (layout_dir / _LAYOUT_MODELS["layout"].filename).write_bytes(egret_bytes)
+
+    session_threads: list[tuple[str, int]] = []
+
+    class _ThreadRecordingSession:
+        def __init__(self, path: str, *, sess_options: Any = None, **_kwargs: Any) -> None:
+            session_threads.append((Path(path).name, int(sess_options.intra_op_num_threads)))
+
+        def get_inputs(self) -> list[Any]:
+            return [SimpleNamespace(name="x")]
+
+    monkeypatch.setattr("onnxruntime.InferenceSession", _ThreadRecordingSession)
+    monkeypatch.setattr(
+        "pdf_table_extractor.backends.opencv_backend._detect_available_cpus", lambda: 8
+    )
+    monkeypatch.setattr("pdf_table_extractor.layout.detect_available_cpus", lambda: 8)
+
+    acc = ResolvedAccelerator("cpu", "cpu", 0, (CPU_EP,), CPU_EP, "cpu")
+    cfg = ExtractionConfig(device="cpu", lang_dir=tmp_path)
+    owner = OpenCVBackend(ort_intra_threads=6)
+    owner._get_orientation_classifier(cfg, acc)
+    owner._get_layout_detector(cfg, acc)
+    assert session_threads == [
+        ("pp_lcnet_doc_ori.onnx", 4),
+        ("docling_layout_egret_medium.onnx", 6),
+    ]
+
+    _SHARED_LAYOUT_CACHE.clear()
+    pool_owner = OpenCVBackend()
+    workers = pool_owner._checkout_worker_backends(2)
+    try:
+        for w in workers:
+            w._get_orientation_classifier(cfg, acc)
+            w._get_layout_detector(cfg, acc)
+        assert len(_SHARED_LAYOUT_CACHE._entries) == 2
+    finally:
+        pool_owner._return_worker_backends(workers)
+
+
+def test_layout_non_finite_ori_non_numeric_threshold_override_status_and_force_cache_clear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guard non-finite doc_ori outputs, non-numeric score_threshold, override status hashing,
+    and cache clearing when `install_layout_models(force=True)` fails mid-run.
+    """
+    ori_file = tmp_path / "doc_ori.onnx"
+    ori_file.write_bytes(b"ori")
+    layout_file = tmp_path / "egret.onnx"
+    layout_file.write_bytes(b"egret")
+
+    ori_probs = np.array([[np.nan, np.nan, np.nan, np.nan]], dtype=np.float32)
+
+    class _FakeSession:
+        def __init__(self, path: str, **_kwargs: Any) -> None:
+            self._is_ori = "doc_ori" in path
+
+        def get_inputs(self) -> list[Any]:
+            return [SimpleNamespace(name="x" if self._is_ori else "pixel_values")]
+
+        def run(self, _output_names: Any, _feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            return [ori_probs]
+
+    monkeypatch.setattr("onnxruntime.InferenceSession", _FakeSession)
+
+    clf = OrientationClassifier(ori_file)
+    rgb = np.zeros((64, 64, 3), dtype=np.uint8)
+    for bad_probs in (
+        np.array([[np.nan, np.nan, np.nan, np.nan]], dtype=np.float32),
+        np.array([[0.90, np.nan, 0.05, 0.05]], dtype=np.float32),
+        np.array([[np.inf, 0.0, 0.0, 0.0]], dtype=np.float32),
+        np.array([[0.90, -np.inf, 0.05, 0.05]], dtype=np.float32),
+    ):
+        ori_probs = bad_probs
+        assert clf.predict(rgb) == OrientationPrediction(
+            angle_deg=0, rotate_cw_to_upright=0, confidence=0.0
+        )
+
+    detector = LayoutDetector(
+        layout_file, ResolvedAccelerator("cpu", "cpu", 0, (CPU_EP,), CPU_EP, "cpu")
+    )
+    for bad_thr in ("0.5", None, True, float("nan"), -0.1, 1.5):
+        with pytest.raises(ValueError, match="score_threshold"):
+            detector.detect(rgb, score_threshold=bad_thr)  # type: ignore[arg-type]
+
+    # Override handling in get_layout_status(): skips SHA-256 hashing and sets sha256_ok=None.
+    override_ori = tmp_path / "custom_ori.onnx"
+    override_ori.write_bytes(b"custom-ori-payload")
+    missing_layout = tmp_path / "missing_layout.onnx"
+    monkeypatch.setenv("PDF2CSV_ORI_MODEL", str(override_ori))
+    monkeypatch.setenv("PDF2CSV_LAYOUT_MODEL", str(missing_layout))
+    monkeypatch.setattr(
+        "pdf_table_extractor.layout._sha256_file",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("override files must not be hashed")
+        ),
+    )
+    statuses = {st.key: st for st in get_layout_status(lang_dir=tmp_path)}
+    assert statuses["ori"].override_active is True
+    assert statuses["ori"].installed is True
+    assert statuses["ori"].size_bytes == len(b"custom-ori-payload")
+    assert statuses["ori"].sha256_ok is None
+    assert statuses["layout"].override_active is True
+    assert statuses["layout"].installed is False
+    assert statuses["layout"].size_bytes is None
+    assert statuses["layout"].sha256_ok is None
+
+    # Partial failure during install_layout_models(force=True) still clears _SHARED_LAYOUT_CACHE.
+    monkeypatch.delenv("PDF2CSV_ORI_MODEL", raising=False)
+    monkeypatch.delenv("PDF2CSV_LAYOUT_MODEL", raising=False)
+    monkeypatch.delenv("PDF2CSV_OFFLINE", raising=False)
+    cache_dir = tmp_path / "cache_test"
+    (cache_dir / "layout").mkdir(parents=True)
+    cached_ori = cache_dir / "layout" / _LAYOUT_MODELS["ori"].filename
+    cached_ori.write_bytes(b"old-ori")
+    monkeypatch.setitem(
+        _LAYOUT_MODELS,
+        "ori",
+        replace(_LAYOUT_MODELS["ori"], sha256=hashlib.sha256(b"new-ori").hexdigest()),
+    )
+    _SHARED_LAYOUT_CACHE.get_or_create(("ori", "dummy"), lambda: object())
+    assert len(_SHARED_LAYOUT_CACHE._entries) == 1
+
+    def _partial_fail_urlopen(req: Any, **_kwargs: Any) -> _FakeHTTPResponse:
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if url == _LAYOUT_MODELS["ori"].url:
+            return _FakeHTTPResponse(b"new-ori")
+        raise http.client.HTTPException("simulated mid-install failure")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _partial_fail_urlopen)
+    with pytest.raises(RuntimeError, match="Failed to download"):
+        install_layout_models(lang_dir=cache_dir, force=True)
+    assert len(_SHARED_LAYOUT_CACHE._entries) == 0

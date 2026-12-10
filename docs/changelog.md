@@ -2,6 +2,12 @@
 
 Full release history: [CHANGELOG.md on GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/CHANGELOG.md).
 
+## Unreleased
+
+- Added ONNX Runtime visual page-element layout detection (`docling-layout-egret-medium` Conv-INT8, 17 DocLayNet classes) and pre-deskew document orientation classification (`PP-LCNet_x1_0_doc_ori_onnx`, `0°`/`90°`/`180°`/`270°`) with release `layout-models-v1` SHA-256 verification and `PDF2CSV_OFFLINE=1` enforcement (`layout.py`).
+- Unified layout-gated extraction (`--layout auto|always`), preserving a `0 ms` ONNX-free fast path for clean pure-digital bordered pages while routing scans, images, and borderless tables through ROI gating, `build_roi_scoped_table_grid()`, external caption-to-title association, and `ExtractionResult.layout_pages`.
+- Added `pdf2csv-tables layout [status|install|remove]`, `--layout` (`PDF2CSV_LAYOUT`), `PDF2CSV_LAYOUT_MODEL`, `PDF2CSV_ORI_MODEL`, `PDF2CSV_OFFLINE`, `doctor` layout/provider diagnostics, root exports (`LayoutMode`, `install_layout_models`, `get_layout_status`, `remove_layout_models`), `PREWARM_LAYOUT=1` Docker pre-warming, and `THIRD_PARTY_NOTICES.md`.
+
 ## 1.0.8 — 2026-12-08
 
 - Stripped thick solid dark fills before line-mask extraction so dark colored status columns keep accurate column dividers instead of merging adjacent values.

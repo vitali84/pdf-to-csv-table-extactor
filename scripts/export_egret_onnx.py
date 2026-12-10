@@ -61,7 +61,6 @@ EGRET_INPUT_SIZE = 640
 EGRET_NUM_QUERIES = 300
 EGRET_NUM_CLASSES = 17
 EGRET_TABLE_CLASS_ID = 8
-EGRET_PICTURE_CLASS_ID = 6
 EGRET_SCORE_THRESHOLD = 0.45
 EGRET_NMS_IOU_THRESHOLD = 0.65
 
@@ -797,7 +796,8 @@ def load_spec_rgb(
         finally:
             doc.close()
     else:
-        img = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+        with Image.open(path) as raw_img:
+            img = ImageOps.exif_transpose(raw_img).convert("RGB")
         if max(img.size) > MAX_IMAGE_DIM:
             scale = MAX_IMAGE_DIM / max(img.size)
             img = img.resize(
@@ -847,7 +847,8 @@ def detect_egret(sess: ort.InferenceSession, rgb: np.ndarray) -> list[DetectedBo
     h, w = rgb.shape[:2]
     chw = preprocess_egret(rgb)
     logits, pred_boxes = sess.run(None, {"pixel_values": chw})
-    probs = 1.0 / (1.0 + np.exp(-logits[0]))
+    neg_logits = np.clip(-logits[0], -88.0, 88.0)
+    probs = 1.0 / (1.0 + np.exp(neg_logits))
     class_ids = probs.argmax(axis=-1)
     scores = probs.max(axis=-1)
     raw: list[DetectedBox] = []
@@ -886,6 +887,8 @@ def match_page_ious(fp32_boxes: list[DetectedBox], int8_boxes: list[DetectedBox]
                 if sum(vals) > best_sum:
                     best_sum = sum(vals)
                     best_vals = vals
+            if n_i > n_f:
+                best_vals.extend([0.0] * (n_i - n_f))
         else:
             for perm in itertools.permutations(range(n_f), n_i):
                 vals = [0.0] * n_f
@@ -905,6 +908,8 @@ def match_page_ious(fp32_boxes: list[DetectedBox], int8_boxes: list[DetectedBox]
             continue
         best_idx = max(range(len(remaining)), key=lambda j: box_iou(bf, remaining[j]))
         matched.append(box_iou(bf, remaining.pop(best_idx)))
+    if remaining:
+        matched.extend([0.0] * len(remaining))
     return matched
 
 
@@ -1292,11 +1297,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     output_dir = args.output_dir.resolve()
-    if output_dir.is_relative_to(REPO_ROOT):
-        raise ValueError(
-            f"--output-dir ({output_dir}) must be outside the git repository ({REPO_ROOT}) "
-            "so ONNX binaries are never committed."
-        )
+    candidates_dir = args.candidates_dir.resolve() if args.candidates_dir is not None else None
+    for flag_name, target_dir in (
+        ("--output-dir", output_dir),
+        ("--candidates-dir", candidates_dir),
+    ):
+        if target_dir is not None and target_dir.is_relative_to(REPO_ROOT):
+            raise ValueError(
+                f"{flag_name} ({target_dir}) must be outside the git repository ({REPO_ROOT}) "
+                "so ONNX binaries are never committed."
+            )
 
     print("[0/5] Downloading pinned PP-LCNet_x1_0_doc_ori_onnx...")
     doc_ori_cached = Path(
@@ -1315,7 +1325,7 @@ def main(argv: list[str] | None = None) -> int:
     ori_input_name = ori_sess.get_inputs()[0].name
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        work_dir = Path(args.candidates_dir).resolve() if args.candidates_dir else Path(tmpdir)
+        work_dir = candidates_dir if candidates_dir is not None else Path(tmpdir)
         work_dir.mkdir(parents=True, exist_ok=True)
         fp32_path = work_dir / "docling_layout_egret_medium_fp32.onnx"
         int8_path = work_dir / "docling_layout_egret_medium_int8.onnx"

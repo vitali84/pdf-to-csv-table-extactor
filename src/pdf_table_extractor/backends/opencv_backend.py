@@ -1678,6 +1678,28 @@ def _looks_like_prose_sentence(text: str) -> bool:
     )
 
 
+def _extract_caption_text(
+    cap: LayoutRegion,
+    native_tokens: Sequence[OcrToken],
+    *,
+    rtl: bool,
+) -> str | None:
+    """Extract non-prose caption text inside `cap` from `native_tokens`, or `None`."""
+    cap_toks = [
+        tok
+        for tok in native_tokens
+        if (cap.x1 - 4.0) <= tok.cx <= (cap.x2 + 4.0)
+        and (cap.y1 - 4.0) <= tok.cy <= (cap.y2 + 4.0)
+        and tok.text.strip()
+    ]
+    if not cap_toks:
+        return None
+    cap_text = _join_cell_tokens(cap_toks, rtl=rtl)
+    if not cap_text or _looks_like_prose_sentence(cap_text):
+        return None
+    return cap_text
+
+
 def _attach_external_captions(
     tables: Sequence[ExtractedTable],
     captions: Sequence[LayoutRegion],
@@ -1695,6 +1717,13 @@ def _attach_external_captions(
         return
     max_vgap = max(_CAPTION_MIN_GAP_PX, _CAPTION_GAP_HEIGHT_RATIO * float(page_h))
 
+    table_candidates: list[
+        tuple[
+            ExtractedTable,
+            list[tuple[float, float, int, LayoutRegion]],
+            list[tuple[float, float, int, LayoutRegion]],
+        ]
+    ] = []
     for tbl in tables:
         if tbl.title is not None or tbl.bbox is None:
             continue
@@ -1706,35 +1735,48 @@ def _attach_external_captions(
 
         tx1, ty1, tx2, ty2 = tbl.bbox.to_pixels(page_w, page_h)
         tbl_w = max(1.0, float(tx2 - tx1))
-        above: list[tuple[float, float, LayoutRegion]] = []
-        below: list[tuple[float, float, LayoutRegion]] = []
+        above: list[tuple[float, float, int, LayoutRegion]] = []
+        below: list[tuple[float, float, int, LayoutRegion]] = []
 
-        for cap in eligible_caps:
+        for cap_idx, cap in enumerate(eligible_caps):
             x_inter = max(0.0, min(float(tx2), cap.x2) - max(float(tx1), cap.x1))
             cap_w = max(1.0, cap.x2 - cap.x1)
             if (x_inter / min(cap_w, tbl_w)) < _CAPTION_MIN_X_OVERLAP:
                 continue
             if cap.y1 < float(ty1) and -12.0 <= (float(ty1) - cap.y2) <= max_vgap:
-                above.append((max(0.0, float(ty1) - cap.y2), -cap.score, cap))
+                above.append((max(0.0, float(ty1) - cap.y2), -cap.score, cap_idx, cap))
             elif cap.y2 > float(ty2) and -12.0 <= (cap.y1 - float(ty2)) <= max_vgap:
-                below.append((max(0.0, cap.y1 - float(ty2)), -cap.score, cap))
+                below.append((max(0.0, cap.y1 - float(ty2)), -cap.score, cap_idx, cap))
 
-        above.sort(key=lambda item: (item[0], item[1]))
-        below.sort(key=lambda item: (item[0], item[1]))
-        for _dist, _neg_sc, cap in (*above, *below):
-            cap_toks = [
-                tok
-                for tok in native_tokens
-                if (cap.x1 - 4.0) <= tok.cx <= (cap.x2 + 4.0)
-                and (cap.y1 - 4.0) <= tok.cy <= (cap.y2 + 4.0)
-                and tok.text.strip()
-            ]
-            if not cap_toks:
+        above.sort(key=lambda item: (item[0], item[1], item[2]))
+        below.sort(key=lambda item: (item[0], item[1], item[2]))
+        if above or below:
+            table_candidates.append((tbl, above, below))
+
+    used_captions: set[int] = set()
+
+    def _attach_first_unused(
+        tbl: ExtractedTable,
+        candidates: Sequence[tuple[float, float, int, LayoutRegion]],
+    ) -> None:
+        for _dist, _neg_sc, cap_idx, cap in candidates:
+            if cap_idx in used_captions:
                 continue
-            cap_text = _join_cell_tokens(cap_toks, rtl=rtl)
-            if cap_text and not _looks_like_prose_sentence(cap_text):
+            cap_text = _extract_caption_text(cap, native_tokens, rtl=rtl)
+            if cap_text is not None:
                 tbl.title = cap_text
-                break
+                used_captions.add(cap_idx)
+                return
+
+    # Pass 1: attach closest eligible `above` captions across all tables first so an upper
+    # table cannot steal a lower table's `above` caption via its `below` window.
+    for tbl, above, _below in table_candidates:
+        _attach_first_unused(tbl, above)
+
+    # Pass 2: attach `below` captions only for still-untitled tables from unused captions.
+    for tbl, _above, below in table_candidates:
+        if tbl.title is None:
+            _attach_first_unused(tbl, below)
 
 
 def _filter_effective_pictures(
@@ -2058,15 +2100,6 @@ class OpenCVBackend:
             or getattr(type(self), "_get_rec_ocr", None) is not _DEFAULT_GET_REC_OCR
         )
 
-    def _has_custom_layout_hooks(self) -> bool:
-        return (
-            "_get_orientation_classifier" in self.__dict__
-            or "_get_layout_detector" in self.__dict__
-            or getattr(type(self), "_get_orientation_classifier", None)
-            is not _DEFAULT_GET_ORIENTATION_CLASSIFIER
-            or getattr(type(self), "_get_layout_detector", None) is not _DEFAULT_GET_LAYOUT_DETECTOR
-        )
-
     def _has_custom_ocr_hooks(self) -> bool:
         return (
             self._has_custom_get_ocr()
@@ -2077,22 +2110,20 @@ class OpenCVBackend:
             is not _DEFAULT_RUN_SELECTIVE_PAGE_OCR
         )
 
-    def _should_bypass_neural_layout(self) -> bool:
-        has_custom_grid = detect_bordered_tables is not _DEFAULT_DETECT_BORDERED_TABLES
-        return (
-            self._has_custom_ocr_hooks() or has_custom_grid
-        ) and not self._has_custom_layout_hooks()
-
     def _get_orientation_classifier(
         self,
         config: ExtractionConfig,
         accelerator: ResolvedAccelerator,
     ) -> OrientationClassifier:
         """Return shared `OrientationClassifier` instance (monkeypatchable test hook)."""
-        _ = accelerator
         return get_shared_orientation_classifier(
             lang_dir=config.lang_dir,
             override_path=config.ori_model_path,
+            intra_threads=(
+                min(4, eff)
+                if (eff := self._effective_ort_threads(accelerator)) is not None
+                else None
+            ),
         )
 
     def _get_layout_detector(
@@ -2105,6 +2136,7 @@ class OpenCVBackend:
             accelerator,
             lang_dir=config.lang_dir,
             override_path=config.layout_model_path,
+            intra_threads=self._effective_ort_threads(accelerator),
         )
 
     def _effective_ort_threads(self, accelerator: ResolvedAccelerator) -> int | None:
@@ -3804,88 +3836,6 @@ class OpenCVBackend:
             detect_borderless_tables(page, list(native_tokens), [])
         )
 
-    def _extract_legacy_with_context(
-        self,
-        page: PageImage,
-        config: ExtractionConfig,
-        accelerator: ResolvedAccelerator,
-        *,
-        resolved_lang: ResolvedRapidOCRLanguage | None = None,
-        is_rtl: bool | None = None,
-        auto_state: AutoLangState | None = None,
-    ) -> tuple[list[ExtractedTable], bool]:
-        """Legacy pre-layout extraction path (used when offline unit tests mock OCR hooks)."""
-        bordered_grids = detect_bordered_tables(page)
-        use_native = _page_uses_native_text(page, config)
-        if not bordered_grids and not config.borderless_tables:
-            return [], use_native
-
-        effective_auto = (
-            auto_state
-            if auto_state is not None
-            else (AutoLangState() if is_auto_language(config.ocr_lang) else None)
-        )
-        can_auto_rotate = (
-            config.auto_rotate
-            and config.text_source != "native"
-            and page.rotation_angle == 0
-            and not self._has_custom_get_ocr()
-            and "_run_page_ocr" not in self.__dict__
-            and getattr(type(self), "_run_page_ocr", None) is _DEFAULT_RUN_PAGE_OCR
-        )
-        orientation_probe: dict[str, Any] | None = {} if can_auto_rotate else None
-        tokens, used_native = self._get_page_tokens(
-            page,
-            config,
-            accelerator,
-            resolved_lang,
-            bordered_grids,
-            auto_state=effective_auto,
-            orientation_probe=orientation_probe,
-        )
-        if orientation_probe is not None:
-            rot_cw = orientation_probe.get("rotate_cw")
-            if isinstance(rot_cw, int) and rot_cw in (90, 180, 270):
-                rotated_page = self._rotate_and_deskew_page(page, rot_cw, config)
-                tables, rot_used_native = self._extract_legacy_with_context(
-                    rotated_page,
-                    config,
-                    accelerator,
-                    resolved_lang=resolved_lang,
-                    is_rtl=is_rtl,
-                    auto_state=effective_auto,
-                )
-                self._record_rotated_page(rotated_page)
-                return tables, rot_used_native
-
-        if not tokens:
-            return [], used_native
-
-        all_grids = list(bordered_grids)
-        if config.borderless_tables:
-            all_grids.extend(detect_borderless_tables(page, tokens, bordered_grids))
-
-        all_grids.sort(key=lambda g: (g.y1, g.x1))
-        min_conf = max(0.0, min(1.0, config.min_confidence / 100.0))
-        rtl_flag = self._resolve_rtl_flag(config, resolved_lang, is_rtl, effective_auto)
-
-        extracted: list[ExtractedTable] = []
-        for grid in all_grids:
-            tbl = map_tokens_to_table(
-                grid,
-                tokens,
-                page,
-                table_index=len(extracted) + 1,
-                backend_name=self.name,
-                min_confidence=min_conf,
-                implicit_rows=config.implicit_rows,
-                rtl=rtl_flag,
-                track_cell_confidences=not used_native,
-            )
-            if tbl is not None:
-                extracted.append(tbl)
-        return extracted, used_native
-
     def _extract_layout_regions_and_grids(
         self,
         work_page: PageImage,
@@ -4092,48 +4042,22 @@ class OpenCVBackend:
                 use_native_layer and _count_populated_grid_cells(grid, native_tokens) >= 2
             )
             if grid_has_native or (not allow_ocr and native_tokens):
-                g_tokens = native_tokens
-                g_used_native = True
-            elif not allow_ocr:
-                continue
-            elif not use_custom_ocr:
+                if native_tokens:
+                    _append_grid(grid, native_tokens, used_native=True)
+            elif allow_ocr:
                 key = (grid.x1, grid.y1, grid.x2, grid.y2)
                 if key not in seen_bordered_keys:
                     _queue_bordered_grid(grid)
-                continue
-            else:
-                lang_cfg = self._resolve_effective_lang(config, resolved_lang, effective_auto)
-                gx1 = max(0, grid.x1 - _TABLE_ROI_PAD_PX)
-                gy1 = max(0, grid.y1 - _TABLE_ROI_PAD_PX)
-                gx2 = min(page_w, grid.x2 + _TABLE_ROI_PAD_PX)
-                gy2 = min(page_h, grid.y2 + _TABLE_ROI_PAD_PX)
-                g_tokens = self._dispatch_selective_ocr(
-                    work_page,
-                    config,
-                    accelerator,
-                    lang_cfg,
-                    [grid],
-                    detect_borderless=False,
-                    crop_box=(gx1, gy1, gx2, gy2),
-                    auto_state=effective_auto,
-                    orientation_probe=orientation_probe,
-                    use_orientation_probe=orientation_probe is not None,
-                    ocr_page_cache=ocr_cache,
-                )
-                any_ocr_ran = True
-                g_used_native = False
-                if orientation_probe is not None:
-                    rot_cw = orientation_probe.get("rotate_cw")
-                    if isinstance(rot_cw, int) and rot_cw in (90, 180, 270):
-                        return [], True, rot_cw
-
-            if g_tokens:
-                _append_grid(grid, g_tokens, used_native=g_used_native)
 
         # Run ONE batched selective OCR pass for all unpopulated bordered grids on the page so
         # multi-table pages share one Det/Rec pass and preserve >=65% full-page adaptive scaling.
         if pending_bordered_grids:
             lang_cfg = self._resolve_effective_lang(config, resolved_lang, effective_auto)
+            crop_box = (
+                _compute_table_union_crop(pending_bordered_grids, page_w, page_h, force=True)
+                if use_custom_ocr
+                else None
+            )
             batched_tokens = self._dispatch_selective_ocr(
                 work_page,
                 config,
@@ -4141,7 +4065,7 @@ class OpenCVBackend:
                 lang_cfg,
                 pending_bordered_grids,
                 detect_borderless=False,
-                crop_box=None,
+                crop_box=crop_box,
                 auto_state=effective_auto,
                 orientation_probe=orientation_probe,
                 use_orientation_probe=orientation_probe is not None,
@@ -4695,24 +4619,6 @@ class OpenCVBackend:
         layout_pages_out: list[int] | None = (
             getattr(tls, "layout_pages_out", None) if tls is not None else None
         )
-        use_legacy = self._should_bypass_neural_layout()
-        if use_legacy:
-            work_page = (
-                preprocess_page(page, deskew=config.deskew, denoise=config.denoise)
-                if preprocess
-                else page
-            )
-            if preprocess:
-                self._record_processed_page(work_page)
-            return self._extract_legacy_with_context(
-                work_page,
-                config,
-                accelerator,
-                resolved_lang=resolved_lang,
-                is_rtl=is_rtl,
-                auto_state=auto_state,
-            )
-
         layout_used = [False]
         tables, used_native = self._extract_with_layout_flow(
             page,
@@ -5099,11 +5005,8 @@ class OpenCVBackend:
         ]
 
 
-_DEFAULT_DETECT_BORDERED_TABLES = detect_bordered_tables
 _DEFAULT_EXTRACT_WITH_METADATA = OpenCVBackend.extract_with_metadata
 _DEFAULT_RUN_PAGE_OCR = OpenCVBackend._run_page_ocr
 _DEFAULT_RUN_SELECTIVE_PAGE_OCR = OpenCVBackend._run_selective_page_ocr
 _DEFAULT_GET_OCR = OpenCVBackend._get_ocr
 _DEFAULT_GET_REC_OCR = OpenCVBackend._get_rec_ocr
-_DEFAULT_GET_ORIENTATION_CLASSIFIER = OpenCVBackend._get_orientation_classifier
-_DEFAULT_GET_LAYOUT_DETECTOR = OpenCVBackend._get_layout_detector

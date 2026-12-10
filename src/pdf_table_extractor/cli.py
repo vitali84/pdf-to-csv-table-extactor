@@ -774,6 +774,17 @@ def _render_layout_table(lang_dir: Path | None = None) -> None:
     )
 
 
+def _resolve_ctx_lang_dir(ctx: typer.Context, lang_dir: Path | None) -> Path | None:
+    """Use subcommand `--lang-dir` when set, otherwise inherit from parent group callback."""
+    if lang_dir is not None:
+        return lang_dir
+    if isinstance(ctx.obj, dict):
+        inherited = ctx.obj.get("lang_dir")
+        if isinstance(inherited, Path):
+            return inherited
+    return None
+
+
 @layout_app.callback()
 def layout_callback(
     ctx: typer.Context,
@@ -787,12 +798,15 @@ def layout_callback(
     ] = None,
 ) -> None:
     """Inspect visual layout & orientation ONNX model status (or invoke a subcommand)."""
+    ctx.ensure_object(dict)
+    ctx.obj["lang_dir"] = lang_dir
     if ctx.invoked_subcommand is None:
         _render_layout_table(lang_dir=lang_dir)
 
 
 @layout_app.command("status")
 def layout_status_command(
+    ctx: typer.Context,
     lang_dir: Annotated[
         Path | None,
         typer.Option(
@@ -803,11 +817,12 @@ def layout_status_command(
     ] = None,
 ) -> None:
     """Show cache, size, path, and SHA-256 verification status for layout ONNX models."""
-    _render_layout_table(lang_dir=lang_dir)
+    _render_layout_table(lang_dir=_resolve_ctx_lang_dir(ctx, lang_dir))
 
 
 @layout_app.command("install")
 def layout_install_command(
+    ctx: typer.Context,
     lang_dir: Annotated[
         Path | None,
         typer.Option(
@@ -825,9 +840,10 @@ def layout_install_command(
     ] = False,
 ) -> None:
     """Download and SHA-256 verify base visual layout & orientation ONNX models."""
-    dest_dir = get_layout_dir(lang_dir)
+    eff_lang_dir = _resolve_ctx_lang_dir(ctx, lang_dir)
+    dest_dir = get_layout_dir(eff_lang_dir)
     try:
-        paths = install_layout_models(lang_dir=lang_dir, force=force)
+        paths = install_layout_models(lang_dir=eff_lang_dir, force=force)
     except Exception as exc:
         err_console.print(f"[bold red]Failed to install layout models:[/] {rich_escape(str(exc))}")
         raise typer.Exit(code=1) from exc
@@ -840,6 +856,7 @@ def layout_install_command(
 
 @layout_app.command("remove")
 def layout_remove_command(
+    ctx: typer.Context,
     lang_dir: Annotated[
         Path | None,
         typer.Option(
@@ -850,9 +867,10 @@ def layout_remove_command(
     ] = None,
 ) -> None:
     """Remove cached visual layout & orientation ONNX models."""
-    dest_dir = get_layout_dir(lang_dir)
+    eff_lang_dir = _resolve_ctx_lang_dir(ctx, lang_dir)
+    dest_dir = get_layout_dir(eff_lang_dir)
     try:
-        removed = remove_layout_models(lang_dir=lang_dir)
+        removed = remove_layout_models(lang_dir=eff_lang_dir)
     except Exception as exc:
         err_console.print(f"[bold red]Failed to remove layout models:[/] {rich_escape(str(exc))}")
         raise typer.Exit(code=1) from exc
@@ -908,12 +926,15 @@ def languages_callback(
     ] = None,
 ) -> None:
     """List supported & installed RapidOCR language packs (or invoke a subcommand)."""
+    ctx.ensure_object(dict)
+    ctx.obj["lang_dir"] = lang_dir
     if ctx.invoked_subcommand is None:
         _render_languages_table(lang_dir=lang_dir)
 
 
 @languages_app.command("list")
 def languages_list_command(
+    ctx: typer.Context,
     lang_dir: Annotated[
         Path | None,
         typer.Option(
@@ -924,11 +945,12 @@ def languages_list_command(
     ] = None,
 ) -> None:
     """List all built-in, plugin, and user-installed RapidOCR language packs."""
-    _render_languages_table(lang_dir=lang_dir)
+    _render_languages_table(lang_dir=_resolve_ctx_lang_dir(ctx, lang_dir))
 
 
 @languages_app.command("install")
 def languages_install_command(
+    ctx: typer.Context,
     targets: Annotated[
         list[str],
         typer.Argument(
@@ -964,12 +986,13 @@ def languages_install_command(
             "Expected 'onnx', 'torch', or 'both'."
         )
         raise typer.Exit(code=2)
-    dest_dir = get_languages_dir(lang_dir)
+    eff_lang_dir = _resolve_ctx_lang_dir(ctx, lang_dir)
+    dest_dir = get_languages_dir(eff_lang_dir)
     for target in targets:
         try:
             paths = install_language(
                 target,
-                lang_dir=lang_dir,
+                lang_dir=eff_lang_dir,
                 engine=clean_engine,  # type: ignore[arg-type]
             )
         except Exception as exc:
@@ -986,6 +1009,7 @@ def languages_install_command(
 
 @languages_app.command("add")
 def languages_add_command(
+    ctx: typer.Context,
     code: Annotated[
         str, typer.Argument(help="Language code to register (e.g. 'hy', 'my_font', 'custom').")
     ],
@@ -1025,6 +1049,7 @@ def languages_add_command(
 ) -> None:
     """Install a custom RapidOCR language pack (ONNX recognition model + optional dict)."""
     alias_list = [a.strip() for a in aliases.split(",") if a.strip()]
+    eff_lang_dir = _resolve_ctx_lang_dir(ctx, lang_dir)
     try:
         pack = add_custom_language(
             code,
@@ -1036,7 +1061,7 @@ def languages_add_command(
             rapidocr_lang=rapidocr_lang,
             rtl=rtl,
             description=description,
-            lang_dir=lang_dir,
+            lang_dir=eff_lang_dir,
         )
     except Exception as exc:
         err_console.print(
@@ -1053,6 +1078,7 @@ def languages_add_command(
 
 @languages_app.command("remove")
 def languages_remove_command(
+    ctx: typer.Context,
     code: Annotated[str, typer.Argument(help="Language code to remove.")],
     lang_dir: Annotated[
         Path | None,
@@ -1064,8 +1090,9 @@ def languages_remove_command(
     ] = None,
 ) -> None:
     """Remove an installed custom language pack or downloaded RapidOCR model."""
+    eff_lang_dir = _resolve_ctx_lang_dir(ctx, lang_dir)
     try:
-        removed = remove_language(code, lang_dir=lang_dir)
+        removed = remove_language(code, lang_dir=eff_lang_dir)
     except Exception as exc:
         err_console.print(
             f"[bold red]Failed to remove language {rich_escape(repr(code))}:[/] "

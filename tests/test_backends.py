@@ -453,12 +453,23 @@ def test_hybrid_stamped_pdf_auto_falls_back_to_ocr_and_preserves_mixed_tables(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """P0 #1: Stamped/hybrid PDFs with native header text + raster table auto-fallback to OCR."""
+    from types import SimpleNamespace
+
     from PIL import Image
 
     from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
     from pdf_table_extractor.cv_tables import DetectedGrid, OcrToken
+    from pdf_table_extractor.layout import PageLayoutResult
     from pdf_table_extractor.models import PageImage
     from tests.conftest import render_table_page_image
+
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda *_a, **_kw: PageLayoutResult((), (), (), ())
+        ),
+    )
 
     # 1. Stamped raster table: page has vector "Page 1 of 1" header text at top, plus a
     #    bordered table rendered purely as raster pixels (0 native tokens inside the grid).
@@ -1387,6 +1398,7 @@ def test_round2_opencv_backend_flanked_native_degenerate_box_mixed_font_nan_and_
     from pdf_table_extractor.backends import opencv_backend as ob
     from pdf_table_extractor.cv_tables import DetectedGrid, OcrToken
     from pdf_table_extractor.languages import resolve_rapidocr_config
+    from pdf_table_extractor.layout import PageLayoutResult
     from pdf_table_extractor.models import PageImage
     from tests.conftest import _load_font
 
@@ -1472,6 +1484,13 @@ def test_round2_opencv_backend_flanked_native_degenerate_box_mixed_font_nan_and_
         ],
     )
     backend_flanked = ob.OpenCVBackend()
+    monkeypatch.setattr(
+        backend_flanked,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda *_a, **_kw: PageLayoutResult((), (), (), ())
+        ),
+    )
     monkeypatch.setattr(backend_flanked, "_get_ocr", lambda _c, _a, _r: fake_flanked)
     monkeypatch.setattr(
         ob, "detect_bordered_tables", lambda _p: [g_raster_top, g_native_mid, g_raster_bot]
@@ -2463,6 +2482,7 @@ def test_multi_worker_concurrency_shared_det_rec_and_ensure_full_rgb(
 
     from pdf_table_extractor.backends import opencv_backend as ob
     from pdf_table_extractor.cv_tables import DetectedGrid, OcrToken
+    from pdf_table_extractor.layout import PageLayoutResult
     from pdf_table_extractor.models import PageImage
 
     det_calls = 0
@@ -2523,6 +2543,13 @@ def test_multi_worker_concurrency_shared_det_rec_and_ensure_full_rgb(
 
     grid_200 = DetectedGrid(80, 100, 480, 300, (100, 200, 300), (80, 280, 480))
     monkeypatch.setattr(ob, "detect_bordered_tables", lambda _p: [grid_200])
+    monkeypatch.setattr(
+        ob.OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda *_a, **_kw: PageLayoutResult((), (), (), ())
+        ),
+    )
 
     def _make_ensure_rgb() -> Any:
         def _render() -> Image.Image:

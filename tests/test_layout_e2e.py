@@ -106,7 +106,7 @@ def test_hard_04_zebra_invoice_extracts_6_rows_without_bleed(
     assert tbl.schema.has_header is True
     assert tbl.schema.headers == ("Service Description", "SKU", "Qty", "Unit Price", "Line Total")
     assert len(tbl.rows) == 6
-    assert tbl.rows[0][0].startswith("Managed Kubernetes Cluster")
+    assert tbl.rows[0][0] == "Managed Kubernetes Cluster (EU-Central)"
     assert tbl.rows[-1][0] == "Automated Compliance Audit Logging"
 
     serialized_lower = f"{tbl.title or ''}\n{tbl.to_csv_string()}".lower()
@@ -259,8 +259,10 @@ def test_rotated_scans_layout_auto_exact_rotation_and_rows(
     )
     assert res.layout_pages == 1
     assert res.rotated_pages == {1: expected_deg}
-    assert any(f"Page 1: auto-rotated {expected_deg}°" in w for w in res.warnings)
+    assert len(res.warnings) == 1
+    assert f"Page 1: auto-rotated {expected_deg}°" in res.warnings[0]
     assert len(res.groups) == 1
-    assert len(res.groups[0].rows) == 4
-    assert list(res.groups[0].headers) == spec["headers"]
-    assert res.groups[0].rows == spec["rows"]
+    tbl = res.groups[0]
+    assert len(tbl.rows) == 4
+    assert list(tbl.schema.headers) == spec["headers"]
+    assert tbl.rows == spec["rows"]
