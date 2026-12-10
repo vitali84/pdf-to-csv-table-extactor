@@ -32,3 +32,6 @@ output/
 site/
 benchmarks/results.json
 *.tmp
+
+# Git worktrees
+.worktrees/
