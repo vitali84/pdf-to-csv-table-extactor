@@ -1,0 +1,121 @@
+[
+  {
+    "name": "hard_01_two_col_prose",
+    "file": "hard_01_two_col_prose.png",
+    "expected_tables": [],
+    "expected_row_counts": [],
+    "expected_headers": [],
+    "notes": "2-column academic prose, 0 tables (borderless FP trap)"
+  },
+  {
+    "name": "hard_02_gridded_bar_chart",
+    "file": "hard_02_gridded_bar_chart.png",
+    "expected_tables": [],
+    "expected_row_counts": [],
+    "expected_headers": [],
+    "notes": "Coarse 5x6 gridded bar+line chart with legend, 0 tables (bordered chart FP trap)"
+  },
+  {
+    "name": "hard_03_booktabs_financial",
+    "file": "hard_03_booktabs_financial.png",
+    "expected_tables": [
+      [
+        140,
+        270,
+        1560,
+        914
+      ]
+    ],
+    "expected_row_counts": [
+      13
+    ],
+    "expected_headers": [
+      [
+        "Line Item",
+        "FY 2026",
+        "FY 2025",
+        "FY 2024"
+      ]
+    ],
+    "notes": "Horizontal-only booktabs table with 1-col section subheaders (no vertical rules)"
+  },
+  {
+    "name": "hard_04_zebra_invoice",
+    "file": "hard_04_zebra_invoice.png",
+    "expected_tables": [
+      [
+        120,
+        480,
+        1580,
+        928
+      ]
+    ],
+    "expected_row_counts": [
+      7
+    ],
+    "expected_headers": [
+      [
+        "Service Description",
+        "SKU",
+        "Qty",
+        "Unit Price",
+        "Line Total"
+      ]
+    ],
+    "notes": "Zebra-shaded borderless invoice table + 2-col Bill-To/Payment address block"
+  },
+  {
+    "name": "hard_05_boxed_page_frame",
+    "file": "hard_05_boxed_page_frame.png",
+    "expected_tables": [
+      [
+        160,
+        400,
+        1540,
+        730
+      ]
+    ],
+    "expected_row_counts": [
+      5
+    ],
+    "expected_headers": [
+      [
+        "Grade",
+        "Min Tensile (MPa)",
+        "Yield Strength (MPa)",
+        "Elongation (%)"
+      ]
+    ],
+    "notes": "Outer decorative page frame enclosing prose + 1 bordered table"
+  },
+  {
+    "name": "hard_06_photo_and_small_kv_table",
+    "file": "hard_06_photo_and_small_kv_table.png",
+    "expected_tables": [
+      [
+        280,
+        1100,
+        1420,
+        1472
+      ]
+    ],
+    "expected_row_counts": [
+      6
+    ],
+    "expected_headers": [
+      [
+        "Specimen Property",
+        "Measured Value"
+      ]
+    ],
+    "notes": "Industrial panel photo (0 tables) + compact 2-col KV table (tests KV recall + photo rejection)"
+  },
+  {
+    "name": "hard_07_flowchart_diagram",
+    "file": "hard_07_flowchart_diagram.png",
+    "expected_tables": [],
+    "expected_row_counts": [],
+    "expected_headers": [],
+    "notes": "2x3 architecture flowchart with boxed nodes + arrows, 0 tables"
+  }
+]
