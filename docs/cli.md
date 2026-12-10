@@ -34,6 +34,7 @@ pdf2csv-tables extract page1.png page2.png --separate-images -o output/
 | `-o, --output-dir` | `./output` | Directory for CSV files and `<stem>_manifest.json` |
 | `--pages` | all | 1-indexed page ranges, e.g. `1-3,5,8-10` |
 | `--text-source` | `auto` | `auto` (native PDF text + OCR fallback), `ocr` (always RapidOCR), or `native` |
+| `--layout` | `auto` | `auto` (skip visual ONNX layout on pure-digital bordered pages) or `always` (run on all pages) |
 | `--pdf-mode` | `render` | `render` (PDFium page render) or `embedded` (extract raw scan images) |
 | `--fallback-render / --no-fallback-render` | `true` | Fall back to page rendering if `--pdf-mode embedded` encounters vector pages |
 | `--dpi` | `250` | Render DPI for PDF pages (`72–600`) |
@@ -74,15 +75,26 @@ pdf2csv-tables extract page1.png page2.png --separate-images -o output/
 
 ## Environment Variables
 
+- `PDF2CSV_LAYOUT` — default value for `--layout` (`auto` or `always`)
+- `PDF2CSV_LAYOUT_MODEL` — custom path to `docling_layout_egret_medium.onnx`
+- `PDF2CSV_ORI_MODEL` — custom path to `pp_lcnet_doc_ori.onnx`
+- `PDF2CSV_OFFLINE` — set to `1`/`true`/`yes` to forbid automatic downloads of uncached layout/orientation models
 - `PDF2CSV_LANG` — default value for `--lang`
-- `PDF2CSV_LANG_DIR` — default directory for cached and custom language packs
+- `PDF2CSV_LANG_DIR` — default directory for cached language packs and `<lang_dir>/layout/` models
 - `PDF2CSV_WORKERS` — default worker count for `--workers`
 
-## Diagnostics & Languages
+## Diagnostics, Layout Models & Languages
 
 ```bash
-# Check Python version, ONNX Runtime providers, GPU status, and installed languages
+# Check Python version, ONNX providers, GPU status, layout models & installed languages
 pdf2csv-tables doctor
+
+# Inspect, pre-download (SHA-256 verified), or remove visual layout & orientation ONNX models
+pdf2csv-tables layout
+pdf2csv-tables layout status
+pdf2csv-tables layout install
+pdf2csv-tables layout install --force
+pdf2csv-tables layout remove
 
 # List, pre-download (use --engine onnx|torch|both for ROCm PyTorch weights), add, or remove languages
 pdf2csv-tables languages

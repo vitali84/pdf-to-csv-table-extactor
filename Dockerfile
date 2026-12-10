@@ -7,6 +7,7 @@
 ARG PYTHON_VERSION=3.14
 ARG UV_VERSION=0.13.7
 ARG PREWARM_LANGS=en
+ARG PREWARM_LAYOUT=1
 
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 
@@ -16,6 +17,7 @@ FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 FROM python:${PYTHON_VERSION}-slim AS cpu
 
 ARG PREWARM_LANGS=en
+ARG PREWARM_LAYOUT=1
 COPY --from=uv /uv /usr/local/bin/uv
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -31,15 +33,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY pyproject.toml README.md LICENSE ./
+COPY pyproject.toml README.md LICENSE THIRD_PARTY_NOTICES.md ./
 COPY src ./src
 
 RUN uv pip install --no-cache .
 
-# Pre-warm RapidOCR ONNX models into a world-readable directory so containers run cleanly
-# offline AND under arbitrary non-root UIDs (`docker run -u $(id -u):$(id -g)`).
+# Pre-warm RapidOCR and layout ONNX models into a world-readable directory so containers run
+# cleanly offline AND under arbitrary non-root UIDs (`docker run -u $(id -u):$(id -g)`).
 RUN mkdir -p /opt/languages \
     && if [ -n "$PREWARM_LANGS" ]; then pdf2csv-tables languages install $PREWARM_LANGS; fi \
+    && if [ "$PREWARM_LAYOUT" = "1" ]; then pdf2csv-tables layout install; fi \
     && chmod -R a+rX /opt/languages
 
 ENTRYPOINT ["pdf2csv-tables"]
@@ -52,6 +55,7 @@ FROM nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04 AS cuda
 
 ARG PYTHON_VERSION=3.14
 ARG PREWARM_LANGS=en
+ARG PREWARM_LAYOUT=1
 COPY --from=uv /uv /usr/local/bin/uv
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -69,7 +73,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY pyproject.toml README.md LICENSE ./
+COPY pyproject.toml README.md LICENSE THIRD_PARTY_NOTICES.md ./
 COPY src ./src
 
 # Let uv provision the requested Python version into a world-readable directory so
@@ -82,6 +86,7 @@ RUN uv pip install --no-cache . \
     && uv pip install --no-cache "onnxruntime-gpu>=1.18.0" \
     && mkdir -p /opt/languages \
     && if [ -n "$PREWARM_LANGS" ]; then pdf2csv-tables languages install $PREWARM_LANGS; fi \
+    && if [ "$PREWARM_LAYOUT" = "1" ]; then pdf2csv-tables layout install; fi \
     && chmod -R a+rX /opt/python /opt/venv /opt/languages
 
 ENTRYPOINT ["pdf2csv-tables"]
@@ -94,6 +99,7 @@ FROM rocm/dev-ubuntu-24.04:7.1-complete AS rocm
 
 ARG PYTHON_VERSION=3.14
 ARG PREWARM_LANGS=en
+ARG PREWARM_LAYOUT=1
 COPY --from=uv /uv /usr/local/bin/uv
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -111,7 +117,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY pyproject.toml README.md LICENSE ./
+COPY pyproject.toml README.md LICENSE THIRD_PARTY_NOTICES.md ./
 COPY src ./src
 
 RUN uv venv --python "${PYTHON_VERSION}" /opt/venv
@@ -123,6 +129,7 @@ RUN uv pip install --no-cache . \
     && uv pip install --no-cache --index-url https://download.pytorch.org/whl/rocm7.1 torch \
     && mkdir -p /opt/languages \
     && if [ -n "$PREWARM_LANGS" ]; then pdf2csv-tables languages install --engine both $PREWARM_LANGS; fi \
+    && if [ "$PREWARM_LAYOUT" = "1" ]; then pdf2csv-tables layout install; fi \
     && chmod -R a+rX /opt/python /opt/venv /opt/languages
 
 ENTRYPOINT ["pdf2csv-tables"]

@@ -2,6 +2,13 @@
 
 Notable changes to `pdf-to-csv-table-extractor`.
 
+## [Unreleased]
+
+### Added
+- **Visual page-element layout & document orientation (`layout.py`):** Added ONNX Runtime inference for Baidu `PP-LCNet_x1_0_doc_ori_onnx` (`pp_lcnet_doc_ori.onnx`, `0°`/`90°`/`180°`/`270°` orientation classification before deskew) and Conv-INT8 quantized IBM `docling-layout-egret-medium` (`docling_layout_egret_medium.onnx`, 17 DocLayNet classes) hosted on release `layout-models-v1` with SHA-256 verification and `PDF2CSV_OFFLINE=1` enforcement.
+- **Unified layout-gated pipeline (`--layout auto|always`):** Kept pure-digital bordered pages on a `0 ms` ONNX-free fast path under `layout="auto"`, routed scans/images/borderless pages through visual layout ROI gating (rejecting 2-column prose, embedded charts/pictures, and flowcharts), added `build_roi_scoped_table_grid()` for booktabs/zebra tables inside table ROIs, associated nearby `caption` regions with table titles, and tracked `ExtractionResult.layout_pages`.
+- **CLI, Python API & Docker pre-warming:** Added `pdf2csv-tables layout [status|install|remove]`, `--layout` (`PDF2CSV_LAYOUT`), `PDF2CSV_LAYOUT_MODEL`, `PDF2CSV_ORI_MODEL`, `PDF2CSV_OFFLINE`, `doctor` layout/provider diagnostics, root exports (`LayoutMode`, `install_layout_models`, `get_layout_status`, `remove_layout_models`), `ARG PREWARM_LAYOUT=1` across `cpu`/`cuda`/`rocm` targets in `Dockerfile`, `tests/test_layout.py` in cross-platform CI, and Apache-2.0 attributions in `THIRD_PARTY_NOTICES.md` (included in PyPI/sdist license files).
+
 ## [1.0.8] - 2026-12-08
 
 ### Fixed & Improved

@@ -46,4 +46,4 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: uv sync --python ${{ matrix.python-version }} --extra dev
-      - run: uv run pytest tests/test_hardware.py tests/test_schema.py tests/test_pdf_loader.py tests/test_models_export_viz.py tests/test_preprocess.py tests/test_cv_tables.py tests/test_backends.py tests/test_languages.py -k "not live and not cli_languages"
+      - run: uv run pytest tests/test_hardware.py tests/test_schema.py tests/test_pdf_loader.py tests/test_models_export_viz.py tests/test_preprocess.py tests/test_cv_tables.py tests/test_backends.py tests/test_languages.py tests/test_layout.py -k "not live and not cli_languages"

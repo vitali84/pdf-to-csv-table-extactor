@@ -10,6 +10,10 @@ from pdf_table_extractor import ExtractionConfig, extract_tables
 
 cfg = ExtractionConfig(
     text_source="auto",  # "auto" | "ocr" | "native"
+    layout="auto",  # "auto" | "always" (LayoutMode)
+    layout_score_threshold=0.45,  # 0.1–0.95 confidence threshold for layout detections
+    layout_model_path=None,  # optional Path override for docling_layout_egret_medium.onnx
+    ori_model_path=None,  # optional Path override for pp_lcnet_doc_ori.onnx
     workers=0,  # 0 = auto CPU parallelism (page order is preserved before merging)
     pages="1-5",
     ocr_lang="auto",  # "auto" | "en" | "de" | "ru" | "he" | "ar" | ...
@@ -26,8 +30,8 @@ cfg = ExtractionConfig(
 result = extract_tables("report.pdf", cfg)
 print(
     f"Tables: {len(result)} | native={result.native_text_pages}p, "
-    f"ocr={result.ocr_pages}p, detected_lang={result.detected_ocr_lang}, "
-    f"rotated={result.rotated_pages}"
+    f"ocr={result.ocr_pages}p, layout={result.layout_pages}p, "
+    f"detected_lang={result.detected_ocr_lang}, rotated={result.rotated_pages}"
 )
 ```
 
@@ -148,11 +152,27 @@ cfg = ExtractionConfig(
 
 In `"non_numeric"` mode, plain signed numbers and global currencies (`-$42.50`, `-1.234,56 €`, `-12,500 원`, `-1 234,56 ₽`, `₹1,23,456.78`) stay unprefixed, while formulas and cell-reference lookalikes (`=SUM(...)`, `-EUR100`, `-$A$1`, `@CMD`) are prefixed with a leading apostrophe to prevent formula evaluation.
 
-## Installing or Registering Languages in Code
+## Installing or Managing Layout Models & Languages in Code
+
+Manage the base visual layout and document orientation ONNX models (`pp_lcnet_doc_ori.onnx` and `docling_layout_egret_medium.onnx`) programmatically (respects `PDF2CSV_LANG_DIR`, `PDF2CSV_LAYOUT_MODEL`, `PDF2CSV_ORI_MODEL`, and `PDF2CSV_OFFLINE=1`):
 
 ```python
 from pathlib import Path
-from pdf_table_extractor import LanguagePack, install_language, register_language
+from pdf_table_extractor import (
+    LanguagePack,
+    LayoutMode,
+    get_layout_status,
+    install_language,
+    install_layout_models,
+    register_language,
+    remove_layout_models,
+)
+
+# Pre-download & SHA-256 verify layout/orientation ONNX models into <lang_dir>/layout/
+install_layout_models()
+for status in get_layout_status():
+    print(status.key, status.filename, status.installed, status.sha256_ok, status.path)
+# remove_layout_models()  # clear cached layout models
 
 install_language("he")
 register_language(
