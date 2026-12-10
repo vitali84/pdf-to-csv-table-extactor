@@ -243,3 +243,18 @@ def test_probe_hardware_mocked_torch_and_missing_ort(monkeypatch: pytest.MonkeyP
     rep_no_ort = probe_hardware()
     assert rep_no_ort.onnxruntime_installed is False
     assert rep_no_ort.onnxruntime_providers == ()
+
+
+def test_hardware_cpu_budget_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pdf_table_extractor import hardware as hw
+
+    monkeypatch.setattr(hw.os, "cpu_count", lambda: 16)
+    if hasattr(hw.os, "sched_getaffinity"):
+        monkeypatch.setattr(hw.os, "sched_getaffinity", lambda _pid: set(range(16)))
+    monkeypatch.setattr(hw, "_read_cgroup_cpu_limit", lambda: 2)
+    assert hw.detect_available_cpus() == 2
+    assert hw.compute_ort_intra_threads(1) == 2
+
+    monkeypatch.setattr(hw, "_read_cgroup_cpu_limit", lambda: None)
+    assert hw.detect_available_cpus() == 16
+    assert hw.compute_ort_intra_threads(1) == 8

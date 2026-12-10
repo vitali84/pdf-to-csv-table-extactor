@@ -1,0 +1,686 @@
+"""ONNX Runtime layout detection (`egret-medium`) and orientation classification (`doc_ori`)."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import math
+import os
+import threading
+import urllib.error
+import urllib.request
+import uuid
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal, cast
+
+import cv2
+import numpy as np
+
+from pdf_table_extractor.hardware import (
+    CPU_EP,
+    CUDA_EP,
+    MIGRAPHX_EP,
+    ROCM_EP,
+    ResolvedAccelerator,
+    compute_ort_intra_threads,
+    detect_available_cpus,
+)
+from pdf_table_extractor.languages import get_languages_dir
+
+LayoutModelKey = Literal["ori", "layout"]
+
+ORI_CONFIDENCE_THRESHOLD: float = 0.70
+_ORI_RESIZE_SHORT_SIDE = 256
+_ORI_CROP_SIZE = 224
+_ORI_ANGLES: tuple[int, ...] = (0, 90, 180, 270)
+_IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+_IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
+_EGRET_INPUT_SIZE = 640
+_LAYOUT_NMS_IOU_THRESHOLD = 0.65
+_MAX_CACHED_LAYOUT_MODELS = 8
+_DOWNLOAD_TIMEOUT_S = 60.0
+_DOWNLOAD_CHUNK_BYTES = 1024 * 1024
+
+# 17 DocLayNet classes emitted by docling-project/docling-layout-egret-medium.
+LAYOUT_LABELS: tuple[str, ...] = (
+    "caption",
+    "footnote",
+    "formula",
+    "list_item",
+    "page_footer",
+    "page_header",
+    "picture",
+    "section_header",
+    "table",
+    "text",
+    "title",
+    "document_index",
+    "code",
+    "checkbox_selected",
+    "checkbox_unselected",
+    "form",
+    "key_value_region",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _LayoutModelSpec:
+    """Pinned release URL, SHA-256 checksum, and env override metadata for a base ONNX model."""
+
+    key: LayoutModelKey
+    filename: str
+    url: str
+    sha256: str
+    env_var: str
+    config_field: str
+
+
+_LAYOUT_MODELS: dict[LayoutModelKey, _LayoutModelSpec] = {
+    "ori": _LayoutModelSpec(
+        key="ori",
+        filename="pp_lcnet_doc_ori.onnx",
+        url=(
+            "https://github.com/vitali84/pdf-to-csv-table-extactor/"
+            "releases/download/layout-models-v1/pp_lcnet_doc_ori.onnx"
+        ),
+        sha256="af9a0a4f317ff0709ce752067807f819cb15d883f8ecad89f28df1c6ee2d9c92",
+        env_var="PDF2CSV_ORI_MODEL",
+        config_field="ori_model_path",
+    ),
+    "layout": _LayoutModelSpec(
+        key="layout",
+        filename="docling_layout_egret_medium.onnx",
+        url=(
+            "https://github.com/vitali84/pdf-to-csv-table-extactor/"
+            "releases/download/layout-models-v1/docling_layout_egret_medium.onnx"
+        ),
+        sha256="c5a474446767e0c8a59fa25ecf590cdb2be8b03e7fc1ec94d0a8ef88810e08e2",
+        env_var="PDF2CSV_LAYOUT_MODEL",
+        config_field="layout_model_path",
+    ),
+}
+_LAYOUT_MODEL_KEYS: tuple[LayoutModelKey, ...] = ("ori", "layout")
+_LAYOUT_DOWNLOAD_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True, slots=True)
+class LayoutRegion:
+    """Single detected visual page element in original page pixel coordinates."""
+
+    label: str
+    score: float
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+
+
+@dataclass(frozen=True, slots=True)
+class PageLayoutResult:
+    """Post-processed page layout detections partitioned by key element types."""
+
+    regions: tuple[LayoutRegion, ...]
+    tables: tuple[LayoutRegion, ...]
+    pictures: tuple[LayoutRegion, ...]
+    captions: tuple[LayoutRegion, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class OrientationPrediction:
+    """Predicted document orientation and clockwise rotation needed to make the page upright."""
+
+    angle_deg: int
+    rotate_cw_to_upright: int
+    confidence: float
+
+
+@dataclass(frozen=True, slots=True)
+class LayoutModelStatus:
+    """Cache and SHA-256 verification status for one base layout/orientation ONNX model."""
+
+    key: str
+    filename: str
+    path: Path
+    installed: bool
+    size_bytes: int | None
+    sha256_ok: bool | None
+    override_active: bool
+
+
+def get_layout_dir(lang_dir: Path | str | None = None) -> Path:
+    """Return the cache directory storing base visual layout and orientation ONNX models."""
+    return get_languages_dir(lang_dir) / "layout"
+
+
+def _is_offline_mode() -> bool:
+    return os.environ.get("PDF2CSV_OFFLINE", "").strip().lower() in ("1", "true", "yes")
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(_DOWNLOAD_CHUNK_BYTES):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _get_spec(key: LayoutModelKey) -> _LayoutModelSpec:
+    spec = _LAYOUT_MODELS.get(key)
+    if spec is None:
+        raise ValueError(f"Unknown layout model key: {key!r}. Expected 'ori' or 'layout'.")
+    return spec
+
+
+def _resolve_target_model_path(
+    key: LayoutModelKey,
+    *,
+    lang_dir: Path | str | None = None,
+    override_path: Path | str | None = None,
+) -> tuple[Path, bool]:
+    """Return `(resolved_path, is_override)` honoring `override_path > env_var > cache_dir`."""
+    spec = _get_spec(key)
+    if override_path is not None:
+        return Path(override_path).expanduser(), True
+    env_val = os.environ.get(spec.env_var, "").strip()
+    if env_val:
+        return Path(env_val).expanduser(), True
+    return get_layout_dir(lang_dir) / spec.filename, False
+
+
+def _offline_error(spec: _LayoutModelSpec, target_path: Path, *, reason: str) -> RuntimeError:
+    return RuntimeError(
+        f"Layout model {spec.filename!r} {reason} at {target_path} and PDF2CSV_OFFLINE is "
+        f"enabled. Run `pdf2csv-tables layout install` to cache base models locally, or set "
+        f"{spec.env_var} / ExtractionConfig.{spec.config_field}."
+    )
+
+
+def _download_verified_model(spec: _LayoutModelSpec, final_path: Path) -> Path:
+    """Download `spec.url` into a `.part` temp file, verify SHA-256, and atomically replace."""
+    if _is_offline_mode():
+        raise _offline_error(spec, final_path, reason="is not cached")
+    if not spec.url.startswith("https://"):
+        raise RuntimeError(f"Refusing non-HTTPS download URL for {spec.filename}: {spec.url!r}")
+
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    part_path = final_path.with_name(f".{final_path.name}.{uuid.uuid4().hex}.part")
+    expected = spec.sha256.strip().lower()
+    req = urllib.request.Request(
+        spec.url,
+        headers={"User-Agent": "pdf-to-csv-table-extractor"},
+    )
+    digest = hashlib.sha256()
+    try:
+        with (
+            urllib.request.urlopen(req, timeout=_DOWNLOAD_TIMEOUT_S) as resp,
+            part_path.open("wb") as fh,
+        ):
+            while chunk := resp.read(_DOWNLOAD_CHUNK_BYTES):
+                digest.update(chunk)
+                fh.write(chunk)
+        actual = digest.hexdigest()
+        if actual != expected:
+            raise RuntimeError(
+                f"SHA-256 mismatch for {spec.filename}: expected {expected}, got {actual}. "
+                "Re-run `pdf2csv-tables layout install --force` or verify your network/proxy."
+            )
+        os.replace(part_path, final_path)
+        return final_path
+    except RuntimeError:
+        raise
+    except (OSError, urllib.error.URLError) as exc:
+        raise RuntimeError(
+            f"Failed to download {spec.filename} from {spec.url}: {exc}. "
+            f"Run `pdf2csv-tables layout install` or set {spec.env_var} / "
+            f"ExtractionConfig.{spec.config_field}."
+        ) from exc
+    finally:
+        if part_path.exists():
+            with contextlib.suppress(OSError):
+                part_path.unlink()
+
+
+def ensure_layout_model(
+    key: LayoutModelKey,
+    *,
+    lang_dir: Path | str | None = None,
+    override_path: Path | str | None = None,
+) -> Path:
+    """Return path to a ready-to-load layout ONNX model, downloading & verifying if uncached."""
+    spec = _get_spec(key)
+    target_path, is_override = _resolve_target_model_path(
+        key, lang_dir=lang_dir, override_path=override_path
+    )
+    if is_override:
+        if not target_path.is_file():
+            raise FileNotFoundError(
+                f"Configured {spec.config_field} / {spec.env_var} model not found: {target_path}"
+            )
+        return target_path
+
+    expected = spec.sha256.strip().lower()
+    with _LAYOUT_DOWNLOAD_LOCK:
+        if target_path.is_file():
+            if _sha256_file(target_path) == expected:
+                return target_path
+            if _is_offline_mode():
+                raise _offline_error(spec, target_path, reason="failed SHA-256 verification")
+        elif _is_offline_mode():
+            raise _offline_error(spec, target_path, reason="is not cached")
+
+        return _download_verified_model(spec, target_path)
+
+
+def get_layout_status(lang_dir: Path | str | None = None) -> list[LayoutModelStatus]:
+    """Return cache, size, SHA-256 verification, and override status for both base models."""
+    layout_dir = get_layout_dir(lang_dir)
+    statuses: list[LayoutModelStatus] = []
+    for key in _LAYOUT_MODEL_KEYS:
+        spec = _LAYOUT_MODELS[key]
+        env_val = os.environ.get(spec.env_var, "").strip()
+        override_active = bool(env_val)
+        path = Path(env_val).expanduser() if override_active else layout_dir / spec.filename
+        installed = path.is_file()
+        size_bytes = path.stat().st_size if installed else None
+        sha256_ok = (_sha256_file(path) == spec.sha256.strip().lower()) if installed else None
+        statuses.append(
+            LayoutModelStatus(
+                key=spec.key,
+                filename=spec.filename,
+                path=path,
+                installed=installed,
+                size_bytes=size_bytes,
+                sha256_ok=sha256_ok,
+                override_active=override_active,
+            )
+        )
+    return statuses
+
+
+def install_layout_models(
+    *,
+    lang_dir: Path | str | None = None,
+    force: bool = False,
+) -> list[Path]:
+    """Download and SHA-256 verify base layout/orientation ONNX models into `<lang_dir>/layout/`."""
+    layout_dir = get_layout_dir(lang_dir)
+    installed: list[Path] = []
+    with _LAYOUT_DOWNLOAD_LOCK:
+        if force:
+            _SHARED_LAYOUT_CACHE.clear()
+        for key in _LAYOUT_MODEL_KEYS:
+            spec = _LAYOUT_MODELS[key]
+            target_path = layout_dir / spec.filename
+            if (
+                not force
+                and target_path.is_file()
+                and _sha256_file(target_path) == spec.sha256.strip().lower()
+            ):
+                installed.append(target_path)
+                continue
+            installed.append(_download_verified_model(spec, target_path))
+    return installed
+
+
+def remove_layout_models(*, lang_dir: Path | str | None = None) -> bool:
+    """Remove cached layout and orientation ONNX models from `<lang_dir>/layout/`."""
+    layout_dir = get_layout_dir(lang_dir)
+    removed = False
+    with _LAYOUT_DOWNLOAD_LOCK:
+        _SHARED_LAYOUT_CACHE.clear()
+        for key in _LAYOUT_MODEL_KEYS:
+            model_file = layout_dir / _LAYOUT_MODELS[key].filename
+            if model_file.is_file():
+                model_file.unlink()
+                removed = True
+        if layout_dir.is_dir():
+            for part_file in layout_dir.glob("*.part"):
+                with contextlib.suppress(OSError):
+                    part_file.unlink()
+            with contextlib.suppress(OSError):
+                if not any(layout_dir.iterdir()):
+                    layout_dir.rmdir()
+    return removed
+
+
+def _normalize_rgb_image(rgb: np.ndarray) -> np.ndarray:
+    """Validate and coerce an image array to non-empty 3-channel `(H, W, 3)` RGB."""
+    arr = np.asarray(rgb)
+    if arr.size == 0 or arr.ndim < 2 or arr.shape[0] <= 0 or arr.shape[1] <= 0:
+        raise ValueError("Input image must be a non-empty 2D or 3D array.")
+    if arr.ndim == 2:
+        return cv2.cvtColor(arr, cv2.COLOR_GRAY2RGB)
+    if arr.ndim == 3 and arr.shape[2] == 3:
+        return arr
+    if arr.ndim == 3 and arr.shape[2] == 4:
+        return arr[:, :, :3]
+    if arr.ndim == 3 and arr.shape[2] == 1:
+        return cv2.cvtColor(arr[:, :, 0], cv2.COLOR_GRAY2RGB)
+    raise ValueError(f"Expected (H, W, 3) RGB image, got shape {arr.shape!r}.")
+
+
+def _resolve_ort_providers(accelerator: ResolvedAccelerator) -> list[Any]:
+    providers: list[Any] = []
+    for ep in accelerator.onnx_providers:
+        if ep in (CUDA_EP, MIGRAPHX_EP, ROCM_EP) and accelerator.gpu_id > 0:
+            providers.append((ep, {"device_id": accelerator.gpu_id}))
+        else:
+            providers.append(ep)
+    return providers or [CPU_EP]
+
+
+def _provider_cache_key(providers: list[Any]) -> tuple[Any, ...]:
+    key_parts: list[Any] = []
+    for entry in providers:
+        if isinstance(entry, tuple):
+            ep_name, opts = entry
+            key_parts.append((ep_name, tuple(sorted(opts.items()))))
+        else:
+            key_parts.append(entry)
+    return tuple(key_parts)
+
+
+def _path_cache_key(path: Path) -> str:
+    try:
+        return str(path.resolve())
+    except OSError:
+        return str(path)
+
+
+class OrientationClassifier:
+    """4-way document orientation classifier (`0/90/180/270` deg) on CPU ONNX Runtime."""
+
+    def __init__(
+        self,
+        model_path: Path | str,
+        *,
+        intra_threads: int | None = None,
+    ) -> None:
+        import onnxruntime as ort
+
+        self.model_path = Path(model_path)
+        eff_threads = (
+            max(1, int(intra_threads))
+            if intra_threads is not None
+            else min(4, max(1, detect_available_cpus()))
+        )
+        sess_opts = ort.SessionOptions()
+        sess_opts.intra_op_num_threads = eff_threads
+        sess_opts.inter_op_num_threads = 1
+        sess_opts.enable_cpu_mem_arena = False
+        sess_opts.log_severity_level = 3
+
+        self._session = ort.InferenceSession(
+            str(self.model_path),
+            sess_options=sess_opts,
+            providers=[CPU_EP],
+        )
+        inputs = self._session.get_inputs()
+        self._input_name = inputs[0].name if inputs else "x"
+
+    def predict(self, rgb: np.ndarray) -> OrientationPrediction:
+        """Predict page orientation `(angle_deg, rotate_cw_to_upright, confidence)`."""
+        rgb_arr = _normalize_rgb_image(rgb)
+        h, w = rgb_arr.shape[:2]
+        if w < h:
+            new_w = _ORI_RESIZE_SHORT_SIDE
+            new_h = max(_ORI_CROP_SIZE, int(round(h * float(_ORI_RESIZE_SHORT_SIDE) / float(w))))
+        else:
+            new_h = _ORI_RESIZE_SHORT_SIDE
+            new_w = max(_ORI_CROP_SIZE, int(round(w * float(_ORI_RESIZE_SHORT_SIDE) / float(h))))
+
+        resized = cv2.resize(rgb_arr, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+        left = (new_w - _ORI_CROP_SIZE) // 2
+        top = (new_h - _ORI_CROP_SIZE) // 2
+        crop = resized[top : top + _ORI_CROP_SIZE, left : left + _ORI_CROP_SIZE]
+
+        normed = (crop.astype(np.float32) / np.float32(255.0) - _IMAGENET_MEAN) / _IMAGENET_STD
+        chw = np.ascontiguousarray(normed.transpose(2, 0, 1)[None], dtype=np.float32)
+
+        raw_probs = np.asarray(
+            self._session.run(None, {self._input_name: chw})[0], dtype=np.float32
+        )
+        probs = raw_probs[0] if raw_probs.ndim >= 2 else raw_probs
+        probs = probs.reshape(-1)
+        if probs.size < len(_ORI_ANGLES):
+            raise RuntimeError(
+                f"Unexpected doc_ori output shape {raw_probs.shape!r}; expected >= 4 classes."
+            )
+        idx = int(np.argmax(probs[: len(_ORI_ANGLES)]))
+        angle_deg = _ORI_ANGLES[idx]
+        rotate_cw = (360 - angle_deg) % 360
+        return OrientationPrediction(
+            angle_deg=angle_deg,
+            rotate_cw_to_upright=rotate_cw,
+            confidence=float(probs[idx]),
+        )
+
+
+def _region_iou(a: LayoutRegion, b: LayoutRegion) -> float:
+    ix1 = max(a.x1, b.x1)
+    iy1 = max(a.y1, b.y1)
+    ix2 = min(a.x2, b.x2)
+    iy2 = min(a.y2, b.y2)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, a.x2 - a.x1) * max(0.0, a.y2 - a.y1)
+    area_b = max(0.0, b.x2 - b.x1) * max(0.0, b.y2 - b.y1)
+    return inter / max(1e-6, area_a + area_b - inter)
+
+
+def _nms_same_class(regions: list[LayoutRegion], iou_threshold: float) -> list[LayoutRegion]:
+    kept: list[LayoutRegion] = []
+    for region in sorted(regions, key=lambda r: r.score, reverse=True):
+        if any(k.label == region.label and _region_iou(k, region) >= iou_threshold for k in kept):
+            continue
+        kept.append(region)
+    return kept
+
+
+class LayoutDetector:
+    """Visual page element detector backed by `docling-layout-egret-medium` ONNX Runtime."""
+
+    def __init__(
+        self,
+        model_path: Path | str,
+        accelerator: ResolvedAccelerator | None = None,
+        *,
+        intra_threads: int | None = None,
+    ) -> None:
+        import onnxruntime as ort
+
+        self.model_path = Path(model_path)
+        acc = (
+            accelerator
+            if accelerator is not None
+            else ResolvedAccelerator("cpu", "cpu", 0, (CPU_EP,), CPU_EP, "cpu")
+        )
+        providers = _resolve_ort_providers(acc)
+        avail_cpus = detect_available_cpus()
+        eff_threads = (
+            max(1, int(intra_threads))
+            if intra_threads is not None
+            else compute_ort_intra_threads(1)
+        )
+
+        sess_opts = ort.SessionOptions()
+        if avail_cpus <= 4:
+            sess_opts.enable_cpu_mem_arena = False
+        sess_opts.intra_op_num_threads = eff_threads
+        sess_opts.inter_op_num_threads = 1
+        sess_opts.log_severity_level = 3
+
+        self._session = ort.InferenceSession(
+            str(self.model_path),
+            sess_options=sess_opts,
+            providers=providers,
+        )
+        inputs = self._session.get_inputs()
+        self._input_name = inputs[0].name if inputs else "pixel_values"
+
+    def detect(self, rgb: np.ndarray, *, score_threshold: float = 0.45) -> PageLayoutResult:
+        """Detect visual document elements in `rgb` and return post-processed `PageLayoutResult`."""
+        if (
+            isinstance(score_threshold, bool)
+            or not math.isfinite(score_threshold)
+            or not (0.0 <= score_threshold <= 1.0)
+        ):
+            raise ValueError(
+                f"score_threshold must be a finite float in [0.0, 1.0], got {score_threshold!r}"
+            )
+
+        rgb_arr = _normalize_rgb_image(rgb)
+        h, w = rgb_arr.shape[:2]
+        resized = cv2.resize(
+            rgb_arr, (_EGRET_INPUT_SIZE, _EGRET_INPUT_SIZE), interpolation=cv2.INTER_LINEAR
+        )
+        scaled = resized.astype(np.float32) / np.float32(255.0)
+        chw = np.ascontiguousarray(scaled.transpose(2, 0, 1)[None], dtype=np.float32)
+
+        outputs = self._session.run(None, {self._input_name: chw})
+        if len(outputs) < 2:
+            raise RuntimeError(
+                f"Expected >= 2 outputs (logits, pred_boxes) from layout model, got {len(outputs)}."
+            )
+        logits = np.asarray(outputs[0], dtype=np.float32)
+        pred_boxes = np.asarray(outputs[1], dtype=np.float32)
+        logits_2d = logits[0] if logits.ndim == 3 else logits
+        boxes_2d = pred_boxes[0] if pred_boxes.ndim == 3 else pred_boxes
+
+        # Clip -logits before exp() so extreme negatives never overflow float32.
+        neg_logits = np.clip(-logits_2d, np.float32(-88.0), np.float32(88.0))
+        probs = np.float32(1.0) / (np.float32(1.0) + np.exp(neg_logits))
+        class_ids = probs.argmax(axis=-1)
+        scores = probs.max(axis=-1)
+
+        raw_regions: list[LayoutRegion] = []
+        w_f = float(w)
+        h_f = float(h)
+        for cid, sc, box in zip(class_ids, scores, boxes_2d, strict=True):
+            score_val = float(sc)
+            if score_val < score_threshold:
+                continue
+            cid_int = int(cid)
+            if not (0 <= cid_int < len(LAYOUT_LABELS)):
+                continue
+            cx, cy, bw, bh = (float(v) for v in box)
+            x1 = max(0.0, min(w_f, (cx - bw * 0.5) * w_f))
+            y1 = max(0.0, min(h_f, (cy - bh * 0.5) * h_f))
+            x2 = max(0.0, min(w_f, (cx + bw * 0.5) * w_f))
+            y2 = max(0.0, min(h_f, (cy + bh * 0.5) * h_f))
+            if x2 <= x1 or y2 <= y1:
+                continue
+            raw_regions.append(
+                LayoutRegion(
+                    label=LAYOUT_LABELS[cid_int],
+                    score=score_val,
+                    x1=x1,
+                    y1=y1,
+                    x2=x2,
+                    y2=y2,
+                )
+            )
+
+        kept = _nms_same_class(raw_regions, _LAYOUT_NMS_IOU_THRESHOLD)
+        regions_t = tuple(kept)
+        return PageLayoutResult(
+            regions=regions_t,
+            tables=tuple(r for r in regions_t if r.label == "table"),
+            pictures=tuple(r for r in regions_t if r.label == "picture"),
+            captions=tuple(r for r in regions_t if r.label == "caption"),
+        )
+
+
+class _SharedLayoutModelCache:
+    """Bounded, thread-safe cache sharing one ONNX session per `(model_path, provider, threads)`."""
+
+    def __init__(self, max_entries: int = _MAX_CACHED_LAYOUT_MODELS) -> None:
+        self._lock = threading.RLock()
+        self._max_entries = max(1, max_entries)
+        self._entries: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def get(self, key: tuple[Any, ...]) -> Any | None:
+        with self._lock:
+            val = self._entries.get(key)
+            if val is not None:
+                self._entries.move_to_end(key)
+            return val
+
+    def get_or_create(self, key: tuple[Any, ...], factory: Callable[[], Any]) -> Any:
+        with self._lock:
+            existing = self._entries.get(key)
+            if existing is not None:
+                self._entries.move_to_end(key)
+                return existing
+            created = factory()
+            self._entries[key] = created
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+            return created
+
+
+_SHARED_LAYOUT_CACHE = _SharedLayoutModelCache()
+
+
+def get_shared_orientation_classifier(
+    *,
+    lang_dir: Path | str | None = None,
+    override_path: Path | str | None = None,
+    intra_threads: int | None = None,
+) -> OrientationClassifier:
+    """Return a shared, thread-safe `OrientationClassifier` instance."""
+    eff_threads = (
+        max(1, int(intra_threads))
+        if intra_threads is not None
+        else min(4, max(1, detect_available_cpus()))
+    )
+    target_path, _ = _resolve_target_model_path(
+        "ori", lang_dir=lang_dir, override_path=override_path
+    )
+    cache_key = ("ori", _path_cache_key(target_path), (CPU_EP,), eff_threads)
+    cached = _SHARED_LAYOUT_CACHE.get(cache_key)
+    if cached is not None:
+        return cast(OrientationClassifier, cached)
+
+    def _create() -> OrientationClassifier:
+        model_path = ensure_layout_model("ori", lang_dir=lang_dir, override_path=override_path)
+        return OrientationClassifier(model_path, intra_threads=eff_threads)
+
+    return cast(OrientationClassifier, _SHARED_LAYOUT_CACHE.get_or_create(cache_key, _create))
+
+
+def get_shared_layout_detector(
+    accelerator: ResolvedAccelerator,
+    *,
+    lang_dir: Path | str | None = None,
+    override_path: Path | str | None = None,
+    intra_threads: int | None = None,
+) -> LayoutDetector:
+    """Return a shared, thread-safe `LayoutDetector` instance for `accelerator`."""
+    eff_threads = (
+        max(1, int(intra_threads)) if intra_threads is not None else compute_ort_intra_threads(1)
+    )
+    providers = _resolve_ort_providers(accelerator)
+    provider_key = _provider_cache_key(providers)
+    target_path, _ = _resolve_target_model_path(
+        "layout", lang_dir=lang_dir, override_path=override_path
+    )
+    cache_key = ("layout", _path_cache_key(target_path), provider_key, eff_threads)
+    cached = _SHARED_LAYOUT_CACHE.get(cache_key)
+    if cached is not None:
+        return cast(LayoutDetector, cached)
+
+    def _create() -> LayoutDetector:
+        model_path = ensure_layout_model("layout", lang_dir=lang_dir, override_path=override_path)
+        return LayoutDetector(model_path, accelerator, intra_threads=eff_threads)
+
+    return cast(LayoutDetector, _SHARED_LAYOUT_CACHE.get_or_create(cache_key, _create))

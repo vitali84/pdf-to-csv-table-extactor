@@ -23,6 +23,7 @@ MatchReason = Literal["initial", "header_match", "continuation", "forced_all"]
 FormulaGuardMode = Literal["none", "non_numeric", "strict"]
 NumberFormatMode = Literal["none", "european"]
 DebugImageFormat = Literal["png", "jpeg"]
+LayoutMode = Literal["auto", "always"]
 VALID_CSV_DELIMITERS: tuple[str, ...] = (",", ";", "\t", "|")
 
 
@@ -469,6 +470,10 @@ class ExtractionConfig:
     max_debug_pages: int | None = None
     debug_image_format: DebugImageFormat = "png"
     debug_max_width: int | None = None
+    layout: LayoutMode = "auto"
+    layout_score_threshold: float = 0.45
+    layout_model_path: Path | None = None
+    ori_model_path: Path | None = None
 
     def __post_init__(self) -> None:
         if self.pdf_mode not in ("render", "embedded"):
@@ -561,6 +566,18 @@ class ExtractionConfig:
             debug_max_width = _require_int(self.debug_max_width, "debug_max_width")
             if debug_max_width < 1:
                 raise ValueError(f"debug_max_width must be >= 1 when set, got {debug_max_width}")
+        if self.layout not in ("auto", "always"):
+            raise ValueError(
+                f"Unsupported layout mode: {self.layout!r}. Expected 'auto' or 'always'."
+            )
+        layout_score_threshold = _require_finite_real(
+            self.layout_score_threshold, "layout_score_threshold"
+        )
+        if not (0.1 <= layout_score_threshold <= 0.95):
+            raise ValueError(
+                f"layout_score_threshold must be between 0.1 and 0.95, got {layout_score_threshold}"
+            )
+        self.layout_score_threshold = layout_score_threshold
 
 
 @dataclass(slots=True)
@@ -583,6 +600,7 @@ class ExtractionResult:
     default_normalize_numbers: NumberFormatMode = "none"
     native_text_pages: int = 0
     ocr_pages: int = 0
+    layout_pages: int = 0
     detected_ocr_lang: str | None = None
     rotated_pages: dict[int, int] = field(default_factory=dict)
 
@@ -641,6 +659,7 @@ class ExtractionResult:
             "processed_pages": list(self.processed_pages),
             "native_text_pages": self.native_text_pages,
             "ocr_pages": self.ocr_pages,
+            "layout_pages": self.layout_pages,
             "warnings": list(self.warnings),
             "reconciliation": reconciliation,
             "quality": quality,

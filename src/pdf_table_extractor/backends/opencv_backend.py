@@ -6,7 +6,7 @@ import contextlib
 import importlib.util
 import inspect
 import math
-import os
+import os as os
 import queue
 import re
 import statistics
@@ -35,6 +35,13 @@ from pdf_table_extractor.hardware import (
     MIGRAPHX_EP,
     ROCM_EP,
     ResolvedAccelerator,
+    _read_cgroup_cpu_limit,
+)
+from pdf_table_extractor.hardware import (
+    compute_ort_intra_threads as _hw_compute_ort_intra_threads,
+)
+from pdf_table_extractor.hardware import (
+    detect_available_cpus as _hw_detect_available_cpus,
 )
 from pdf_table_extractor.languages import (
     ResolvedRapidOCRLanguage,
@@ -442,118 +449,14 @@ def _pick_adaptive_det_scale(
     return scale
 
 
-def _read_cgroup_cpu_limit(
-    *,
-    cgroup_v2_root: Path = Path("/sys/fs/cgroup"),
-    cgroup_v1_cpu_root: Path = Path("/sys/fs/cgroup/cpu"),
-    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
-) -> int | None:
-    """Return integer CPU quota from Linux cgroup v2 or v1, or `None` when unlimited/unavailable.
-
-    Walks cgroup v2 and v1 from the process's leaf cgroup (from `/proc/self/cgroup`) up to the
-    cgroup mount root and takes the tightest finite quota. Fractional quotas (e.g. `150000 100000`
-    = 1.5 CPUs) are conservatively floored (`>= 1`) to avoid ONNX Runtime thread oversubscription.
-    """
-    proc_lines: list[str] = []
-    with contextlib.suppress(OSError):
-        proc_lines = proc_cgroup_path.read_text(encoding="utf-8").splitlines()
-
-    def _walk_dirs(root: Path, rel_path: str | None) -> list[Path]:
-        try:
-            resolved_root = root.resolve()
-        except OSError:
-            resolved_root = root
-        dirs: list[Path] = []
-        if rel_path:
-            rel = rel_path.strip().lstrip("/")
-            if rel:
-                leaf = (resolved_root / rel).resolve()
-                if leaf.is_relative_to(resolved_root):
-                    cur = leaf
-                    while True:
-                        dirs.append(cur)
-                        if cur == resolved_root or cur.parent == cur:
-                            break
-                        cur = cur.parent
-        if resolved_root not in dirs:
-            dirs.append(resolved_root)
-        return dirs
-
-    v2_rel: str | None = None
-    v1_rel: str | None = None
-    for line in proc_lines:
-        parts = line.split(":", maxsplit=2)
-        if len(parts) != 3:
-            continue
-        hier_id, controllers, rel = parts
-        if hier_id == "0" and controllers == "":
-            v2_rel = rel
-        elif "cpu" in controllers.split(","):
-            v1_rel = rel
-
-    v2_limits: list[int] = []
-    for cdir in _walk_dirs(cgroup_v2_root, v2_rel):
-        try:
-            raw = (cdir / "cpu.max").read_text(encoding="utf-8").strip().split()
-            if len(raw) >= 2 and raw[0] != "max":
-                quota = int(raw[0])
-                period = int(raw[1])
-                if quota > 0 and period > 0:
-                    v2_limits.append(max(1, quota // period))
-        except (OSError, ValueError):
-            continue
-
-    if v2_limits:
-        return min(v2_limits)
-
-    v1_limits: list[int] = []
-    for cdir in _walk_dirs(cgroup_v1_cpu_root, v1_rel):
-        try:
-            quota = int((cdir / "cpu.cfs_quota_us").read_text(encoding="utf-8").strip())
-            period = int((cdir / "cpu.cfs_period_us").read_text(encoding="utf-8").strip())
-            if quota > 0 and period > 0:
-                v1_limits.append(max(1, quota // period))
-        except (OSError, ValueError):
-            continue
-
-    if v1_limits:
-        return min(v1_limits)
-
-    return None
-
-
 def _detect_available_cpus() -> int:
-    """Detect effective CPU budget from OS count, CPU affinity, and container cgroup quotas."""
-    limits: list[int] = []
-    os_count = os.cpu_count()
-    if os_count is not None and os_count > 0:
-        limits.append(os_count)
-
-    getaffinity = getattr(os, "sched_getaffinity", None)
-    if callable(getaffinity):
-        try:
-            aff_count = len(getaffinity(0))
-            if aff_count > 0:
-                limits.append(aff_count)
-        except OSError:
-            pass
-
-    cgroup_limit = _read_cgroup_cpu_limit()
-    if cgroup_limit is not None and cgroup_limit > 0:
-        limits.append(cgroup_limit)
-
-    return min(limits) if limits else 1
+    """Re-exported CPU budget helper delegating to `hardware.detect_available_cpus`."""
+    return _hw_detect_available_cpus(_read_cgroup_fn=_read_cgroup_cpu_limit)
 
 
 def _compute_ort_intra_threads(num_workers: int = 1) -> int:
-    """Pick an ONNX Runtime CPU intra-op thread count without oversubscribing containers or SMT."""
-    available = _detect_available_cpus()
-    if num_workers <= 1:
-        if available <= 4:
-            return max(1, available)
-        return max(4, min(12, available // 2))
-    budget = available if available <= 4 else max(4, round((available * 2) / 3))
-    return max(1, min(8, budget // num_workers))
+    """Re-exported ORT thread budget helper delegating to `hardware.compute_ort_intra_threads`."""
+    return _hw_compute_ort_intra_threads(num_workers, _detect_cpus_fn=_detect_available_cpus)
 
 
 def _resolve_page_workers(
