@@ -310,8 +310,6 @@ def install_layout_models(
     layout_dir = get_layout_dir(lang_dir)
     installed: list[Path] = []
     with _LAYOUT_DOWNLOAD_LOCK:
-        if force:
-            _SHARED_LAYOUT_CACHE.clear()
         for key in _LAYOUT_MODEL_KEYS:
             spec = _LAYOUT_MODELS[key]
             target_path = layout_dir / spec.filename
@@ -323,6 +321,8 @@ def install_layout_models(
                 installed.append(target_path)
                 continue
             installed.append(_download_verified_model(spec, target_path))
+        if force:
+            _SHARED_LAYOUT_CACHE.clear()
     return installed
 
 
@@ -331,7 +331,6 @@ def remove_layout_models(*, lang_dir: Path | str | None = None) -> bool:
     layout_dir = get_layout_dir(lang_dir)
     removed = False
     with _LAYOUT_DOWNLOAD_LOCK:
-        _SHARED_LAYOUT_CACHE.clear()
         for key in _LAYOUT_MODEL_KEYS:
             model_file = layout_dir / _LAYOUT_MODELS[key].filename
             if model_file.is_file():
@@ -344,6 +343,7 @@ def remove_layout_models(*, lang_dir: Path | str | None = None) -> bool:
             with contextlib.suppress(OSError):
                 if not any(layout_dir.iterdir()):
                     layout_dir.rmdir()
+        _SHARED_LAYOUT_CACHE.clear()
     return removed
 
 
@@ -561,14 +561,18 @@ class LayoutDetector:
         raw_regions: list[LayoutRegion] = []
         w_f = float(w)
         h_f = float(h)
-        for cid, sc, box in zip(class_ids, scores, boxes_2d, strict=True):
+        for row_idx, (cid, sc, box) in enumerate(zip(class_ids, scores, boxes_2d, strict=True)):
             score_val = float(sc)
-            if score_val < score_threshold:
+            if not math.isfinite(score_val) or score_val < score_threshold:
                 continue
             cid_int = int(cid)
             if not (0 <= cid_int < len(LAYOUT_LABELS)):
                 continue
+            if not math.isfinite(float(logits_2d[row_idx, cid_int])):
+                continue
             cx, cy, bw, bh = (float(v) for v in box)
+            if not all(math.isfinite(v) for v in (cx, cy, bw, bh)):
+                continue
             x1 = max(0.0, min(w_f, (cx - bw * 0.5) * w_f))
             y1 = max(0.0, min(h_f, (cy - bh * 0.5) * h_f))
             x2 = max(0.0, min(w_f, (cx + bw * 0.5) * w_f))
@@ -651,11 +655,14 @@ def get_shared_orientation_classifier(
     if cached is not None:
         return cast(OrientationClassifier, cached)
 
-    def _create() -> OrientationClassifier:
-        model_path = ensure_layout_model("ori", lang_dir=lang_dir, override_path=override_path)
-        return OrientationClassifier(model_path, intra_threads=eff_threads)
-
-    return cast(OrientationClassifier, _SHARED_LAYOUT_CACHE.get_or_create(cache_key, _create))
+    model_path = ensure_layout_model("ori", lang_dir=lang_dir, override_path=override_path)
+    return cast(
+        OrientationClassifier,
+        _SHARED_LAYOUT_CACHE.get_or_create(
+            cache_key,
+            lambda: OrientationClassifier(model_path, intra_threads=eff_threads),
+        ),
+    )
 
 
 def get_shared_layout_detector(
@@ -679,8 +686,11 @@ def get_shared_layout_detector(
     if cached is not None:
         return cast(LayoutDetector, cached)
 
-    def _create() -> LayoutDetector:
-        model_path = ensure_layout_model("layout", lang_dir=lang_dir, override_path=override_path)
-        return LayoutDetector(model_path, accelerator, intra_threads=eff_threads)
-
-    return cast(LayoutDetector, _SHARED_LAYOUT_CACHE.get_or_create(cache_key, _create))
+    model_path = ensure_layout_model("layout", lang_dir=lang_dir, override_path=override_path)
+    return cast(
+        LayoutDetector,
+        _SHARED_LAYOUT_CACHE.get_or_create(
+            cache_key,
+            lambda: LayoutDetector(model_path, accelerator, intra_threads=eff_threads),
+        ),
+    )

@@ -239,6 +239,21 @@ def test_layout_detector_preprocessing_sigmoid_scaling_and_nms(
     logits[0, 4, 8] = -1.0
     pred_boxes[0, 4] = [0.2, 0.2, 0.1, 0.1]
 
+    # Query 5: NaN logit score -> must be dropped (not bypass `< score_threshold`)
+    logits[0, 5, 8] = np.nan
+    pred_boxes[0, 5] = [0.5, 0.5, 0.2, 0.2]
+
+    # Query 6: +inf logit score -> must be dropped
+    logits[0, 6, 8] = np.inf
+    pred_boxes[0, 6] = [0.3, 0.3, 0.2, 0.2]
+
+    # Query 7: valid score with NaN / inf box coordinates -> must be dropped (not clamped to W/H)
+    logits[0, 7, 8] = 3.5
+    pred_boxes[0, 7] = [np.nan, 0.5, 0.2, 0.2]
+
+    logits[0, 8, 6] = 3.5
+    pred_boxes[0, 8] = [0.5, np.inf, 0.2, 0.2]
+
     class _FakeEgretSession:
         def __init__(
             self,
@@ -521,3 +536,155 @@ def test_install_status_remove_layout_models(
         "ori": False,
         "layout": False,
     }
+
+
+def test_shared_layout_cache_no_deadlock_with_install_and_remove(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent cache lookup/miss never deadlocks with force install or remove."""
+    monkeypatch.delenv("PDF2CSV_OFFLINE", raising=False)
+    monkeypatch.delenv("PDF2CSV_LAYOUT_MODEL", raising=False)
+    monkeypatch.delenv("PDF2CSV_ORI_MODEL", raising=False)
+
+    ori_bytes = b"ori-lock-test"
+    egret_bytes = b"egret-lock-test"
+    monkeypatch.setitem(
+        _LAYOUT_MODELS,
+        "ori",
+        replace(_LAYOUT_MODELS["ori"], sha256=hashlib.sha256(ori_bytes).hexdigest()),
+    )
+    monkeypatch.setitem(
+        _LAYOUT_MODELS,
+        "layout",
+        replace(_LAYOUT_MODELS["layout"], sha256=hashlib.sha256(egret_bytes).hexdigest()),
+    )
+
+    layout_dir = tmp_path / "layout"
+    layout_dir.mkdir(parents=True)
+    (layout_dir / _LAYOUT_MODELS["ori"].filename).write_bytes(ori_bytes)
+    (layout_dir / _LAYOUT_MODELS["layout"].filename).write_bytes(egret_bytes)
+
+    class _FastSession:
+        def __init__(self, path: str, **_kwargs: Any) -> None:
+            self.name = "pixel_values" if "egret" in path else "x"
+
+        def get_inputs(self) -> list[Any]:
+            return [SimpleNamespace(name=self.name)]
+
+    monkeypatch.setattr("onnxruntime.InferenceSession", _FastSession)
+
+    # Pre-populate the ori entry in _SHARED_LAYOUT_CACHE before starting the force download.
+    cached_ori = get_shared_orientation_classifier(lang_dir=tmp_path)
+    acc = ResolvedAccelerator("cpu", "cpu", 0, (CPU_EP,), CPU_EP, "cpu")
+
+    in_download = threading.Event()
+    allow_download_finish = threading.Event()
+    errors: list[BaseException] = []
+
+    def _blocking_urlopen(req: Any, **_kwargs: Any) -> _FakeHTTPResponse:
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if url == _LAYOUT_MODELS["ori"].url:
+            in_download.set()
+            assert allow_download_finish.wait(timeout=2.0), (
+                "Timed out waiting to finish download (cache lock blocked unrelated ori lookup)"
+            )
+            return _FakeHTTPResponse(ori_bytes)
+        if url == _LAYOUT_MODELS["layout"].url:
+            return _FakeHTTPResponse(egret_bytes)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _blocking_urlopen)
+
+    def _run_force_install() -> None:
+        try:
+            install_layout_models(lang_dir=tmp_path, force=True)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def _run_layout_miss() -> None:
+        try:
+            get_shared_layout_detector(acc, lang_dir=tmp_path)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t_install = threading.Thread(target=_run_force_install)
+    t_install.start()
+    assert in_download.wait(timeout=2.0)
+
+    # Start a concurrent cache-miss get_shared_layout_detector (blocks on _LAYOUT_DOWNLOAD_LOCK,
+    # must NOT hold _SHARED_LAYOUT_CACHE._lock while waiting!).
+    t_miss = threading.Thread(target=_run_layout_miss)
+    t_miss.start()
+    time.sleep(0.05)
+
+    # Meanwhile an unrelated cache lookup (or shared ori lookup) must NOT be stalled by the
+    # download lock or cache-miss thread, and unblocking the download must not AB-BA deadlock.
+    ori_result: list[OrientationClassifier] = []
+
+    def _run_unrelated_ori() -> None:
+        try:
+            ori_result.append(get_shared_orientation_classifier(lang_dir=tmp_path))
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t_ori = threading.Thread(target=_run_unrelated_ori)
+    t_ori.start()
+    t_ori.join(timeout=1.5)
+    assert not t_ori.is_alive(), "Unrelated cache lookup stalled while download lock was held"
+    assert len(ori_result) == 1 and ori_result[0] is cached_ori
+
+    allow_download_finish.set()
+    t_install.join(timeout=2.0)
+    t_miss.join(timeout=2.0)
+    assert not t_install.is_alive(), "install_layout_models(force=True) deadlocked"
+    assert not t_miss.is_alive(), "get_shared_layout_detector deadlocked"
+    assert errors == []
+
+    # Stress concurrent get_shared_* alongside remove_layout_models & force install.
+    stop = threading.Event()
+    stress_errors: list[BaseException] = []
+
+    def _stress_reader() -> None:
+        try:
+            while not stop.is_set():
+                try:
+                    get_shared_layout_detector(acc, lang_dir=tmp_path)
+                    get_shared_orientation_classifier(lang_dir=tmp_path)
+                except FileNotFoundError:
+                    pass
+                except RuntimeError as exc:
+                    # Expected transiently if files are unlinked mid-check before reinstall.
+                    if "not cached" not in str(exc):
+                        raise
+        except BaseException as exc:  # pragma: no cover
+            stress_errors.append(exc)
+
+    def _stress_mutator() -> None:
+        try:
+            for _ in range(5):
+                remove_layout_models(lang_dir=tmp_path)
+                install_layout_models(lang_dir=tmp_path, force=True)
+        except BaseException as exc:  # pragma: no cover
+            stress_errors.append(exc)
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, **_kw: _FakeHTTPResponse(
+            ori_bytes
+            if (req.full_url if hasattr(req, "full_url") else str(req)) == _LAYOUT_MODELS["ori"].url
+            else egret_bytes
+        ),
+    )
+    readers = [threading.Thread(target=_stress_reader) for _ in range(4)]
+    mutator = threading.Thread(target=_stress_mutator)
+    for t in readers:
+        t.start()
+    mutator.start()
+    mutator.join(timeout=5.0)
+    stop.set()
+    for t in readers:
+        t.join(timeout=5.0)
+    assert not mutator.is_alive()
+    assert all(not t.is_alive() for t in readers)
+    assert stress_errors == []
