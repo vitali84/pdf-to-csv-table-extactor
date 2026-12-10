@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 from pdf_table_extractor.backends.base import compute_column_x_spans
+from pdf_table_extractor.layout import LayoutRegion
 from pdf_table_extractor.models import BoundingBox, ExtractedTable, PageImage
 from pdf_table_extractor.models import OcrToken as OcrToken
 from pdf_table_extractor.preprocess import clean_cell_text
@@ -421,6 +422,44 @@ def _split_line_into_columns(
     return [(seg[0].x1, seg[-1].x2) for seg in segments]
 
 
+def _merge_x_bands(
+    segments: Sequence[tuple[float, float]],
+    merge_gap: float,
+) -> list[tuple[float, float]]:
+    """Merge horizontally overlapping or near-adjacent segments into column x-bands."""
+    if not segments:
+        return []
+    ordered = sorted(segments)
+    bands: list[list[float]] = [[ordered[0][0], ordered[0][1]]]
+    for sx1, sx2 in ordered[1:]:
+        if sx1 <= bands[-1][1] + merge_gap:
+            bands[-1][1] = max(bands[-1][1], sx2)
+        else:
+            bands.append([sx1, sx2])
+    return [(band[0], band[1]) for band in bands]
+
+
+def _build_clamped_bounds(
+    intervals: Sequence[tuple[float, float]],
+    lo: int,
+    hi: int,
+    pad: int,
+) -> tuple[int, ...] | None:
+    """Build strictly increasing integer cell boundaries clamped to `[lo, hi]`."""
+    n = len(intervals)
+    if n < 2 or hi - lo < n:
+        return None
+    raw_start = int(intervals[0][0] - pad)
+    bounds: list[int] = [max(lo, min(hi - n, raw_start))]
+    for idx in range(n - 1):
+        raw_mid = round(0.5 * (intervals[idx][1] + intervals[idx + 1][0]))
+        max_allowed = hi - (n - 1 - idx)
+        bounds.append(max(bounds[-1] + 1, min(max_allowed, raw_mid)))
+    raw_end = int(intervals[-1][1] + pad)
+    bounds.append(max(bounds[-1] + 1, min(hi, raw_end)))
+    return tuple(bounds)
+
+
 def detect_borderless_tables(
     page: PageImage,
     tokens: list[OcrToken],
@@ -467,13 +506,8 @@ def detect_borderless_tables(
 
     borderless_grids: list[DetectedGrid] = []
     for run in runs:
-        all_segs = sorted((seg[0], seg[1]) for line_idx in run for seg in line_segments[line_idx])
-        bands: list[list[float]] = [[all_segs[0][0], all_segs[0][1]]]
-        for sx1, sx2 in all_segs[1:]:
-            if sx1 <= bands[-1][1] + median_h * 0.4:
-                bands[-1][1] = max(bands[-1][1], sx2)
-            else:
-                bands.append([sx1, sx2])
+        all_segs = [(seg[0], seg[1]) for line_idx in run for seg in line_segments[line_idx]]
+        bands = _merge_x_bands(all_segs, median_h * 0.4)
 
         if len(bands) < 2:
             continue
@@ -520,6 +554,134 @@ def detect_borderless_tables(
         )
 
     return borderless_grids
+
+
+def build_roi_scoped_table_grid(
+    roi_tokens: Sequence[OcrToken],
+    rx1: int,
+    ry1: int,
+    rx2: int,
+    ry2: int,
+) -> DetectedGrid | None:
+    """Build a borderless DetectedGrid inside an ROI while preserving 1-col subheader rows."""
+    if not roi_tokens or rx2 <= rx1 or ry2 <= ry1:
+        return None
+
+    lines = _group_tokens_into_lines(list(roi_tokens))
+    if len(lines) < 2:
+        return None
+
+    med_h = float(np.median([t.height for t in roi_tokens]))
+    roi_w = max(1, rx2 - rx1)
+    gap_thr = max(med_h * 1.6, roi_w * 0.03)
+
+    multi_segs: list[tuple[float, float]] = []
+    for ln in lines:
+        segs = _split_line_into_columns(ln, gap_thr)
+        if len(segs) >= 2:
+            multi_segs.extend(segs)
+
+    if not multi_segs:
+        return None
+
+    bands = _merge_x_bands(multi_segs, med_h * 0.4)
+    if len(bands) < 2:
+        return None
+
+    col_bounds = _build_clamped_bounds(bands, rx1, rx2, pad=8)
+    line_y_ranges = [(min(t.y1 for t in ln), max(t.y2 for t in ln)) for ln in lines]
+    row_bounds = _build_clamped_bounds(line_y_ranges, ry1, ry2, pad=6)
+    if col_bounds is None or row_bounds is None:
+        return None
+
+    return DetectedGrid(
+        x1=col_bounds[0],
+        y1=row_bounds[0],
+        x2=col_bounds[-1],
+        y2=row_bounds[-1],
+        row_bounds=row_bounds,
+        col_bounds=col_bounds,
+        is_borderless=True,
+    )
+
+
+def _grid_region_coverage(grid: DetectedGrid, region: LayoutRegion) -> float:
+    """Return fraction of `grid` area covered by `region` in `[0.0, 1.0]`."""
+    grid_area = max(0.0, float(grid.x2 - grid.x1)) * max(0.0, float(grid.y2 - grid.y1))
+    if grid_area <= 0.0:
+        return 0.0
+    ix1 = max(float(grid.x1), region.x1)
+    iy1 = max(float(grid.y1), region.y1)
+    ix2 = min(float(grid.x2), region.x2)
+    iy2 = min(float(grid.y2), region.y2)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    return inter / grid_area
+
+
+def filter_bordered_grids_by_layout(
+    grids: Sequence[DetectedGrid],
+    *,
+    table_regions: Sequence[LayoutRegion],
+    picture_regions: Sequence[LayoutRegion],
+    picture_min_score: float = 0.55,
+    picture_overlap_thr: float = 0.55,
+    table_overlap_thr: float = 0.25,
+) -> list[DetectedGrid]:
+    """Veto bordered grids overlapped by high-confidence pictures unless backed by a table."""
+    kept: list[DetectedGrid] = []
+    for grid in grids:
+        pic_cov = max(
+            (
+                _grid_region_coverage(grid, reg)
+                for reg in picture_regions
+                if reg.score >= picture_min_score
+            ),
+            default=0.0,
+        )
+        tbl_cov = max(
+            (_grid_region_coverage(grid, reg) for reg in table_regions),
+            default=0.0,
+        )
+        if pic_cov >= picture_overlap_thr and tbl_cov < table_overlap_thr:
+            continue
+        kept.append(grid)
+    return kept
+
+
+def is_valid_roi_bordered_grid(
+    grid: DetectedGrid,
+    roi_height: int,
+    *,
+    min_height_ratio: float = 0.40,
+) -> bool:
+    """Return True if a bordered grid inside a table ROI is multi-row and covers enough height."""
+    return grid.num_rows >= 2 and (grid.y2 - grid.y1) >= min_height_ratio * max(1, roi_height)
+
+
+def has_suspicious_digital_bordered_grid(
+    grids: Sequence[DetectedGrid],
+    tokens: Sequence[OcrToken],
+    *,
+    min_fill_ratio: float = 0.25,
+) -> bool:
+    """Flag 1-row banner grids or ultra-sparse gridded charts for layout arbitration."""
+    for grid in grids:
+        total_cells = grid.num_rows * grid.num_cols
+        if grid.num_rows < 2 or total_cells <= 0 or grid.x2 <= grid.x1 or grid.y2 <= grid.y1:
+            return True
+        populated: set[tuple[int, int]] = set()
+        for tok in tokens:
+            if not tok.text.strip():
+                continue
+            if not _token_inside_grid(tok, grid, margin=6.0):
+                continue
+            row_idx = _find_cell_index(tok.cy, grid.row_bounds, tolerance=6.0)
+            col_idx = _find_cell_index(tok.cx, grid.col_bounds, tolerance=6.0)
+            if row_idx is not None and col_idx is not None:
+                populated.add((row_idx, col_idx))
+        if (len(populated) / float(total_cells)) < min_fill_ratio:
+            return True
+    return False
 
 
 def _find_cell_index(

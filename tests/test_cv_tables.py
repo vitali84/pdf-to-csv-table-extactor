@@ -5,11 +5,17 @@ from __future__ import annotations
 from PIL import Image, ImageDraw
 
 from pdf_table_extractor.cv_tables import (
+    DetectedGrid,
     OcrToken,
+    build_roi_scoped_table_grid,
     detect_bordered_tables,
     detect_borderless_tables,
+    filter_bordered_grids_by_layout,
+    has_suspicious_digital_bordered_grid,
+    is_valid_roi_bordered_grid,
     map_tokens_to_table,
 )
+from pdf_table_extractor.layout import LayoutRegion
 from pdf_table_extractor.models import PageImage
 from tests.conftest import render_table_page_image
 
@@ -631,3 +637,222 @@ def test_map_tokens_rebalances_border_straddling_overflow_tokens() -> None:
     )
     assert guard_tbl is not None
     assert guard_tbl.rows[1] == ["Widget ProMax Details", ""]
+
+
+def test_build_roi_scoped_table_grid_preserves_booktabs_header_across_single_col_subheader() -> (
+    None
+):
+    """Booktabs-style table with 1-col subheaders keeps header row and all 8 rows inside ROI."""
+    page = PageImage(1, 0, Image.new("RGB", (1200, 1000), (255, 255, 255)), 1200, 1000, "render")
+    col_x = [(100, 260), (400, 500), (620, 720), (840, 950)]
+    y_rows = [120, 160, 200, 240, 280, 320, 360, 400]
+    row_h = 22
+
+    tokens: list[OcrToken] = [
+        # Row 0: 4-col header
+        OcrToken("Account", col_x[0][0], y_rows[0], col_x[0][1], y_rows[0] + row_h, 1.0),
+        OcrToken("Q1", col_x[1][0], y_rows[0], col_x[1][1], y_rows[0] + row_h, 1.0),
+        OcrToken("Q2", col_x[2][0], y_rows[0], col_x[2][1], y_rows[0] + row_h, 1.0),
+        OcrToken("Total", col_x[3][0], y_rows[0], col_x[3][1], y_rows[0] + row_h, 1.0),
+        # Row 1: 1-col subheader
+        OcrToken("Revenues", col_x[0][0], y_rows[1], col_x[0][1], y_rows[1] + row_h, 1.0),
+        # Rows 2..4: 3 data rows (4 cols)
+        OcrToken("Sales", col_x[0][0], y_rows[2], col_x[0][1], y_rows[2] + row_h, 1.0),
+        OcrToken("100", col_x[1][0], y_rows[2], col_x[1][1], y_rows[2] + row_h, 1.0),
+        OcrToken("120", col_x[2][0], y_rows[2], col_x[2][1], y_rows[2] + row_h, 1.0),
+        OcrToken("220", col_x[3][0], y_rows[2], col_x[3][1], y_rows[2] + row_h, 1.0),
+        OcrToken("Services", col_x[0][0], y_rows[3], col_x[0][1], y_rows[3] + row_h, 1.0),
+        OcrToken("40", col_x[1][0], y_rows[3], col_x[1][1], y_rows[3] + row_h, 1.0),
+        OcrToken("50", col_x[2][0], y_rows[3], col_x[2][1], y_rows[3] + row_h, 1.0),
+        OcrToken("90", col_x[3][0], y_rows[3], col_x[3][1], y_rows[3] + row_h, 1.0),
+        OcrToken("Other", col_x[0][0], y_rows[4], col_x[0][1], y_rows[4] + row_h, 1.0),
+        OcrToken("10", col_x[1][0], y_rows[4], col_x[1][1], y_rows[4] + row_h, 1.0),
+        OcrToken("15", col_x[2][0], y_rows[4], col_x[2][1], y_rows[4] + row_h, 1.0),
+        OcrToken("25", col_x[3][0], y_rows[4], col_x[3][1], y_rows[4] + row_h, 1.0),
+        # Row 5: 1-col subheader
+        OcrToken("Expenses", col_x[0][0], y_rows[5], col_x[0][1], y_rows[5] + row_h, 1.0),
+        # Rows 6..7: 2 data rows (4 cols)
+        OcrToken("Payroll", col_x[0][0], y_rows[6], col_x[0][1], y_rows[6] + row_h, 1.0),
+        OcrToken("60", col_x[1][0], y_rows[6], col_x[1][1], y_rows[6] + row_h, 1.0),
+        OcrToken("65", col_x[2][0], y_rows[6], col_x[2][1], y_rows[6] + row_h, 1.0),
+        OcrToken("125", col_x[3][0], y_rows[6], col_x[3][1], y_rows[6] + row_h, 1.0),
+        OcrToken("Rent", col_x[0][0], y_rows[7], col_x[0][1], y_rows[7] + row_h, 1.0),
+        OcrToken("20", col_x[1][0], y_rows[7], col_x[1][1], y_rows[7] + row_h, 1.0),
+        OcrToken("20", col_x[2][0], y_rows[7], col_x[2][1], y_rows[7] + row_h, 1.0),
+        OcrToken("40", col_x[3][0], y_rows[7], col_x[3][1], y_rows[7] + row_h, 1.0),
+    ]
+
+    # Global detect_borderless_tables drops the header row (and trailing 2-row block).
+    global_grids = detect_borderless_tables(page, tokens, existing_grids=[])
+    assert len(global_grids) == 1
+    assert global_grids[0].num_rows == 3
+
+    rx1, ry1, rx2, ry2 = 90, 110, 970, 440
+    roi_grid = build_roi_scoped_table_grid(tokens, rx1, ry1, rx2, ry2)
+    assert roi_grid is not None
+    assert roi_grid.is_borderless is True
+    assert roi_grid.num_cols == 4
+    assert roi_grid.num_rows == 8
+    assert roi_grid.row_bounds[0] <= y_rows[0]
+    assert roi_grid.row_bounds[1] >= y_rows[0] + row_h
+    assert roi_grid.col_bounds[0] >= rx1
+    assert roi_grid.col_bounds[-1] <= rx2
+    assert roi_grid.row_bounds[0] >= ry1
+    assert roi_grid.row_bounds[-1] <= ry2
+    assert all(a < b for a, b in zip(roi_grid.col_bounds, roi_grid.col_bounds[1:], strict=False))
+    assert all(a < b for a, b in zip(roi_grid.row_bounds, roi_grid.row_bounds[1:], strict=False))
+
+    tbl = map_tokens_to_table(roi_grid, tokens, page, table_index=1, backend_name="opencv")
+    assert tbl is not None
+    assert tbl.rows[0] == ["Account", "Q1", "Q2", "Total"]
+    assert tbl.rows[1] == ["Revenues", "", "", ""]
+    assert tbl.rows[5] == ["Expenses", "", "", ""]
+    assert tbl.rows[7] == ["Rent", "20", "20", "40"]
+
+
+def test_build_roi_scoped_table_grid_rejects_single_column_prose() -> None:
+    """Single-column prose lines inside an ROI return None instead of a degenerate grid."""
+    prose_tokens = [
+        OcrToken("First", 100, 100, 150, 120, 1.0),
+        OcrToken("line", 158, 100, 198, 120, 1.0),
+        OcrToken("of", 206, 100, 226, 120, 1.0),
+        OcrToken("prose", 234, 100, 290, 120, 1.0),
+        OcrToken("Second", 100, 130, 170, 150, 1.0),
+        OcrToken("line", 178, 130, 218, 150, 1.0),
+        OcrToken("here", 226, 130, 270, 150, 1.0),
+        OcrToken("Third", 100, 160, 155, 180, 1.0),
+        OcrToken("sentence", 163, 160, 245, 180, 1.0),
+        OcrToken("Fourth", 100, 190, 165, 210, 1.0),
+        OcrToken("paragraph", 173, 190, 270, 210, 1.0),
+        OcrToken("Fifth", 100, 220, 148, 240, 1.0),
+        OcrToken("line", 156, 220, 196, 240, 1.0),
+    ]
+    assert build_roi_scoped_table_grid(prose_tokens, 90, 90, 600, 300) is None
+    assert build_roi_scoped_table_grid([], 90, 90, 600, 300) is None
+    assert build_roi_scoped_table_grid(prose_tokens, 600, 90, 600, 300) is None
+
+
+def test_filter_bordered_grids_by_layout_asymmetric_veto() -> None:
+    """Picture overlap vetoes false bordered grids unless corroborated by a table region."""
+    # Grid 0: 200x200 box (area 40,000), overlapped 85% by picture (score=0.90), no table overlap.
+    grid_chart = DetectedGrid(
+        x1=100,
+        y1=100,
+        x2=300,
+        y2=300,
+        row_bounds=(100, 200, 300),
+        col_bounds=(100, 200, 300),
+    )
+    # Grid 1: 200x200 box, overlapped 60% by picture and 70% by table -> corroborated, kept.
+    grid_both = DetectedGrid(
+        x1=400,
+        y1=100,
+        x2=600,
+        y2=300,
+        row_bounds=(100, 200, 300),
+        col_bounds=(400, 500, 600),
+    )
+    # Grid 2: small 2-col grid with zero table detection and zero picture detection -> kept.
+    grid_unmatched = DetectedGrid(
+        x1=100,
+        y1=400,
+        x2=300,
+        y2=500,
+        row_bounds=(400, 450, 500),
+        col_bounds=(100, 200, 300),
+    )
+
+    pictures = [
+        # 170x200 = 34,000 / 40,000 = 0.85 overlap on grid_chart
+        LayoutRegion(label="picture", score=0.90, x1=100.0, y1=100.0, x2=270.0, y2=300.0),
+        # 120x200 = 24,000 / 40,000 = 0.60 overlap on grid_both
+        LayoutRegion(label="picture", score=0.80, x1=400.0, y1=100.0, x2=520.0, y2=300.0),
+    ]
+    tables = [
+        # 140x200 = 28,000 / 40,000 = 0.70 overlap on grid_both
+        LayoutRegion(label="table", score=0.88, x1=400.0, y1=100.0, x2=540.0, y2=300.0),
+    ]
+
+    kept = filter_bordered_grids_by_layout(
+        [grid_chart, grid_both, grid_unmatched],
+        table_regions=tables,
+        picture_regions=pictures,
+    )
+    assert kept == [grid_both, grid_unmatched]
+
+
+def test_is_valid_roi_bordered_grid_rejects_shaded_header_banner() -> None:
+    """ROI bordered grid guard rejects 1-row / low-height shaded header banners."""
+    banner_grid = DetectedGrid(
+        x1=50,
+        y1=100,
+        x2=850,
+        y2=164,
+        row_bounds=(100, 164),
+        col_bounds=(50, 300, 600, 850),
+    )
+    assert is_valid_roi_bordered_grid(banner_grid, roi_height=472) is False
+
+    full_grid = DetectedGrid(
+        x1=50,
+        y1=100,
+        x2=850,
+        y2=460,
+        row_bounds=(100, 172, 244, 316, 388, 460),
+        col_bounds=(50, 300, 600, 850),
+    )
+    assert is_valid_roi_bordered_grid(full_grid, roi_height=472) is True
+
+
+def test_has_suspicious_digital_bordered_grid() -> None:
+    """Digital bordered gate flags 1-row header bars and ultra-sparse gridded charts."""
+    # 1. 1-row shaded header bar -> True
+    banner_grid = DetectedGrid(
+        x1=50,
+        y1=100,
+        x2=850,
+        y2=160,
+        row_bounds=(100, 160),
+        col_bounds=(50, 300, 600, 850),
+    )
+    banner_tokens = [
+        OcrToken("ColA", 70, 115, 130, 140, 1.0),
+        OcrToken("ColB", 320, 115, 380, 140, 1.0),
+        OcrToken("ColC", 620, 115, 680, 140, 1.0),
+    ]
+    assert has_suspicious_digital_bordered_grid([banner_grid], banner_tokens) is True
+
+    # 2. 5x6 gridded chart with only 3 populated cells (fill = 3/30 = 0.10 < 0.25) -> True
+    chart_grid = DetectedGrid(
+        x1=100,
+        y1=100,
+        x2=700,
+        y2=600,
+        row_bounds=(100, 200, 300, 400, 500, 600),
+        col_bounds=(100, 200, 300, 400, 500, 600, 700),
+    )
+    chart_tokens = [
+        OcrToken("10", 120, 130, 150, 155, 1.0),
+        OcrToken("20", 320, 230, 350, 255, 1.0),
+        OcrToken("30", 520, 430, 550, 455, 1.0),
+    ]
+    assert has_suspicious_digital_bordered_grid([chart_grid], chart_tokens) is True
+
+    # 3. Clean 7x4 digital table with 24/28 populated cells (fill = 24/28 = 0.857) -> False
+    clean_grid = DetectedGrid(
+        x1=100,
+        y1=100,
+        x2=500,
+        y2=450,
+        row_bounds=(100, 150, 200, 250, 300, 350, 400, 450),
+        col_bounds=(100, 200, 300, 400, 500),
+    )
+    clean_tokens: list[OcrToken] = []
+    for r in range(7):
+        for c in range(4):
+            if r == 6 and c < 4:
+                continue  # leave last row empty -> 6 * 4 = 24 populated out of 28
+            x1 = 100 + c * 100 + 15
+            y1 = 100 + r * 50 + 12
+            clean_tokens.append(OcrToken(f"v{r}{c}", x1, y1, x1 + 40, y1 + 20, 1.0))
+    assert has_suspicious_digital_bordered_grid([clean_grid], clean_tokens) is False
