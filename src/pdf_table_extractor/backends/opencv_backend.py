@@ -1763,6 +1763,62 @@ def _region_overlap_ratio(a: LayoutRegion, b: LayoutRegion) -> float:
     return (iw * ih) / min(area_a, area_b)
 
 
+def _build_padded_roi_region(
+    reg: LayoutRegion,
+    pad: int,
+    page_w: int,
+    page_h: int,
+) -> tuple[int, int, int, int, LayoutRegion] | None:
+    """Return clamped padded `(rx1, ry1, rx2, ry2, roi_region)` or `None` if empty."""
+    rx1 = max(0, math.floor(reg.x1) - pad)
+    ry1 = max(0, math.floor(reg.y1) - pad)
+    rx2 = min(page_w, math.ceil(reg.x2) + pad)
+    ry2 = min(page_h, math.ceil(reg.y2) + pad)
+    if rx2 <= rx1 or ry2 <= ry1:
+        return None
+    return (
+        rx1,
+        ry1,
+        rx2,
+        ry2,
+        LayoutRegion("roi", 1.0, float(rx1), float(ry1), float(rx2), float(ry2)),
+    )
+
+
+def _roi_has_native_population(
+    roi_native_tokens: Sequence[OcrToken],
+    matched_grids: Sequence[DetectedGrid],
+) -> bool:
+    """Return True when native tokens populate `matched_grids` (or an unbordered ROI)."""
+    if matched_grids:
+        return len(roi_native_tokens) >= 2 and all(
+            _count_populated_grid_cells(g, roi_native_tokens) >= 2 for g in matched_grids
+        )
+    return len(roi_native_tokens) >= _LAYOUT_MIN_NATIVE_ROI_TOKENS
+
+
+def _grid_to_region(grid: DetectedGrid) -> LayoutRegion:
+    """Convert a `DetectedGrid` bounding box into a `LayoutRegion` for overlap checks."""
+    return LayoutRegion("grid", 1.0, float(grid.x1), float(grid.y1), float(grid.x2), float(grid.y2))
+
+
+def _mark_overlapping_grids_consumed(
+    extracted_grid: DetectedGrid,
+    vetoed_safe_grids: Sequence[DetectedGrid],
+    consumed_grid_indices: set[int],
+) -> None:
+    """Mark any safe bordered grid significantly overlapped by `extracted_grid` as consumed."""
+    ext_reg = _grid_to_region(extracted_grid)
+    for g_idx, safe_grid in enumerate(vetoed_safe_grids):
+        if g_idx in consumed_grid_indices:
+            continue
+        if (
+            _region_overlap_ratio(_grid_to_region(safe_grid), ext_reg)
+            >= _LAYOUT_GRID_MATCH_COVERAGE
+        ):
+            consumed_grid_indices.add(g_idx)
+
+
 def _region_has_3col_borderless_layout(gray: np.ndarray, region: LayoutRegion) -> bool:
     """Return True if `region` holds >= 3 rows aligned across >= 3 disjoint column bands."""
     h, w = gray.shape[:2]
@@ -3866,7 +3922,9 @@ class OpenCVBackend:
         use_custom_ocr = self._has_custom_ocr_hooks()
         rtl_flag = self._resolve_rtl_flag(config, resolved_lang, is_rtl, effective_auto)
 
-        def _append_grid(grid: DetectedGrid, tokens: list[OcrToken], *, used_native: bool) -> None:
+        def _append_grid(
+            grid: DetectedGrid, tokens: list[OcrToken], *, used_native: bool
+        ) -> ExtractedTable | None:
             tbl = map_tokens_to_table(
                 grid,
                 tokens,
@@ -3880,6 +3938,7 @@ class OpenCVBackend:
             )
             if tbl is not None:
                 extracted.append(tbl)
+            return tbl
 
         roi_candidates: list[tuple[LayoutRegion, bool]] = [
             (reg, False) for reg in layout_res.tables
@@ -3897,23 +3956,21 @@ class OpenCVBackend:
             seen_bordered_keys.add((grid.x1, grid.y1, grid.x2, grid.y2))
 
         for table_reg, is_promoted_text in roi_candidates:
-            rx1 = max(0, math.floor(table_reg.x1) - pad)
-            ry1 = max(0, math.floor(table_reg.y1) - pad)
-            rx2 = min(page_w, math.ceil(table_reg.x2) + pad)
-            ry2 = min(page_h, math.ceil(table_reg.y2) + pad)
-            if rx2 <= rx1 or ry2 <= ry1:
+            padded = _build_padded_roi_region(table_reg, pad, page_w, page_h)
+            if padded is None:
                 continue
+            rx1, ry1, rx2, ry2, roi_region = padded
             roi_h = ry2 - ry1
-            roi_region = LayoutRegion("roi", 1.0, float(rx1), float(ry1), float(rx2), float(ry2))
 
             matched_bordered: list[DetectedGrid] = []
             for g_idx, grid in enumerate(vetoed_safe_grids):
                 if g_idx in consumed_grid_indices:
                     continue
-                if _grid_region_coverage(grid, roi_region) >= _LAYOUT_GRID_MATCH_COVERAGE:
+                if _grid_region_coverage(
+                    grid, roi_region
+                ) >= _LAYOUT_GRID_MATCH_COVERAGE and is_valid_roi_bordered_grid(grid, roi_h):
                     consumed_grid_indices.add(g_idx)
-                    if is_valid_roi_bordered_grid(grid, roi_h):
-                        matched_bordered.append(grid)
+                    matched_bordered.append(grid)
 
             if not matched_bordered and not is_promoted_text and can_local_roi_bordered:
                 roi_gray = work_gray[ry1:ry2, rx1:rx2]
@@ -3937,16 +3994,8 @@ class OpenCVBackend:
                 if native_tokens
                 else []
             )
-            native_populates_roi = use_native_layer and (
-                len(roi_native_tokens) >= _LAYOUT_MIN_NATIVE_ROI_TOKENS
-                or (
-                    bool(matched_bordered)
-                    and len(roi_native_tokens) >= 2
-                    and all(
-                        _count_populated_grid_cells(g, roi_native_tokens) >= 2
-                        for g in matched_bordered
-                    )
-                )
+            native_populates_roi = use_native_layer and _roi_has_native_population(
+                roi_native_tokens, matched_bordered
             )
 
             if native_populates_roi or (not allow_ocr and roi_native_tokens):
@@ -3959,6 +4008,7 @@ class OpenCVBackend:
                     key = (grid.x1, grid.y1, grid.x2, grid.y2)
                     if key not in seen_bordered_keys:
                         _queue_bordered_grid(grid)
+                    _mark_overlapping_grids_consumed(grid, vetoed_safe_grids, consumed_grid_indices)
                 continue
             else:
                 lang_cfg = self._resolve_effective_lang(config, resolved_lang, effective_auto)
@@ -4013,7 +4063,10 @@ class OpenCVBackend:
 
             if matched_bordered:
                 for grid in sorted(matched_bordered, key=lambda g: (g.y1, g.x1)):
-                    _append_grid(grid, roi_tokens, used_native=roi_used_native)
+                    if _append_grid(grid, roi_tokens, used_native=roi_used_native) is not None:
+                        _mark_overlapping_grids_consumed(
+                            grid, vetoed_safe_grids, consumed_grid_indices
+                        )
             elif config.borderless_tables:
                 bl_grids = (
                     detect_borderless_tables(work_page, roi_tokens, [])
@@ -4026,7 +4079,10 @@ class OpenCVBackend:
                     )
                 )
                 for bl_grid in bl_grids:
-                    _append_grid(bl_grid, roi_tokens, used_native=roi_used_native)
+                    if _append_grid(bl_grid, roi_tokens, used_native=roi_used_native) is not None:
+                        _mark_overlapping_grids_consumed(
+                            bl_grid, vetoed_safe_grids, consumed_grid_indices
+                        )
 
         # Asymmetric safety net: extract valid non-picture bordered grids missed by layout.
         for g_idx, grid in enumerate(vetoed_safe_grids):
@@ -4509,16 +4565,23 @@ class OpenCVBackend:
                 _LAYOUT_ROI_MIN_PAD_PX,
                 round(_LAYOUT_ROI_PAD_RATIO * min(work_page.width, work_page.height)),
             )
-            has_native_table_roi = any(
-                sum(
-                    1
-                    for tok in native_tokens
-                    if (reg.x1 - roi_pad) <= tok.cx <= (reg.x2 + roi_pad)
-                    and (reg.y1 - roi_pad) <= tok.cy <= (reg.y2 + roi_pad)
-                )
-                >= _LAYOUT_MIN_NATIVE_ROI_TOKENS
-                for reg in layout_res.tables
-            )
+            has_native_table_roi = False
+            for reg in layout_res.tables:
+                padded = _build_padded_roi_region(reg, roi_pad, work_page.width, work_page.height)
+                if padded is None:
+                    continue
+                rx1, ry1, rx2, ry2, roi_region = padded
+                roi_native_tokens = [
+                    tok for tok in native_tokens if rx1 <= tok.cx <= rx2 and ry1 <= tok.cy <= ry2
+                ]
+                roi_grids = [
+                    g
+                    for g in vetoed_grids
+                    if _grid_region_coverage(g, roi_region) >= _LAYOUT_GRID_MATCH_COVERAGE
+                ]
+                if _roi_has_native_population(roi_native_tokens, roi_grids):
+                    has_native_table_roi = True
+                    break
             has_native_grid = any(
                 _count_populated_grid_cells(g, native_tokens) >= 2 for g in vetoed_grids
             )

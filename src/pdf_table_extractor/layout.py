@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import http.client
 import math
 import os
 import threading
@@ -69,12 +70,13 @@ LAYOUT_LABELS: tuple[str, ...] = (
 
 @dataclass(frozen=True, slots=True)
 class _LayoutModelSpec:
-    """Pinned release URL, SHA-256 checksum, and env override metadata for a base ONNX model."""
+    """Pinned release URL, SHA-256, byte limit, and env override metadata for an ONNX model."""
 
     key: LayoutModelKey
     filename: str
     url: str
     sha256: str
+    max_bytes: int
     env_var: str
     config_field: str
 
@@ -88,6 +90,7 @@ _LAYOUT_MODELS: dict[LayoutModelKey, _LayoutModelSpec] = {
             "releases/download/layout-models-v1/pp_lcnet_doc_ori.onnx"
         ),
         sha256="af9a0a4f317ff0709ce752067807f819cb15d883f8ecad89f28df1c6ee2d9c92",
+        max_bytes=16 * 1024 * 1024,
         env_var="PDF2CSV_ORI_MODEL",
         config_field="ori_model_path",
     ),
@@ -99,6 +102,7 @@ _LAYOUT_MODELS: dict[LayoutModelKey, _LayoutModelSpec] = {
             "releases/download/layout-models-v1/docling_layout_egret_medium.onnx"
         ),
         sha256="c5a474446767e0c8a59fa25ecf590cdb2be8b03e7fc1ec94d0a8ef88810e08e2",
+        max_bytes=96 * 1024 * 1024,
         env_var="PDF2CSV_LAYOUT_MODEL",
         config_field="layout_model_path",
     ),
@@ -214,12 +218,20 @@ def _download_verified_model(spec: _LayoutModelSpec, final_path: Path) -> Path:
         headers={"User-Agent": "pdf-to-csv-table-extractor"},
     )
     digest = hashlib.sha256()
+    total_bytes = 0
     try:
         with (
             urllib.request.urlopen(req, timeout=_DOWNLOAD_TIMEOUT_S) as resp,
             part_path.open("wb") as fh,
         ):
             while chunk := resp.read(_DOWNLOAD_CHUNK_BYTES):
+                total_bytes += len(chunk)
+                if total_bytes > spec.max_bytes:
+                    raise RuntimeError(
+                        f"Download for {spec.filename} exceeded maximum allowed size "
+                        f"({spec.max_bytes} bytes). Aborting download; verify your network/proxy "
+                        f"or run `pdf2csv-tables layout install --force`."
+                    )
                 digest.update(chunk)
                 fh.write(chunk)
         actual = digest.hexdigest()
@@ -232,7 +244,7 @@ def _download_verified_model(spec: _LayoutModelSpec, final_path: Path) -> Path:
         return final_path
     except RuntimeError:
         raise
-    except (OSError, urllib.error.URLError) as exc:
+    except (OSError, urllib.error.URLError, http.client.HTTPException) as exc:
         raise RuntimeError(
             f"Failed to download {spec.filename} from {spec.url}: {exc}. "
             f"Run `pdf2csv-tables layout install` or set {spec.env_var} / "

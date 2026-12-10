@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import math
 import threading
@@ -358,6 +359,109 @@ def test_ensure_layout_model_sha256_mismatch_cleans_part_file(
     layout_dir = tmp_path / "layout"
     leftovers = list(layout_dir.glob("*")) if layout_dir.exists() else []
     assert leftovers == []
+
+
+def test_ensure_layout_model_http_exception_wrapped_and_cleans_part(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PDF2CSV_OFFLINE", raising=False)
+    monkeypatch.delenv("PDF2CSV_ORI_MODEL", raising=False)
+
+    class _IncompleteHTTPResponse:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def read(self, _n: int = -1) -> bytes:
+            self._calls += 1
+            if self._calls == 1:
+                return b"partial-chunk"
+            raise http.client.IncompleteRead(b"partial-chunk", expected=1024)
+
+        def __enter__(self) -> _IncompleteHTTPResponse:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *_args, **_kwargs: _IncompleteHTTPResponse(),
+    )
+    with pytest.raises(RuntimeError, match="Failed to download"):
+        ensure_layout_model("ori", lang_dir=tmp_path)
+
+    layout_dir = tmp_path / "layout"
+    assert (list(layout_dir.glob("*")) if layout_dir.exists() else []) == []
+
+    def _raise_remote_disconnected(*_args: Any, **_kwargs: Any) -> Any:
+        raise http.client.RemoteDisconnected("Remote end closed connection without response")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _raise_remote_disconnected)
+    with pytest.raises(RuntimeError, match="Failed to download"):
+        ensure_layout_model("ori", lang_dir=tmp_path)
+    assert (list(layout_dir.glob("*")) if layout_dir.exists() else []) == []
+
+
+def test_ensure_layout_model_oversized_download_aborts_and_cleans_part(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PDF2CSV_OFFLINE", raising=False)
+    monkeypatch.delenv("PDF2CSV_ORI_MODEL", raising=False)
+
+    assert _LAYOUT_MODELS["ori"].max_bytes == 16 * 1024 * 1024
+    assert _LAYOUT_MODELS["layout"].max_bytes == 96 * 1024 * 1024
+
+    monkeypatch.setitem(
+        _LAYOUT_MODELS,
+        "ori",
+        replace(_LAYOUT_MODELS["ori"], max_bytes=32),
+    )
+
+    class _OversizedHTTPResponse:
+        def __init__(self) -> None:
+            self.reads = 0
+
+        def read(self, _n: int = -1) -> bytes:
+            self.reads += 1
+            if self.reads > 3:
+                raise AssertionError("Download must abort immediately once max_bytes is exceeded")
+            return b"x" * 16
+
+        def __enter__(self) -> _OversizedHTTPResponse:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    resp = _OversizedHTTPResponse()
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *_args, **_kwargs: resp)
+
+    with pytest.raises(RuntimeError, match="exceeded maximum allowed size"):
+        ensure_layout_model("ori", lang_dir=tmp_path)
+
+    assert resp.reads == 3
+    layout_dir = tmp_path / "layout"
+    assert (list(layout_dir.glob("*")) if layout_dir.exists() else []) == []
+
+    # Exact max_bytes boundary with valid SHA-256 succeeds cleanly.
+    exact_payload = b"y" * 32
+    monkeypatch.setitem(
+        _LAYOUT_MODELS,
+        "ori",
+        replace(
+            _LAYOUT_MODELS["ori"],
+            max_bytes=32,
+            sha256=hashlib.sha256(exact_payload).hexdigest(),
+        ),
+    )
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *_args, **_kwargs: _FakeHTTPResponse(exact_payload, chunk_size=16),
+    )
+    cached = ensure_layout_model("ori", lang_dir=tmp_path)
+    assert cached.read_bytes() == exact_payload
 
 
 def test_ensure_layout_model_offline_raises_actionable_error(
@@ -1814,3 +1918,240 @@ def test_2col_prose_and_jagged_bullets_in_text_list_item_not_promoted(
     )
     assert res_bullets.groups == []
     assert res_bullets.layout_pages == 1
+
+
+def test_hybrid_stamped_bordered_scan_triggers_ori_and_ocr_when_cells_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_network_and_onnx(monkeypatch)
+    _noop_deskew(monkeypatch)
+
+    expected_rows = [["Item", "Qty"], ["Bolt", "12"], ["Nut", "24"]]
+    upright_img = _draw_bordered_grid_image(800, 1000, [(100, 140, 700, 380, 3, 2)])
+    upright_reg = LayoutRegion("table", 0.94, 85.0, 115.0, 715.0, 405.0)
+    upright_ocr_tokens = list(_make_grid_native_tokens(100, 140, 700, 380, expected_rows))
+
+    # Native stamp/watermark tokens sit inside padded ROI [85..715, 115..405] but outside
+    # grid cells [100..700, 140..380] (0 populated grid cells).
+    upright_stamp_tokens = (
+        OcrToken("CONFIDENTIAL", 140, 118, 280, 130, 1.0),
+        OcrToken("WATERMARK", 340, 118, 480, 130, 1.0),
+        OcrToken("BATES-0041", 140, 390, 260, 402, 1.0),
+        OcrToken("EXHIBIT-A", 340, 390, 460, 402, 1.0),
+    )
+
+    # Part A: Upright hybrid bordered scan with native stamps in ROI padding -> OCR runs & extracts.
+    ocr_calls_a: list[tuple[int, int]] = []
+
+    def _ocr_a(
+        _self: OpenCVBackend,
+        page: PageImage,
+        _cfg: ExtractionConfig,
+        _acc: ResolvedAccelerator,
+        _resolved: Any,
+        *,
+        bordered_grids: Any,
+        detect_borderless: bool,
+        crop_box: tuple[int, int, int, int] | None = None,
+        auto_state: Any = None,
+        orientation_probe: dict[str, Any] | None = None,
+    ) -> list[OcrToken]:
+        _ = (bordered_grids, detect_borderless, crop_box, auto_state, orientation_probe)
+        ocr_calls_a.append((page.width, page.height))
+        return list(upright_ocr_tokens)
+
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(predict=lambda _rgb: OrientationPrediction(0, 0, 0.96)),
+    )
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda _rgb, **_kw: PageLayoutResult((upright_reg,), (upright_reg,), (), ())
+        ),
+    )
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _ocr_a)
+
+    hybrid_upright = PageImage(
+        1,
+        0,
+        upright_img,
+        800,
+        1000,
+        "render",
+        native_tokens=upright_stamp_tokens,
+        has_native_text=True,
+        has_raster_scan=True,
+    )
+    _mock_opened_pages(monkeypatch, [hybrid_upright], estimated_ocr_pages=1)
+    res_a = extract_tables(
+        "hybrid_stamped_upright.pdf",
+        ExtractionConfig(device="cpu", layout="auto", auto_rotate=True, workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert ocr_calls_a == [(800, 1000)]
+    assert res_a.ocr_pages == 1
+    assert res_a.native_text_pages == 0
+    assert res_a.rotated_pages == {}
+    assert len(res_a.groups) == 1
+    assert res_a.groups[0].csv_rows() == expected_rows
+
+    # Part B: Rotated 90 deg CW hybrid bordered scan whose rotated table ROI padding has >= 4
+    # native stamp/watermark tokens -> must NOT skip doc_ori; rotates 270 CW and extracts table.
+    sideways_img = upright_img.transpose(Image.Transpose.ROTATE_270)
+    assert sideways_img.size == (1000, 800)
+    # In 1000x800 (rotated 90 deg CW), the grid sits at x=[620..860], y=[100..700].
+    # Place 4 native stamp tokens inside rotated ROI [595..885, 85..715] outside grid cells.
+    rot_reg = LayoutRegion("table", 0.93, 595.0, 85.0, 885.0, 715.0)
+    rot_stamp_tokens = (
+        OcrToken("STAMP-1", 600, 140, 612, 200, 1.0),
+        OcrToken("STAMP-2", 600, 260, 612, 320, 1.0),
+        OcrToken("STAMP-3", 600, 380, 612, 440, 1.0),
+        OcrToken("STAMP-4", 600, 500, 612, 560, 1.0),
+    )
+
+    ori_calls_b = 0
+    detect_sizes_b: list[tuple[int, int]] = []
+    ocr_calls_b: list[tuple[int, int]] = []
+
+    class _Ori90:
+        def predict(self, _rgb: np.ndarray) -> OrientationPrediction:
+            nonlocal ori_calls_b
+            ori_calls_b += 1
+            return OrientationPrediction(90, 270, 0.94)
+
+    class _RotThenUprightDetector:
+        def detect(self, rgb: np.ndarray, *, score_threshold: float = 0.45) -> PageLayoutResult:
+            _ = score_threshold
+            size = (rgb.shape[1], rgb.shape[0])
+            detect_sizes_b.append(size)
+            reg = rot_reg if size == (1000, 800) else upright_reg
+            return PageLayoutResult((reg,), (reg,), (), ())
+
+    def _ocr_b(
+        _self: OpenCVBackend,
+        page: PageImage,
+        _cfg: ExtractionConfig,
+        _acc: ResolvedAccelerator,
+        _resolved: Any,
+        *,
+        bordered_grids: Any,
+        detect_borderless: bool,
+        crop_box: tuple[int, int, int, int] | None = None,
+        auto_state: Any = None,
+        orientation_probe: dict[str, Any] | None = None,
+    ) -> list[OcrToken]:
+        _ = (bordered_grids, detect_borderless, crop_box, auto_state, orientation_probe)
+        ocr_calls_b.append((page.width, page.height))
+        return list(upright_ocr_tokens)
+
+    monkeypatch.setattr(OpenCVBackend, "_get_orientation_classifier", lambda *_a, **_kw: _Ori90())
+    monkeypatch.setattr(
+        OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _RotThenUprightDetector()
+    )
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _ocr_b)
+
+    hybrid_rotated = PageImage(
+        1,
+        0,
+        sideways_img,
+        1000,
+        800,
+        "render",
+        native_tokens=rot_stamp_tokens,
+        has_native_text=True,
+        has_raster_scan=True,
+    )
+    _mock_opened_pages(monkeypatch, [hybrid_rotated], estimated_ocr_pages=1)
+    res_b = extract_tables(
+        "hybrid_stamped_rotated.pdf",
+        ExtractionConfig(device="cpu", layout="auto", auto_rotate=True, workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert ori_calls_b == 1
+    assert detect_sizes_b == [(1000, 800), (800, 1000)]
+    assert ocr_calls_b == [(800, 1000)]
+    assert res_b.rotated_pages == {1: 270}
+    assert res_b.ocr_pages == 1
+    assert res_b.native_text_pages == 0
+    assert len(res_b.groups) == 1
+    assert res_b.groups[0].csv_rows() == expected_rows
+
+
+def test_oversized_layout_table_roi_preserves_bordered_grid_without_duplication(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_network_and_onnx(monkeypatch)
+    _noop_deskew(monkeypatch)
+
+    rows = [["Item", "Qty"], ["Bolt", "12"], ["Nut", "24"]]
+    # Bordered grid is 200px tall; oversized egret box is 680px tall -> grid is < 40% of ROI height.
+    grid_img = _draw_bordered_grid_image(800, 1000, [(100, 120, 700, 320, 3, 2)])
+    oversized_reg = LayoutRegion("table", 0.92, 80.0, 100.0, 720.0, 780.0)
+    ocr_tokens = list(_make_grid_native_tokens(100, 120, 700, 320, rows))
+
+    seen_crops: list[tuple[int, int, int, int] | None] = []
+
+    def _mock_ocr(
+        _self: OpenCVBackend,
+        _page: PageImage,
+        _cfg: ExtractionConfig,
+        _acc: ResolvedAccelerator,
+        _resolved: Any,
+        *,
+        bordered_grids: Any,
+        detect_borderless: bool,
+        crop_box: tuple[int, int, int, int] | None = None,
+        auto_state: Any = None,
+        orientation_probe: dict[str, Any] | None = None,
+    ) -> list[OcrToken]:
+        _ = (bordered_grids, detect_borderless, auto_state, orientation_probe)
+        seen_crops.append(crop_box)
+        return list(ocr_tokens)
+
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(predict=lambda _rgb: OrientationPrediction(0, 0, 0.95)),
+    )
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda _rgb, **_kw: PageLayoutResult((oversized_reg,), (oversized_reg,), (), ())
+        ),
+    )
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _mock_ocr)
+
+    # Case A: borderless_tables=False -> must NOT drop bordered grid; safety net recovers it.
+    seen_crops.clear()
+    _mock_opened_pages(
+        monkeypatch, [PageImage(1, 0, grid_img, 800, 1000, "image")], estimated_ocr_pages=1
+    )
+    res_no_bl = extract_tables(
+        "oversized_roi_no_bl.pdf",
+        ExtractionConfig(device="cpu", borderless_tables=False, workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert len(seen_crops) == 1
+    assert seen_crops[0] is not None
+    # Recovered via safety net cropped tightly around the 200px grid, not the 780px oversized box.
+    assert seen_crops[0][3] < 400
+    assert len(res_no_bl.groups) == 1
+    assert res_no_bl.groups[0].csv_rows() == rows
+
+    # Case B: borderless_tables=True -> extracts once via ROI without duplicating via safety net.
+    seen_crops.clear()
+    _mock_opened_pages(
+        monkeypatch, [PageImage(1, 0, grid_img, 800, 1000, "image")], estimated_ocr_pages=1
+    )
+    res_with_bl = extract_tables(
+        "oversized_roi_with_bl.pdf",
+        ExtractionConfig(device="cpu", borderless_tables=True, workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert len(seen_crops) == 1
+    assert len(res_with_bl.groups) == 1
+    assert res_with_bl.groups[0].csv_rows() == rows
