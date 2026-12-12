@@ -2,6 +2,11 @@
 
 Notable changes to `pdf-to-csv-table-extractor`.
 
+## [1.1.0.post2] - 2026-12-12
+
+### Documentation
+- Replaced the ASCII pipeline overview in `README.md` with rendered high-DPI light/dark pipeline diagrams (PyPI-safe `<img>` fallback + GitHub `<picture>`) and enabled native Mermaid rendering in Read the Docs (`mkdocs.yml`, `docs/index.md`); no code changes.
+
 ## [1.1.0.post1] - 2026-12-12
 
 ### Documentation

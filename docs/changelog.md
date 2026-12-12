@@ -2,6 +2,10 @@
 
 Full release history: [CHANGELOG.md on GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/CHANGELOG.md).
 
+## 1.1.0.post2 — 2026-12-12
+
+- Documentation-only post-release replacing the README ASCII pipeline diagram with high-DPI light/dark diagrams (PyPI + GitHub) and adding a native Mermaid pipeline diagram in Read the Docs (no code changes).
+
 ## 1.1.0.post1 — 2026-12-12
 
 - Documentation-only post-release refreshing the PyPI README, Read the Docs guides, and feature comparison table (no code changes).
