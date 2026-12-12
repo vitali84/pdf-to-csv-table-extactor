@@ -38,7 +38,7 @@ print(
 Behavior under `ocr_lang="auto"` and `layout="auto"`:
 - `result.detected_ocr_lang` holds the canonical detected code (`"en"`, `"ru"`, `"he"`, `"ar"`, `"ja"`, `"ko"`, `"hi"`, `"th"`, `"el"`, etc.), or `None` if no OCR tables were found (pure digital PDFs or prose-only scans).
 - For `ocr_lang="auto"`, only OCR language packs already installed locally are probed; extra script packs are never downloaded during extraction.
-- For `layout="auto"`, clean pure-digital bordered pages skip visual ONNX layout completely (`result.layout_pages == 0`, zero models needed). On scans, images, hybrid pages, and borderless/ambiguous pages, `pp_lcnet_doc_ori.onnx` and `docling_layout_egret_medium.onnx` load from `<lang_dir>/layout/` (downloading once with SHA-256 verification if uncached, unless `PDF2CSV_OFFLINE=1` is set).
+- For `layout="auto"`, clean pure-digital bordered pages skip visual ONNX layout completely (`result.layout_pages == 0`, zero models needed). On scans, images, hybrid pages, and borderless/ambiguous pages, the orientation and visual layout ONNX models load from `<lang_dir>/layout/` (downloading once with SHA-256 verification if uncached, unless `PDF2CSV_OFFLINE=1` is set).
 - Pure digital PDFs skip sequential auto-detect prefetch and run across configured workers right away.
 
 ## Working With Results
@@ -155,7 +155,7 @@ In `"non_numeric"` mode, plain signed numbers and global currencies (`-$42.50`, 
 
 ## Installing or Managing Layout Models & Languages in Code
 
-Manage the base visual layout and document orientation ONNX models (`pp_lcnet_doc_ori.onnx`, CPU Conv-INT8 `docling_layout_egret_medium.onnx`, and GPU FP32 `docling_layout_egret_medium_fp32.onnx`) programmatically (respects `PDF2CSV_LANG_DIR`, `PDF2CSV_LAYOUT_MODEL`, `PDF2CSV_ORI_MODEL`, and `PDF2CSV_OFFLINE=1`):
+Manage the base visual layout (CPU Conv-INT8 and GPU FP32) and document orientation ONNX models programmatically (respects `PDF2CSV_LANG_DIR`, `PDF2CSV_LAYOUT_MODEL`, `PDF2CSV_ORI_MODEL`, and `PDF2CSV_OFFLINE=1`):
 
 ```python
 from pathlib import Path

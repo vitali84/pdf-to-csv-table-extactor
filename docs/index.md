@@ -34,8 +34,8 @@ for table in result:
 
 ## Overview
 
-- Built on `pypdfium2`, `opencv-python-headless`, `onnxruntime`, and `rapidocr` with no external OS binaries.
-- Uses a unified visual-layout + fast-path pipeline (`--layout auto|always`): clean pure-digital bordered pages read `pypdfium2` word boxes with `0 ms` ONNX overhead, while scans, images, hybrid pages, and borderless/booktabs tables run `PP-LCNet_x1_0_doc_ori` (pre-deskew 0°/90°/180°/270° orientation) + `docling-layout-egret-medium` (ONNX layout detection) to isolate table ROIs, veto charts/photos/2-column prose/flowcharts, attach external captions, and run whole-table ROI RapidOCR with auto-deskew and `3200 px` photo downscaling.
+- Lightweight, pure-ONNX runtime built on `pypdfium2`, `opencv-python-headless`, `onnxruntime`, and `rapidocr` — no PyTorch, Java, Ghostscript, Poppler, or Tesseract required.
+- Uses a unified visual-layout + fast-path pipeline (`--layout auto|always`): clean pure-digital bordered pages read `pypdfium2` word boxes with `0 ms` ML overhead, while scans, images, hybrid pages, and borderless/booktabs tables run lightweight ONNX document orientation (0°/90°/180°/270° before deskew) and visual page-element layout detection to isolate table ROIs, veto charts/photos/2-column prose/flowcharts, attach external captions, and run whole-table ROI RapidOCR with auto-deskew and `3200 px` photo downscaling.
 - Pre-warm both base layout/orientation ONNX models (`pdf2csv-tables layout install`) and OCR language packs (`pdf2csv-tables languages install ...`) for 100% offline runs (`PDF2CSV_OFFLINE=1`).
 - Merges multi-page tables with matching headers or headerless continuations into one CSV per schema, preserving page order across parallel CPU workers.
 - Streams pages lazily (`<= 1` rendered page in RAM with `workers=1`, `<= N` in flight with `workers=N`).

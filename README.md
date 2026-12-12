@@ -7,7 +7,7 @@
 
 Local Python library and CLI for extracting tables from digital PDFs, scanned PDFs, and images into CSV, JSON, Markdown, or DataFrames. No Java, Ghostscript, Poppler, or Tesseract required.
 
-Digital pages read word boxes directly from the PDF text layer via `pypdfium2` with `0 ms` ONNX overhead on clean bordered tables. Scanned pages, images, borderless/booktabs tables, Bates-stamped hybrid PDFs, and broken font maps run fast ONNX document orientation (`PP-LCNet_x1_0_doc_ori`) and visual page-element layout detection (`docling-layout-egret-medium`) paired with OpenCV grids and whole-table ROI RapidOCR (ONNX Runtime). Matching tables across pages merge into one CSV (whether headers repeat or not); unrelated tables stay in separate files.
+Digital pages read word boxes directly from the PDF text layer via `pypdfium2` with `0 ms` ML overhead on clean bordered tables. Scanned pages, images, borderless/booktabs tables, Bates-stamped hybrid PDFs, and broken font maps run lightweight ONNX document orientation and visual page-element layout detection (pure `onnxruntime` — no PyTorch required) paired with OpenCV grids and whole-table ROI RapidOCR. Matching tables across pages merge into one CSV (whether headers repeat or not); unrelated tables stay in separate files.
 
 A free browser frontend built on this package runs at [tablecsv.com](https://tablecsv.com), with technical notes on the implementation at [tablecsv.com/blog](https://tablecsv.com/blog).
 
@@ -76,9 +76,9 @@ Once the layout and OCR models you need are cached (or pre-installed with `pdf2c
           ├─► Blank scanned page: immediate exit (0 ms ONNX / OCR)
           │
           └─► Scans / images / hybrid / borderless / --layout always:
-                ├─► 2a. PP-LCNet_x1_0_doc_ori (0°/90°/180°/270° before deskew on scans &
+                ├─► 2a. ONNX orientation classifier (0°/90°/180°/270° before deskew on scans &
                 │       unpopulated hybrid pages; OCR orientation fallback if conf < 0.70)
-                └─► 2b. docling-layout-egret-medium (ONNX: table, picture, caption, prose ROIs)
+                └─► 2b. ONNX visual layout detector (table, picture, caption, prose ROIs)
                           │
                           ▼
    3. ROI-scoped table division (bordered grids, booktabs/borderless ROI grid, picture veto)
@@ -95,7 +95,7 @@ Once the layout and OCR models you need are cached (or pre-installed with `pdf2c
 ```
 
 Summary of defaults:
-- `--layout auto` (default) skips visual ONNX models (`0 ms` overhead) on clean pure-digital bordered PDF pages and runs `PP-LCNet_x1_0_doc_ori` + `docling-layout-egret-medium` (ONNX Runtime, GPU-accelerated when available) on scans, images, hybrid pages, and ambiguous/borderless digital pages to isolate table ROIs, veto embedded charts/pictures/2-column prose/flowcharts, and link external captions. Use `--layout always` (`PDF2CSV_LAYOUT=always`) to run layout detection on every non-blank page.
+- `--layout auto` (default) skips visual ONNX models (`0 ms` overhead) on clean pure-digital bordered PDF pages and runs ONNX orientation + visual layout detection (GPU-accelerated when available) on scans, images, hybrid pages, and ambiguous/borderless digital pages to isolate table ROIs, veto embedded charts/pictures/2-column prose/flowcharts, and link external captions. Use `--layout always` (`PDF2CSV_LAYOUT=always`) to run layout detection on every non-blank page.
 - `--text-source auto` decides per page: digital pages read `pypdfium2` word boxes; image-only scans, pasted raster tables on Bates-stamped pages, and broken `/ToUnicode` font maps fall back to RapidOCR.
 - `open_input_pages()` streams pages lazily (`<= 1` rendered page in RAM with `workers=1`, `<= N` in flight with `workers=N`), reassembling parallel workers in page order before schema merging.
 - Built-in OCR packs cover 51 languages across 15 RapidOCR script models plus a built-in Hebrew (`he`) SVTRv2 model, including 4 RTL scripts (`ar`, `fa`, `ur`, `he`). `--lang auto` checks `PP-OCRv6` first and probes only locally installed packs when confidence drops.
@@ -106,17 +106,15 @@ Summary of defaults:
 | Capability | `pdf-to-csv-table-extractor` | Camelot | Tabula-py | pdfplumber | Docling |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | No external OS binaries (Java / Ghostscript / Tesseract / Poppler) | Yes | No (Ghostscript) | No (JVM) | Yes | Yes |
-| Digital PDFs (native text layer) | Yes | Yes | Yes | Yes | Yes |
-| Scanned PDFs, rotated/tilted scans & image folders | Yes | No | No | No | Yes |
+| Lightweight install (no PyTorch required) | Yes | Yes | Yes | Yes | No (PyTorch) |
+| Fast native digital PDF path (no neural overhead) | Yes | Yes | Yes | Yes | No |
+| Scanned PDFs, auto-rotate/deskew & image folders | Yes | No | No | No | Scans only |
 | Stamped / hybrid scans (vector text + raster scan) | Yes | No | No | No | Yes |
 | Automatic multi-page schema merging | Yes | Manual | Manual | Manual | Manual |
+| Built-in 51-language OCR & offline `--lang auto` | Yes (incl. 4 RTL) | No | No | No | External OCR config |
+| CSV-ready export (delimiters, EU numbers, CWE-1236 guard, `--strict`) | Yes | No | No | No | No |
 | Hardware support | CPU / CUDA / ROCm | CPU | CPU | CPU | CPU / GPU |
 | Outputs | CSV, ZIP, JSON, Markdown, DataFrame, Polars | CSV, JSON, Excel, HTML, DataFrame | CSV, JSON, DataFrame | Lists / dicts | Markdown, JSON, HTML, DataFrame, DocTags |
-
-When another tool is a better fit:
-- Use `pdfplumber` if you only process digital PDFs and want low-level access to raw character/line coordinates.
-- Use `Docling` if you need full-document conversion (headings, body paragraphs, figures, equations) rather than table extraction.
-- Keep `Camelot` or `Tabula-py` if you already have working digital-only pipelines tuned around them.
 
 Detailed comparison and benchmarks: [tablecsv.com/compare](https://tablecsv.com/compare).
 
@@ -254,7 +252,7 @@ Common flags:
 - `--text-source auto|ocr|native` (default `auto`): native PDF text with OCR fallback, forced OCR, or native only.
 - `--layout auto|always` or `PDF2CSV_LAYOUT=auto|always` (default `auto`): skip visual ONNX layout on clean pure-digital bordered pages (`auto`) or run on all non-blank pages (`always`).
 - `--workers / -j <N>` or `PDF2CSV_WORKERS=<N>` (default `0` = auto): parallel CPU workers (`0` caps at 4 for native PDFs and CPU OCR; `1` keeps at most 1 page in RAM; GPU stays at 1 worker).
-- `--auto-rotate / --no-auto-rotate` (default on): detect and correct 90°/180°/270° rotated scans before deskew via `PP-LCNet_x1_0_doc_ori` (~1 ms, with OCR orientation fallback when confidence `< 0.70`, e.g. RTL scripts).
+- `--auto-rotate / --no-auto-rotate` (default on): detect and correct 90°/180°/270° rotated scans before deskew via ONNX orientation classification (~1 ms, with OCR orientation fallback when confidence `< 0.70`, e.g. RTL scripts).
 - `--max-image-dim <PX>` (default `3200`, `0` to disable): downscale oversized raw raster images.
 - `--delimiter ","|";"|tab|"|"` (default `","`): CSV field delimiter.
 - `--normalize-numbers none|european` (default `none`): leave text verbatim or normalize European numbers (`1.234,56`, `-45,00 €`) to dot-decimal (`1234.56`, `-45.00 €`) in CSV exports.
@@ -266,7 +264,7 @@ See [CLI Usage](https://pdf-to-csv-table-extactor.readthedocs.io/en/latest/cli/)
 
 ### 6. OCR languages, layout models & offline cache
 
-OCR defaults to English (`en`). Layout models (`pp_lcnet_doc_ori.onnx`, ~6.8 MB; `docling_layout_egret_medium.onnx`, ~40.4 MB `reduce_range` Conv-INT8 auto-selected on CPU; and `docling_layout_egret_medium_fp32.onnx`, ~78.5 MB FP32 auto-selected on CUDA/ROCm/MIGraphX GPU providers) and built-in OCR packs download on first use from pinned HTTPS releases with SHA-256 verification, or can be pre-installed for offline runs and `--lang auto`:
+OCR defaults to English (`en`). Base ONNX models — orientation (~6.8 MB) and visual layout (~40.4 MB `reduce_range` Conv-INT8 auto-selected on CPU, ~78.5 MB FP32 auto-selected on CUDA/ROCm/MIGraphX GPU providers) — and built-in OCR packs download on first use from pinned HTTPS releases with SHA-256 verification, or can be pre-installed for offline runs and `--lang auto`:
 
 ```bash
 pdf2csv-tables layout                              # show layout & orientation ONNX cache status
@@ -292,9 +290,9 @@ pdf2csv-tables languages remove hy
 
 Notes:
 - Language packs cache under `~/.local/share/pdf-to-csv-table-extractor/languages` and layout models under `<lang_dir>/layout/` (`--lang-dir` or `PDF2CSV_LANG_DIR` overrides the base directory).
-- Offline & model override env vars: `PDF2CSV_OFFLINE=1` forbids automatic downloads of uncached layout/orientation models (raising an actionable error pointing to `pdf2csv-tables layout install`), `PDF2CSV_LAYOUT_MODEL` points to a custom `docling_layout_egret_medium.onnx`, and `PDF2CSV_ORI_MODEL` points to a custom `pp_lcnet_doc_ori.onnx`.
+- Offline & model override env vars: `PDF2CSV_OFFLINE=1` forbids automatic downloads of uncached layout/orientation models (raising an actionable error pointing to `pdf2csv-tables layout install`), `PDF2CSV_LAYOUT_MODEL` points to a custom layout `.onnx` model, and `PDF2CSV_ORI_MODEL` points to a custom orientation `.onnx` model.
 - `--lang auto` runs `PP-OCRv6` first (English, Latin, Chinese, Japanese) and probes only models already installed locally when confidence is low. On multi-page scans starting with cover or numeric-only pages, locking waits for the first text-bearing table page.
-- Arabic, Persian, and Urdu (`ar`, `fa`, `ur`) require `pip install "pdf-to-csv-table-extractor[rtl]"` (for `python-bidi`). Hebrew (`he`, using the Apache-2.0 [`Rivok/paddleocr-hebrew`](https://huggingface.co/Rivok/paddleocr-hebrew) SVTRv2 INT8 CTC model) outputs logical Unicode directly without `[rtl]`.
+- Arabic, Persian, and Urdu (`ar`, `fa`, `ur`) require `pip install "pdf-to-csv-table-extractor[rtl]"` (for `python-bidi`). Hebrew (`he`, built-in SVTRv2 INT8 CTC model) outputs logical Unicode directly without `[rtl]`.
 - Third-party packages can expose packs via the `pdf_table_extractor.languages` entry-point group in `pyproject.toml`.
 
 ### 7. Python API
@@ -357,7 +355,7 @@ See [Python API](https://pdf-to-csv-table-extactor.readthedocs.io/en/latest/api/
 
 ## GPU Acceleration (CUDA & ROCm)
 
-Digital PDFs finish in milliseconds on CPU. GPU acceleration matters for scanned PDFs, image folders, and `--text-source ocr`, where RapidOCR accounts for 85%–97% of runtime. `--device auto` picks an available GPU and falls back to CPU otherwise (or inspect programmatically via `probe_hardware()`). `PP-LCNet_x1_0_doc_ori` always runs on CPU (~1 ms), while `docling-layout-egret-medium` runs on `CUDAExecutionProvider` (NVIDIA CUDA), `MIGraphXExecutionProvider` (AMD MIGraphX if installed), or `CPUExecutionProvider` (on CPU and AMD ROCm PyTorch HIP setups, where RapidOCR runs on ROCm GPU).
+Digital PDFs finish in milliseconds on CPU. GPU acceleration matters for scanned PDFs, image folders, and `--text-source ocr`, where RapidOCR accounts for 85%–97% of runtime. `--device auto` picks an available GPU and falls back to CPU otherwise (or inspect programmatically via `probe_hardware()`). The ONNX orientation classifier always runs on CPU (~1 ms), while the ONNX visual layout detector runs on `CUDAExecutionProvider` (NVIDIA CUDA), `MIGraphXExecutionProvider` (AMD MIGraphX if installed), or `CPUExecutionProvider` (on CPU and AMD ROCm PyTorch HIP setups, where RapidOCR runs on ROCm GPU).
 
 Check detected providers:
 
@@ -461,12 +459,8 @@ uv run --extra rtl python scripts/validate_all_languages_e2e.py   # all 51 langu
 uv run --extra rtl python scripts/validate_scenarios_e2e.py       # 16 scanned/digital/hybrid scenarios
 ```
 
-## Author, License & Third-Party Credits
+## Author, License & Third-Party Notices
 
 Vitali Mogilevsky — MIT License ([LICENSE](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/LICENSE)). For hosted API or custom layout inquiries, use [tablecsv.com/?topic=api#contact](https://tablecsv.com/?topic=api#contact).
 
-Pre-trained ONNX model artifacts and runtime components are governed by their respective Apache-2.0 licenses; see [THIRD_PARTY_NOTICES.md](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/THIRD_PARTY_NOTICES.md) for full license text, SHA-256 digests, and modification notices:
-
-- **Visual page element layout (`docling_layout_egret_medium.onnx`):** Conv-INT8 quantized ONNX export of IBM [`docling-project/docling-layout-egret-medium`](https://huggingface.co/docling-project/docling-layout-egret-medium) (Apache-2.0; Nikolaos Livathinos et al., *"Advanced Layout Analysis Models for Docling"*, [arXiv:2509.11720](https://arxiv.org/abs/2509.11720), 2025; Deep Search Team, *"Docling Technical Report"*, [arXiv:2408.09869](https://arxiv.org/abs/2408.09869), 2024), built on [`Peterande/D-FINE`](https://github.com/Peterande/D-FINE) (Apache-2.0).
-- **Document orientation classifier (`pp_lcnet_doc_ori.onnx`):** Baidu [`PaddlePaddle/PP-LCNet_x1_0_doc_ori_onnx`](https://huggingface.co/PaddlePaddle/PP-LCNet_x1_0_doc_ori_onnx) (Apache-2.0, part of [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)).
-- **OCR models:** [RapidOCR](https://github.com/RapidAI/RapidOCR), [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR), and Hebrew SVTRv2 from [`Rivok/paddleocr-hebrew`](https://huggingface.co/Rivok/paddleocr-hebrew) (Apache-2.0).
+Pre-trained ONNX model artifacts (visual layout derived from IBM `docling-layout-egret-medium` / D-FINE, document orientation from `PP-LCNet_x1_0_doc_ori`, and OCR models from RapidOCR / PaddleOCR / `paddleocr-hebrew`) are governed by their respective Apache-2.0 licenses; see [THIRD_PARTY_NOTICES.md](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/THIRD_PARTY_NOTICES.md) for full license text, citations, SHA-256 digests, and modification notices.
