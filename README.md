@@ -5,9 +5,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/LICENSE)
 [![CI](https://github.com/vitali84/pdf-to-csv-table-extactor/actions/workflows/ci.yml/badge.svg)](https://github.com/vitali84/pdf-to-csv-table-extactor/actions/workflows/ci.yml)
 
-Local Python library and CLI for extracting tables from digital PDFs, scanned PDFs, and images into CSV, JSON, Markdown, or DataFrames. No Java, Ghostscript, Poppler, or Tesseract required.
+Lightweight, local Python library and CLI for extracting tables from digital PDFs, scanned PDFs, and images into CSV, JSON, Markdown, or DataFrames — pure `onnxruntime` with constant-RAM streaming, and **no PyTorch, Java, Ghostscript, Poppler, or Tesseract required**.
 
-Digital pages read word boxes directly from the PDF text layer via `pypdfium2` with `0 ms` ML overhead on clean bordered tables. Scanned pages, images, borderless/booktabs tables, Bates-stamped hybrid PDFs, and broken font maps run lightweight ONNX document orientation and visual page-element layout detection (pure `onnxruntime` — no PyTorch required) paired with OpenCV grids and whole-table ROI RapidOCR. Matching tables across pages merge into one CSV (whether headers repeat or not); unrelated tables stay in separate files.
+Digital pages read word boxes directly from the PDF text layer via `pypdfium2` with `0 ms` ML overhead on clean bordered tables. Scanned pages, images, borderless/booktabs tables, Bates-stamped hybrid PDFs, and broken font maps run compact ONNX document orientation (~6.8 MB) and visual page-element layout detection (~40 MB INT8 on CPU) paired with OpenCV grids and whole-table ROI RapidOCR. Matching tables across pages merge into one CSV (whether headers repeat or not); unrelated tables stay in separate files.
 
 A free browser frontend built on this package runs at [tablecsv.com](https://tablecsv.com), with technical notes on the implementation at [tablecsv.com/blog](https://tablecsv.com/blog).
 

@@ -1,6 +1,6 @@
 # pdf-to-csv-table-extractor
 
-Local Python library and CLI for extracting tables from digital PDFs, scanned PDFs, and images into CSV, Markdown, JSON, or DataFrames without Java, Ghostscript, Poppler, or Tesseract.
+Lightweight, local Python library and CLI for extracting tables from digital PDFs, scanned PDFs, and images into CSV, Markdown, JSON, or DataFrames — pure `onnxruntime` with constant-RAM streaming, and no PyTorch, Java, Ghostscript, Poppler, or Tesseract required.
 
 ## Installation
 

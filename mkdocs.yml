@@ -1,5 +1,5 @@
 site_name: pdf-to-csv-table-extractor
-site_description: Local Python library and CLI for extracting tables from digital PDFs, scans, and images into CSV, Markdown, JSON, and DataFrames.
+site_description: Lightweight, pure-ONNX Python library and CLI for extracting tables from digital PDFs, scans, and images into CSV, Markdown, JSON, and DataFrames — no PyTorch or OS binaries required.
 site_url: https://pdf-to-csv-table-extactor.readthedocs.io/en/latest/
 repo_url: https://github.com/vitali84/pdf-to-csv-table-extactor
 repo_name: vitali84/pdf-to-csv-table-extactor
