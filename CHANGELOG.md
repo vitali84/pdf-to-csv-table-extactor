@@ -2,6 +2,11 @@
 
 Notable changes to `pdf-to-csv-table-extractor`.
 
+## [1.1.0.post1] - 2026-12-12
+
+### Documentation
+- Refreshed PyPI/GitHub README, Read the Docs guides, and feature comparison table (no code changes).
+
 ## [1.1.0] - 2026-12-11
 
 ### Added

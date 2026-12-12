@@ -2,6 +2,10 @@
 
 Full release history: [CHANGELOG.md on GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/CHANGELOG.md).
 
+## 1.1.0.post1 — 2026-12-12
+
+- Documentation-only post-release refreshing the PyPI README, Read the Docs guides, and feature comparison table (no code changes).
+
 ## 1.1.0 — 2026-12-11
 
 - Added ONNX Runtime visual page-element layout detection (`docling-layout-egret-medium`, 17 DocLayNet classes — auto-selecting `reduce_range=True` Conv-INT8 on CPU and native FP32 on CUDA/ROCm/MIGraphX GPU providers) and pre-deskew document orientation classification (`PP-LCNet_x1_0_doc_ori_onnx`, `0°`/`90°`/`180°`/`270°`) with release `layout-models-v2` SHA-256 verification, `layout install --variant auto|cpu|gpu|all`, and `PDF2CSV_OFFLINE=1` enforcement (`layout.py`).

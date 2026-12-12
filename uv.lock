@@ -733,7 +733,7 @@ wheels = [
 
 [[package]]
 name = "pdf-to-csv-table-extractor"
-version = "1.1.0"
+version = "1.1.0.post1"
 source = { editable = "." }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
