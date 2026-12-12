@@ -32,6 +32,44 @@ for table in result:
     table.to_csv(f"output/{table.slug}.csv")
 ```
 
+## Pipeline Overview
+
+```mermaid
+flowchart TD
+    IN(["Input: PDF · Images · Folder · PIL · bytes"])
+    LOAD["1. Streaming Loader<br/>pypdfium2 raster + native text · PIL (EXIF + 3200 px cap)"]
+    GATE["2. Fast Path vs. Layout Gate (--layout auto | always)"]
+
+    FAST["Pure-Digital Fast Path (0 ms ONNX)<br/>OpenCV bordered grid + PDFium word boxes"]
+    BLANK["Blank Scan<br/>Immediate exit (0 ms)"]
+
+    subgraph ML["Scans · Images · Hybrid · Borderless · --layout always"]
+        direction LR
+        ORI["2a. Orientation ONNX<br/>0° / 90° / 180° / 270°<br/>(OCR fallback if &lt; 0.70)"]
+        LAY["2b. Visual Layout ONNX<br/>table · picture · caption · prose<br/>CPU INT8 / GPU FP32"]
+        DIV["3. ROI Table Division<br/>bordered · booktabs · borderless<br/>+ picture / chart veto"]
+        ORI --> LAY --> DIV
+    end
+
+    NAT["Native PDF Tokens<br/>inside ROI (0 ms OCR)"]
+    OCR["Whole-Table ROI RapidOCR<br/>Selective Det + Rec (CPU / CUDA / ROCm)"]
+
+    MERGE["4. Schema &amp; Merge Engine (page-ordered)<br/>caption titles · header match · continuations · stacked headers"]
+    OUT(["5. Outputs<br/>Per-Schema CSVs · DataFrames · JSON · Markdown · Manifest · Debug Overlays"])
+
+    IN --> LOAD
+    LOAD -->|"Bounded window (--workers)"| GATE
+    GATE -->|"Digital bordered"| FAST
+    GATE -->|"Blank"| BLANK
+    GATE -->|"Layout gated"| ML
+    DIV -->|"Native text"| NAT
+    DIV -->|"Raster / scan"| OCR
+    FAST --> MERGE
+    NAT --> MERGE
+    OCR --> MERGE
+    MERGE --> OUT
+```
+
 ## Overview
 
 - Lightweight, pure-ONNX runtime built on `pypdfium2`, `opencv-python-headless`, `onnxruntime`, and `rapidocr` — no PyTorch, Java, Ghostscript, Poppler, or Tesseract required.

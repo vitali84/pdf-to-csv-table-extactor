@@ -61,38 +61,13 @@ Once the layout and OCR models you need are cached (or pre-installed with `pdf2c
 
 ## Pipeline Overview
 
-```text
-  Input: PDF / Image(s) / Folder / PIL.Image / bytes
-                   │
-                   ▼
-   1. Streaming loader (pypdfium2 raster + native text boxes, or PIL w/ EXIF & 3200px cap)
-                   │
-                   ▼   [Bounded in-flight window via --workers / -j / PDF2CSV_WORKERS]
-   2. Fast path vs. Visual Layout & Orientation Gate (--layout auto|always)
-          │
-          ├─► Clean pure-digital bordered page (--layout auto): 0 ms ONNX overhead
-          │     └─► OpenCV bordered grid + native PDFium word boxes
-          │
-          ├─► Blank scanned page: immediate exit (0 ms ONNX / OCR)
-          │
-          └─► Scans / images / hybrid / borderless / --layout always:
-                ├─► 2a. ONNX orientation classifier (0°/90°/180°/270° before deskew on scans &
-                │       unpopulated hybrid pages; OCR orientation fallback if conf < 0.70)
-                └─► 2b. ONNX visual layout detector (table, picture, caption, prose ROIs)
-                          │
-                          ▼
-   3. ROI-scoped table division (bordered grids, booktabs/borderless ROI grid, picture veto)
-          │
-          ├─► Native PDF tokens inside ROI (0 ms OCR)
-          └─► Whole-table ROI RapidOCR (selective Det + Rec; CPU / CUDA / ROCm)
-                   │
-                   ▼   [Reassembled in page order before merging]
-   4. Schema & merge engine (caption titles, header match, headerless continuations,
-                             banner strip, stacked header flatten)
-                   │
-                   ▼
-   5. Per-schema CSVs / Python objects + <stem>_manifest.json + optional debug overlays
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/vitali84/pdf-to-csv-table-extactor/master/images/pipeline_overview_dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/vitali84/pdf-to-csv-table-extactor/master/images/pipeline_overview_light.png" />
+    <img src="https://raw.githubusercontent.com/vitali84/pdf-to-csv-table-extactor/master/images/pipeline_overview_light.png" alt="pdf-to-csv-table-extractor pipeline overview: streaming loader, fast-path vs. ONNX orientation and visual layout gate, ROI-scoped table division and RapidOCR, schema merge engine, and multi-format outputs" width="760" />
+  </picture>
+</p>
 
 Summary of defaults:
 - `--layout auto` (default) skips visual ONNX models (`0 ms` overhead) on clean pure-digital bordered PDF pages and runs ONNX orientation + visual layout detection (GPU-accelerated when available) on scans, images, hybrid pages, and ambiguous/borderless digital pages to isolate table ROIs, veto embedded charts/pictures/2-column prose/flowcharts, and link external captions. Use `--layout always` (`PDF2CSV_LAYOUT=always`) to run layout detection on every non-blank page.
