@@ -2709,3 +2709,111 @@ def test_signal0_native_hint_skips_loading_default_en_rec_and_packs_dir_mtime_in
     os.utime(ka_dir, ns=(orig_dir_st.st_atime_ns, orig_dir_st.st_mtime_ns))
     _c1, e1 = list_installed_auto_probe_candidates(lang_dir=pack_root, engine="onnx")
     assert "ka" in e1
+
+
+def test_borderless_prose_rejected_in_fallback_and_promoted_roi_but_preserved_in_layout_table_roi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full-page fallback & promoted-text ROIs reject 2-col wrapped prose, while an explicit
+    layout-detected Table ROI preserves a genuine 2-col Field/Description borderless table.
+    """
+    import numpy as np
+    from PIL import Image
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+    from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
+    from pdf_table_extractor.layout import LayoutRegion, PageLayoutResult
+    from pdf_table_extractor.models import OcrToken, PageImage
+
+    page_w, page_h = 1000, 1200
+    prose_rows = [
+        ("The quarterly report discusses how", "Recent studies continue to demonstrate"),
+        ("market volatility affected regional", "that careful liquidity management helps"),
+        ("operating margins across several", "protect portfolios from unexpected"),
+        ("industrial sectors during the", "macroeconomic downturns throughout the"),
+        ("second half of the fiscal year.", "entire business cycle and beyond."),
+    ]
+    native_tokens: list[OcrToken] = []
+    for r, (left_txt, right_txt) in enumerate(prose_rows):
+        y1 = 150.0 + r * 55.0
+        native_tokens.append(OcrToken(left_txt, 110.0, y1, 460.0, y1 + 18.0, 1.0))
+        native_tokens.append(OcrToken(right_txt, 540.0, y1, 890.0, y1 + 18.0, 1.0))
+
+    page = PageImage(
+        page_number=1,
+        image_index=0,
+        image=Image.new("RGB", (page_w, page_h), (255, 255, 255)),
+        width=page_w,
+        height=page_h,
+        source_mode="render",
+        native_tokens=tuple(native_tokens),
+        has_native_text=True,
+    )
+    gray = np.full((page_h, page_w), 255, dtype=np.uint8)
+    backend = OpenCVBackend()
+    cfg = ExtractionConfig(device="cpu", borderless_tables=True, text_source="native")
+
+    # 1. Full-page OCR fallback rejects the 2-column wrapped-prose page.
+    empty_layout = PageLayoutResult(regions=(), tables=(), pictures=(), captions=())
+    monkeypatch.setattr(
+        backend,
+        "_get_page_tokens",
+        lambda *_a, **_kw: (list(native_tokens), False),
+    )
+    fb_tables, _ = backend._run_ocr_orientation_fallback(
+        page,
+        cfg,
+        _cpu_acc(),
+        empty_layout,
+        bordered_grids=[],
+        resolved_lang=None,
+        is_rtl=False,
+        effective_auto=None,
+        layout_used=[True],
+    )
+    assert fb_tables == []
+
+    # 2. Promoted-text borderless ROI rejects the 2-column wrapped-prose page.
+    promo_roi = LayoutRegion(label="Text", score=0.80, x1=100, y1=140, x2=900, y2=440)
+    monkeypatch.setattr(ob, "_find_promoted_borderless_rois", lambda *_a, **_kw: [promo_roi])
+    promo_tables, _, _ = backend._extract_layout_regions_and_grids(
+        page,
+        gray,
+        cfg,
+        _cpu_acc(),
+        empty_layout,
+        bordered_grids=[],
+        use_native_layer=True,
+        allow_ocr=False,
+        resolved_lang=None,
+        is_rtl=False,
+        effective_auto=None,
+        orientation_probe=None,
+    )
+    assert promo_tables == []
+
+    # 3. High-confidence layout-backed Table ROI preserves a 2-column borderless description table.
+    monkeypatch.setattr(ob, "_find_promoted_borderless_rois", lambda *_a, **_kw: [])
+    table_reg = LayoutRegion(label="Table", score=0.92, x1=100, y1=140, x2=900, y2=440)
+    table_layout = PageLayoutResult(
+        regions=(table_reg,),
+        tables=(table_reg,),
+        pictures=(),
+        captions=(),
+    )
+    roi_tables, _, _ = backend._extract_layout_regions_and_grids(
+        page,
+        gray,
+        cfg,
+        _cpu_acc(),
+        table_layout,
+        bordered_grids=[],
+        use_native_layer=True,
+        allow_ocr=False,
+        resolved_lang=None,
+        is_rtl=False,
+        effective_auto=None,
+        orientation_probe=None,
+    )
+    assert len(roi_tables) == 1
+    assert len(roi_tables[0].rows) == 5

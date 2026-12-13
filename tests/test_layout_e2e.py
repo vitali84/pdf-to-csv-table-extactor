@@ -266,3 +266,81 @@ def test_rotated_scans_layout_auto_exact_rotation_and_rows(
     assert len(tbl.rows) == 4
     assert list(tbl.schema.headers) == spec["headers"]
     assert tbl.rows == spec["rows"]
+
+
+def test_tall_scrolling_screenshot_e2e_merges_into_single_table(
+    shared_backend: OpenCVBackend,
+) -> None:
+    """A tall scrolling PNG table (1100x4600, aspect 4.2:1) slices cleanly at row gutters and
+    merges back into one continuous TableGroup with all 40 data rows intact.
+    """
+    import io
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    font_candidates = (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+    )
+    font: ImageFont.ImageFont | ImageFont.FreeTypeFont = ImageFont.load_default()
+    for candidate in font_candidates:
+        try:
+            font = ImageFont.truetype(candidate, 28)
+            break
+        except OSError:
+            continue
+
+    w, h = 1100, 4600
+    img = Image.new("RGB", (w, h), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+
+    col_xs = [60, 320, 620, 840, 1040]
+    row_h = 100
+    top = 120
+    n_data_rows = 40
+    total_rows = n_data_rows + 1
+
+    # Draw grid lines + header + 40 data rows.
+    bottom = top + total_rows * row_h
+    for r in range(total_rows + 1):
+        y = top + r * row_h
+        draw.line([(col_xs[0], y), (col_xs[-1], y)], fill=(40, 40, 40), width=2)
+    for x in col_xs:
+        draw.line([(x, top), (x, bottom)], fill=(40, 40, 40), width=2)
+
+    headers = ["Item", "Region", "Units", "Total"]
+    for c, text in enumerate(headers):
+        draw.text((col_xs[c] + 16, top + 32), text, fill=(0, 0, 0), font=font)
+
+    regions = ["North", "South", "East", "West"]
+    for i in range(1, n_data_rows + 1):
+        ry = top + i * row_h + 32
+        vals = [f"Item {i:02d}", regions[i % 4], str(100 + i * 3), f"${200 + i * 7}.00"]
+        for c, text in enumerate(vals):
+            draw.text((col_xs[c] + 16, ry), text, fill=(0, 0, 0), font=font)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+
+    res = extract_tables(
+        buf.getvalue(),
+        ExtractionConfig(
+            device="cpu",
+            layout="auto",
+            ocr_lang="en",
+            merge="schema",
+            max_image_dimension=3200,
+        ),
+        backend=shared_backend,
+    )
+
+    assert res.total_pages == 1
+    assert res.ocr_pages >= 2
+    assert len(res.groups) == 1
+    tbl = res.groups[0]
+    assert list(tbl.schema.headers) == headers
+    assert len(tbl.rows) == n_data_rows
+    assert tbl.rows[0][0] == "Item 01"
+    assert tbl.rows[-1][0] == "Item 40"
+

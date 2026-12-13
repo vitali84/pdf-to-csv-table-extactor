@@ -1010,3 +1010,162 @@ def test_inspect_pdf_preflight_and_concurrent_pdfium_safety(
         else:
             assert pf == (1, False)
             assert n_pages == 1
+
+
+def test_jpeg_draft_downscales_high_mp_phone_photo_with_exif(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """High-MP camera JPEGs use libjpeg DCT draft() pre-scaling before EXIF transpose & resize."""
+    import io
+
+    import numpy as np
+    from PIL import Image, JpegImagePlugin
+
+    from pdf_table_extractor.pdf_loader import _to_opaque_rgb, load_input_pages
+
+    draft_calls: list[tuple[str | None, tuple[int, int] | None, tuple[int, int]]] = []
+    real_draft = JpegImagePlugin.JpegImageFile.draft
+
+    def _spy_draft(
+        self: JpegImagePlugin.JpegImageFile,
+        mode: str | None,
+        size: tuple[int, int] | None,
+    ) -> object:
+        res = real_draft(self, mode, size)
+        draft_calls.append((mode, size, self.size))
+        return res
+
+    monkeypatch.setattr(JpegImagePlugin.JpegImageFile, "draft", _spy_draft)
+
+    # 1. 50 MP phone photo (8160x6120) stored landscape with EXIF Rotate 90 CW (tag 274 = 6).
+    img_50mp = Image.new("RGB", (8160, 6120), (240, 240, 240))
+    exif = img_50mp.getexif()
+    exif[274] = 6
+    buf_50mp = io.BytesIO()
+    img_50mp.save(buf_50mp, format="JPEG", quality=75, exif=exif)
+
+    pages, _, _, _ = load_input_pages(buf_50mp.getvalue(), max_image_dimension=3200)
+    assert len(pages) == 1
+    assert pages[0].image.mode == "RGB"
+    # EXIF Rotate 90 CW flips landscape 8160x6120 -> portrait 2400x3200.
+    assert pages[0].image.size == (2400, 3200)
+    assert draft_calls, "Expected Pillow JPEG draft() pre-scaling to run on 50 MP photo"
+    mode_arg, size_arg, post_draft_size = draft_calls[-1]
+    assert mode_arg == "RGB"
+    assert size_arg == (3200, 2400)
+    assert post_draft_size == (4080, 3060)
+
+    # 2. 200 MP phone photo (16320x12240) decodes at 1/4 DCT scale (4080x3060) -> 3200x2400.
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 210_000_000)
+    draft_calls.clear()
+    img_200mp = Image.new("RGB", (16320, 12240), (235, 235, 235))
+    buf_200mp = io.BytesIO()
+    img_200mp.save(buf_200mp, format="JPEG", quality=60)
+
+    pages_200, _, _, _ = load_input_pages(
+        buf_200mp.getvalue(),
+        max_page_pixels=210_000_000,
+        max_image_dimension=3200,
+    )
+    assert len(pages_200) == 1
+    assert pages_200[0].image.size == (3200, 2400)
+    assert draft_calls and draft_calls[-1][2] == (4080, 3060)
+
+    # 3. Low-RAM RGBA / LA / palette-transparency compositing matches alpha_composite on white.
+    arr = np.zeros((64, 64, 4), dtype=np.uint8)
+    arr[:, :, 0] = 60
+    arr[:, :, 1] = 120
+    arr[:, :, 2] = 200
+    arr[:, :, 3] = np.tile(np.linspace(0, 255, 64, dtype=np.uint8), (64, 1))
+    rgba = Image.fromarray(arr, "RGBA")
+    expected = Image.alpha_composite(
+        Image.new("RGBA", rgba.size, (255, 255, 255, 255)), rgba
+    ).convert("RGB")
+    actual = _to_opaque_rgb(rgba)
+    assert actual.mode == "RGB"
+    assert np.array_equal(np.asarray(actual), np.asarray(expected))
+
+    # Palette PNG with transparency also composites onto white.
+    pal = Image.new("P", (16, 16), 0)
+    pal.putpalette([0, 0, 0, 200, 10, 10] + [0] * (256 * 3 - 6))
+    pal.info["transparency"] = 0
+    pal_rgb = _to_opaque_rgb(pal)
+    assert pal_rgb.mode == "RGB"
+    assert pal_rgb.getpixel((0, 0)) == (255, 255, 255)
+
+
+def test_tall_scrolling_screenshot_slices_cleanly_at_row_gaps() -> None:
+    """Tall scrolling screenshots (h/w >= 3.0) slice vertically at inter-row gaps instead of
+    crushing width down to unreadable pixels, while normal portrait photos stay single-page.
+    """
+    import io
+
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    from pdf_table_extractor.pdf_loader import load_input_pages, open_input_pages
+
+    # 1. Synthetic tall scrolling table (1200x7200, aspect ratio 6.0):
+    #    60 dark text bands (each 40px tall) on 120px row pitch, with vertical gridlines.
+    w, h = 1200, 7200
+    tall = Image.new("RGB", (w, h), (255, 255, 255))
+    draw = ImageDraw.Draw(tall)
+    for x in (40, 400, 800, 1160):
+        draw.line([(x, 0), (x, h - 1)], fill=(180, 180, 180), width=2)
+    text_y_mask = np.zeros(h, dtype=bool)
+    for row_idx in range(60):
+        y0 = row_idx * 120 + 40
+        y1 = y0 + 36
+        text_y_mask[y0 : y1 + 1] = True
+        for col_x in (60, 420, 820):
+            # Alternating dark glyphs so horizontal gradient is high on text rows.
+            for gx in range(col_x, col_x + 260, 12):
+                draw.rectangle([gx, y0, gx + 6, y1], fill=(20, 20, 20))
+
+    buf = io.BytesIO()
+    tall.save(buf, format="PNG")
+    raw_png = buf.getvalue()
+
+    with open_input_pages(raw_png, max_image_dimension=3200) as opened:
+        strips = list(opened.pages)
+
+    assert len(strips) >= 3
+    assert [p.page_number for p in strips] == [1] * len(strips)
+    assert [p.image_index for p in strips] == list(range(len(strips)))
+    assert all(p.width == w for p in strips)
+    assert all(p.height <= 3200 for p in strips)
+    assert sum(p.height for p in strips) == h
+
+    # Every internal cut boundary must land outside text bands (zero split text rows).
+    cursor = 0
+    for strip in strips[:-1]:
+        cursor += strip.height
+        assert not text_y_mask[cursor], f"Vertical cut at y={cursor} split a text row!"
+        assert not text_y_mask[cursor - 1], f"Vertical cut at y={cursor} grazed a text row!"
+
+    # 2. Normal portrait image (2400x3600, aspect ratio 1.5 < 3.0) is NOT sliced.
+    portrait = Image.new("RGB", (2400, 3600), (250, 250, 250))
+    buf_p = io.BytesIO()
+    portrait.save(buf_p, format="PNG")
+    p_pages, _, _, _ = load_input_pages(buf_p.getvalue(), max_image_dimension=3200)
+    assert len(p_pages) == 1
+    assert p_pages[0].image.size == (2133, 3200)
+
+    # 3. Wide + tall 2x Retina scrolling screenshot (4000x16000, aspect 4.0) scales width to
+    #    3200 (preserving readability) and slices the resulting 12800px height into strips.
+    retina = Image.new("RGB", (4000, 16000), (255, 255, 255))
+    buf_r = io.BytesIO()
+    retina.save(buf_r, format="PNG")
+    r_pages, _, _, _ = load_input_pages(buf_r.getvalue(), max_image_dimension=3200)
+    assert len(r_pages) >= 4
+    assert all(p.width == 3200 for p in r_pages)
+    assert all(p.height <= 3200 for p in r_pages)
+    assert sum(p.height for p in r_pages) == 12800
+
+    # 4. Extremely tall strip exceeding max_pages raises ValueError (DoS protection).
+    extreme = Image.new("RGB", (600, 24000), (255, 255, 255))
+    buf_e = io.BytesIO()
+    extreme.save(buf_e, format="PNG")
+    with pytest.raises(ValueError, match="strips|max_pages"):
+        load_input_pages(buf_e.getvalue(), max_pages=3, max_image_dimension=3200)
+

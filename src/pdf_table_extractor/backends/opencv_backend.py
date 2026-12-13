@@ -3873,7 +3873,11 @@ class OpenCVBackend:
         rtl_flag = self._resolve_rtl_flag(config, resolved_lang, is_rtl, effective_auto)
 
         def _append_grid(
-            grid: DetectedGrid, tokens: list[OcrToken], *, used_native: bool
+            grid: DetectedGrid,
+            tokens: list[OcrToken],
+            *,
+            used_native: bool,
+            filter_borderless_prose: bool = True,
         ) -> ExtractedTable | None:
             tbl = map_tokens_to_table(
                 grid,
@@ -3885,6 +3889,7 @@ class OpenCVBackend:
                 implicit_rows=config.implicit_rows,
                 rtl=rtl_flag,
                 track_cell_confidences=not used_native,
+                filter_borderless_prose=filter_borderless_prose,
             )
             if tbl is not None:
                 extracted.append(tbl)
@@ -4029,7 +4034,15 @@ class OpenCVBackend:
                     )
                 )
                 for bl_grid in bl_grids:
-                    if _append_grid(bl_grid, roi_tokens, used_native=roi_used_native) is not None:
+                    if (
+                        _append_grid(
+                            bl_grid,
+                            roi_tokens,
+                            used_native=roi_used_native,
+                            filter_borderless_prose=is_promoted_text,
+                        )
+                        is not None
+                    ):
                         _mark_overlapping_grids_consumed(
                             bl_grid, vetoed_safe_grids, consumed_grid_indices
                         )

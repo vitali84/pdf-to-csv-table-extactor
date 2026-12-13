@@ -951,6 +951,86 @@ def _rebalance_border_straddling_tokens(
         cell_tokens[r][dst_c].append(tok)
 
 
+def _is_false_positive_borderless_prose(
+    grid: DetectedGrid,
+    rows: list[list[str]],
+    page_w: int,
+) -> bool:
+    """Detect borderless candidates caused by multi-column wrapped running prose.
+
+    Rejects 2-3 column newsletters, articles, or body-plus-sidebar regions where a wide
+    column (>= 25% of grid width) carries >= 3 lowercase-continuing wrapped prose lines,
+    while explicitly exempting:
+    - Wide structured spec/code tables (n_cols >= 4 with >= 3 compact other columns, median <= 12)
+    - Narrower financial/invoice blocks (w_norm < 0.60 with a numeric/currency other column)
+    """
+    if not grid.is_borderless:
+        return False
+    n_cols = grid.num_cols
+    w_norm = float(grid.x2 - grid.x1) / float(max(1, page_w))
+    if not (n_cols >= 2 and (w_norm >= 0.60 or (n_cols <= 3 and w_norm >= 0.42))):
+        return False
+
+    narrow_three_or_fewer = n_cols <= 3 and w_norm < 0.60
+    min_prose_words = 2 if narrow_three_or_fewer else 4
+    min_prose_chars = 12 if narrow_three_or_fewer else 22
+
+    prose_col_counts: dict[int, int] = {}
+    col_cell_lens: dict[int, list[int]] = {}
+    col_numeric_counts: dict[int, tuple[int, int]] = {}
+
+    for row in rows:
+        for c in range(min(n_cols, len(row))):
+            cell_txt = row[c].strip()
+            if not cell_txt:
+                continue
+            col_cell_lens.setdefault(c, []).append(len(cell_txt))
+            n_dig = sum(1 for ch in cell_txt if ch.isdigit())
+            n_alp = sum(1 for ch in cell_txt if ch.isalpha())
+            prev_num, prev_tot = col_numeric_counts.get(c, (0, 0))
+            is_num_cell = (n_dig >= 2 and n_alp <= 5) or (n_dig >= 1 and n_alp <= 2)
+            col_numeric_counts[c] = (prev_num + (1 if is_num_cell else 0), prev_tot + 1)
+
+            words = cell_txt.split()
+            if (
+                len(words) >= min_prose_words
+                and len(cell_txt) >= min_prose_chars
+                and n_alp >= 10
+                and n_alp > 2 * n_dig
+            ):
+                first_alpha = next((ch for ch in cell_txt if ch.isalpha()), "")
+                if first_alpha and first_alpha.islower():
+                    prose_col_counts[c] = prose_col_counts.get(c, 0) + 1
+
+    grid_w = max(1.0, float(grid.x2 - grid.x1))
+    for c, prose_rows in prose_col_counts.items():
+        if prose_rows < 3 or c + 1 >= len(grid.col_bounds):
+            continue
+        col_w_frac = float(grid.col_bounds[c + 1] - grid.col_bounds[c]) / grid_w
+        if col_w_frac < 0.25:
+            continue
+        # Exemption 1: wide structured spec/code tables (e.g. RFC bit-field tables).
+        if n_cols >= 4:
+            short_other_cols = sum(
+                1
+                for oc, lens in col_cell_lens.items()
+                if oc != c and len(lens) >= 3 and float(np.median(lens)) <= 12.0
+            )
+            if short_other_cols >= 3:
+                continue
+        # Exemption 2: 2-3 column financial/invoice blocks with a numeric/currency column.
+        if w_norm < 0.60:
+            has_numeric_other = any(
+                oc != c and tot >= 2 and (float(num) / float(tot)) >= 0.50
+                for oc, (num, tot) in col_numeric_counts.items()
+            )
+            if has_numeric_other:
+                continue
+        return True
+
+    return False
+
+
 def map_tokens_to_table(
     grid: DetectedGrid,
     tokens: list[OcrToken],
@@ -962,6 +1042,7 @@ def map_tokens_to_table(
     implicit_rows: bool = True,
     rtl: bool = False,
     track_cell_confidences: bool = False,
+    filter_borderless_prose: bool = True,
 ) -> ExtractedTable | None:
     """Populate a DetectedGrid's cells from full-page OCR tokens."""
     cell_tokens: list[list[list[OcrToken]]] = [
@@ -1052,6 +1133,12 @@ def map_tokens_to_table(
 
     populated_cells = sum(1 for row in rows for cell in row if cell.strip())
     if populated_cells < 2:
+        return None
+    if (
+        grid.is_borderless
+        and filter_borderless_prose
+        and _is_false_positive_borderless_prose(grid, rows, page.width)
+    ):
         return None
 
     col_spans = compute_column_x_spans(cell_bboxes)

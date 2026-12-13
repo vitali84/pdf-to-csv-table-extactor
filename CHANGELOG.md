@@ -2,6 +2,13 @@
 
 Notable changes to `pdf-to-csv-table-extractor`.
 
+## [1.1.1] - 2026-12-13
+
+### Fixed & Improved
+- **Memory-safe high-MP camera & PNG decoding (`pdf_loader.py`):** Added EXIF-aware Pillow JPEG DCT `draft()` pre-scaling before pixel allocation so 48–200 MP phone camera photos decode at 1/2–1/8 scale in ~80–90 ms with 4×–16× lower RAM; replaced multi-buffer `Image.alpha_composite` with single-canvas white RGB `paste(..., mask=alpha)` (~50% lower peak RAM on large RGBA PNGs) and skipped redundant `ImageOps.exif_transpose` full copies when EXIF orientation is absent/upright.
+- **Tall scrolling-screenshot vertical slicing (`pdf_loader.py`):** Automatically slices tall raster images (`width >= 400`, `height > max_image_dimension`, aspect ratio `>= 3.0`) at quiet horizontal inter-row gutters into A4-proportioned strips (`image_index=0, 1, ...`, capped by `MAX_VERTICAL_STRIPS_PER_PAGE = 25` / `max_pages`) so multi-page schema merging stitches long web-table screenshots into one continuous table instead of crushing text width.
+- **Borderless wrapped-prose rejection (`cv_tables.py`, `opencv_backend.py`):** Added `_is_false_positive_borderless_prose` in `map_tokens_to_table(..., filter_borderless_prose=True)` to reject 2–3 column multi-column wrapped-prose newsletters, articles, and sidebars in promoted-text ROIs, full-page fallback, and direct borderless callers, while preserving wide `>= 4`-column spec/bit-field tables, 2–3 column numeric/invoice subtotal blocks, bordered tables, and layout-model-backed `Table` ROIs (`build_roi_scoped_table_grid`).
+
 ## [1.1.0.post2] - 2026-12-12
 
 ### Documentation

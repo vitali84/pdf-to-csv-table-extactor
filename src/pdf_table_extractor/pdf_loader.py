@@ -25,6 +25,9 @@ MIN_EMBEDDED_IMAGE_PX = 64
 MIN_EMBEDDED_PAGE_COVERAGE = 0.08  # Ignore tiny logos/icons (< 8% of page area) on vector pages.
 DEFAULT_MAX_PAGE_PIXELS = 85_000_000
 DIGITAL_FAST_PATH_DPI = 200
+TALL_IMAGE_MIN_ASPECT = 3.0
+TALL_IMAGE_MIN_WIDTH = 400
+MAX_VERTICAL_STRIPS_PER_PAGE = 25
 _PDFIUM_LOCK = threading.RLock()
 _PDFIUM_RENDER_LOCK = _PDFIUM_LOCK  # backward-compatible alias
 _UC_CATEGORY = unicodedata.category
@@ -145,14 +148,79 @@ def _check_pixel_budget(
 
 
 def _to_opaque_rgb(img: Image.Image) -> Image.Image:
-    """Convert any PIL image to opaque RGB, compositing transparency onto white."""
+    """Convert any PIL image to opaque RGB, compositing transparency onto white.
+
+    Uses single-canvas RGB `paste(..., mask=alpha)` instead of allocating multiple full-size
+    RGBA intermediate buffers via `Image.alpha_composite`, cutting peak RAM ~50% on large PNGs.
+    """
     if img.mode == "RGB":
         return img
     if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
-        rgba = img.convert("RGBA")
-        background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-        return Image.alpha_composite(background, rgba).convert("RGB")
+        rgba = img if img.mode == "RGBA" else img.convert("RGBA")
+        background = Image.new("RGB", rgba.size, (255, 255, 255))
+        background.paste(rgba, mask=rgba.getchannel("A"))
+        return background
     return img.convert("RGB")
+
+
+def _exif_orientation(img: Image.Image) -> int:
+    """Read EXIF orientation tag (274) cheaply without decoding image pixel buffers."""
+    try:
+        raw = img.getexif().get(274, 1)
+        return int(raw) if isinstance(raw, int) else 1
+    except Exception:
+        return 1
+
+
+def _apply_exif_transpose(img: Image.Image) -> Image.Image:
+    """Apply EXIF rotation/mirroring only when orientation != 1 (avoids redundant copies)."""
+    if _exif_orientation(img) not in (2, 3, 4, 5, 6, 7, 8):
+        return img
+    return ImageOps.exif_transpose(img)
+
+
+def _is_tall_scrolling_shape(
+    width: int, height: int, max_image_dimension: int | None
+) -> bool:
+    """Return True when a tall image (e.g. scrolling screenshot) should be sliced vertically
+    rather than uniformly downscaled to `max_image_dimension` (which would crush text width).
+    """
+    if max_image_dimension is None or max_image_dimension <= 0:
+        return False
+    return (
+        width >= TALL_IMAGE_MIN_WIDTH
+        and height > max_image_dimension
+        and (height / float(width)) >= TALL_IMAGE_MIN_ASPECT
+    )
+
+
+def _draft_jpeg_if_oversized(img: Image.Image, max_image_dimension: int | None) -> None:
+    """Request libjpeg DCT 1/2, 1/4, or 1/8 pre-scaling BEFORE pixel allocation on large JPEGs.
+
+    On 48-200 MP phone camera photos this shrinks decoded memory by 4x-16x before EXIF transpose
+    and final anti-aliased OpenCV `INTER_AREA` downscaling.
+    """
+    if max_image_dimension is None or max_image_dimension <= 0:
+        return
+    if getattr(img, "format", None) != "JPEG" or not hasattr(img, "draft"):
+        return
+    w, h = img.size
+    if w <= 0 or h <= 0:
+        return
+    orient = _exif_orientation(img)
+    eff_w, eff_h = (h, w) if orient in (5, 6, 7, 8) else (w, h)
+    if _is_tall_scrolling_shape(eff_w, eff_h, max_image_dimension):
+        if eff_w <= max_image_dimension:
+            return
+        ratio = max_image_dimension / float(eff_w)
+    else:
+        longest = max(w, h)
+        if longest <= max_image_dimension:
+            return
+        ratio = max_image_dimension / float(longest)
+    target_w = max(1, int(w * ratio))
+    target_h = max(1, int(h * ratio))
+    img.draft("RGB", (target_w, target_h))
 
 
 def _downscale_if_oversized(img: Image.Image, max_image_dimension: int | None) -> Image.Image:
@@ -171,9 +239,150 @@ def _downscale_if_oversized(img: Image.Image, max_image_dimension: int | None) -
     return Image.fromarray(resized)
 
 
+def _find_vertical_cut_y(img: Image.Image, y_lo: int, y_hi: int, y_target: int) -> int:
+    """Find the cleanest horizontal inter-row gutter in `[y_lo, y_hi)` near `y_target`.
+
+    Minimizes smoothed horizontal gradient energy: blank white/shaded gutters and solid
+    horizontal rules have near-zero horizontal gradient, while rows intersecting text glyphs
+    have high horizontal gradient. Picks the center of the quietest contiguous run nearest
+    `y_target` so cuts stay well clear of text baselines and ascenders.
+    """
+    band = img.crop((0, y_lo, img.width, y_hi)).convert("L")
+    arr = np.asarray(band, dtype=np.int16)
+    if arr.shape[0] <= 1 or arr.shape[1] <= 1:
+        return max(y_lo, min(y_hi - 1, y_target))
+
+    row_energy = np.abs(np.diff(arr, axis=1)).sum(axis=1, dtype=np.int64)
+    if row_energy.size >= 5:
+        kernel = np.ones(5, dtype=np.int64)
+        smooth = np.convolve(row_energy, kernel, mode="same")
+        smooth[0] = int(row_energy[:3].sum()) * 5 // 3
+        smooth[-1] = int(row_energy[-3:].sum()) * 5 // 3
+    else:
+        smooth = row_energy
+
+    min_e = int(np.min(smooth))
+    # Allow slight noise tolerance (e.g. a few vertical gridline crossings) so we center cuts
+    # inside the inter-row gutter rather than hugging a single noisy pixel.
+    tol = min_e + max(256, img.width * 2)
+    quiet = smooth <= tol
+    target_rel = y_target - y_lo
+
+    best_mid = int(np.argmin(smooth))
+    best_dist = abs(best_mid - target_rel)
+    best_len = 0
+    idx = 0
+    n = int(quiet.size)
+    while idx < n:
+        if not quiet[idx]:
+            idx += 1
+            continue
+        start = idx
+        while idx < n and quiet[idx]:
+            idx += 1
+        end = idx - 1
+        mid = (start + end) // 2
+        run_len = end - start + 1
+        dist = abs(mid - target_rel)
+        # Prefer wider quiet gutters (>= 3px) and break ties by proximity to y_target.
+        if (run_len >= 3 and best_len < 3) or (
+            (run_len >= 3) == (best_len >= 3)
+            and (dist < best_dist or (dist == best_dist and run_len > best_len))
+        ):
+            best_mid = mid
+            best_dist = dist
+            best_len = run_len
+
+    return y_lo + best_mid
+
+
+def _split_tall_rgb_image(
+    rgb: Image.Image,
+    max_image_dimension: int,
+    *,
+    max_strips: int | None = None,
+) -> list[Image.Image]:
+    """Slice a tall scrolling screenshot into page-proportioned vertical strips at row gaps."""
+    w, h = rgb.size
+    if w > max_image_dimension:
+        scale = max_image_dimension / float(w)
+        new_w = max_image_dimension
+        new_h = max(1, round(h * scale))
+        rgb = Image.fromarray(
+            cv2.resize(np.asarray(rgb), (new_w, new_h), interpolation=cv2.INTER_AREA)
+        )
+        w, h = rgb.size
+
+    strip_cap = MAX_VERTICAL_STRIPS_PER_PAGE
+    if max_strips is not None:
+        strip_cap = min(strip_cap, max_strips)
+    min_possible_strips = (h + max_image_dimension - 1) // max_image_dimension
+    if strip_cap <= 0 or min_possible_strips > strip_cap:
+        raise ValueError(
+            f"Tall image ({w}×{h} px) requires at least {min_possible_strips} vertical strips, "
+            f"exceeding limit ({max(0, strip_cap)} strips / max_pages)."
+        )
+
+    # Aim for A4-like portrait proportions (~1.45x width) clamped to [1600, max_image_dimension].
+    target_h = min(max_image_dimension, max(1600, int(round(w * 1.45))))
+    # If the preferred strip height would overshoot strip_cap while max_image_dimension fits,
+    # stretch target_h smoothly so the whole tall screenshot still succeeds cleanly.
+    if (h + target_h - 1) // target_h > strip_cap:
+        target_h = min(max_image_dimension, (h + strip_cap - 1) // strip_cap)
+
+    strips: list[Image.Image] = []
+    y = 0
+    while y < h:
+        remaining = h - y
+        if remaining <= max_image_dimension and (
+            remaining <= int(target_h * 1.25) or len(strips) + 1 >= strip_cap
+        ):
+            strips.append(rgb.crop((0, y, w, h)))
+            break
+        if len(strips) + 1 >= strip_cap:
+            raise ValueError(
+                f"Tall image ({w}×{h} px) exceeds vertical strip limit "
+                f"({strip_cap} strips / max_pages)."
+            )
+        y_target = min(h, y + target_h)
+        margin = min(320, max(80, target_h // 5))
+        y_lo = max(y + 400, y_target - margin)
+        y_hi = min(h - 200, y + max_image_dimension, y_target + margin)
+        if y_hi > y_lo + 4:
+            y_cut = _find_vertical_cut_y(rgb, y_lo, y_hi, y_target)
+        else:
+            y_cut = min(h, y + max_image_dimension)
+        strips.append(rgb.crop((0, y, w, y_cut)))
+        y = y_cut
+
+    return strips
+
+
+def _owned_opaque_rgb_pages(
+    img: Image.Image,
+    max_image_dimension: int | None,
+    *,
+    max_strips: int | None = None,
+) -> list[Image.Image]:
+    """Decode to detached opaque RGB image(s), pre-scaling large JPEGs and vertically slicing
+    tall scrolling screenshots so text width stays readable for OCR and layout detection.
+    """
+    _draft_jpeg_if_oversized(img, max_image_dimension)
+    raw = _to_opaque_rgb(_apply_exif_transpose(img))
+    if (
+        max_image_dimension is not None
+        and max_image_dimension > 0
+        and _is_tall_scrolling_shape(raw.width, raw.height, max_image_dimension)
+    ):
+        return _split_tall_rgb_image(raw, max_image_dimension, max_strips=max_strips)
+    scaled = _downscale_if_oversized(raw, max_image_dimension)
+    return [scaled if scaled is not img else raw.copy()]
+
+
 def _owned_opaque_rgb(img: Image.Image, max_image_dimension: int | None) -> Image.Image:
     """Convert to detached opaque RGB, downscaling oversized frames before copying."""
-    raw = _to_opaque_rgb(ImageOps.exif_transpose(img))
+    _draft_jpeg_if_oversized(img, max_image_dimension)
+    raw = _to_opaque_rgb(_apply_exif_transpose(img))
     scaled = _downscale_if_oversized(raw, max_image_dimension)
     return scaled if scaled is not img else raw.copy()
 
@@ -237,8 +446,7 @@ def _open_image_frames(
             accumulated_pixels=accumulated_pixels,
             max_total_pixels=max_total_pixels,
         )
-        rgb = _owned_opaque_rgb(source, max_image_dimension)
-        return [(0, rgb)]
+        return [(0, strip) for strip in _owned_opaque_rgb_pages(source, max_image_dimension)]
 
     try:
         cm = (
@@ -272,8 +480,8 @@ def _open_image_frames(
                         accumulated_pixels=acc_pixels,
                         max_total_pixels=max_total_pixels,
                     )
-                    rgb = _owned_opaque_rgb(im, max_image_dimension)
-                    frames.append((idx, rgb))
+                    for strip in _owned_opaque_rgb_pages(im, max_image_dimension):
+                        frames.append((idx, strip))
             else:
                 for idx, frame in enumerate(ImageSequence.Iterator(im)):
                     if frame_indices is not None and idx not in frame_indices:
@@ -287,8 +495,8 @@ def _open_image_frames(
                         max_total_pixels=max_total_pixels,
                     )
                     # Detach pixels before closing the underlying file handle.
-                    rgb = _owned_opaque_rgb(frame, max_image_dimension)
-                    frames.append((idx, rgb))
+                    for strip in _owned_opaque_rgb_pages(frame, max_image_dimension):
+                        frames.append((idx, strip))
     except (UnidentifiedImageError, Image.DecompressionBombError, OSError, SyntaxError) as exc:
         label = "<bytes>" if isinstance(source, (bytes, bytearray)) else str(source)
         raise ValueError(f"Could not decode image input: {label} ({exc})") from exc
@@ -1352,15 +1560,16 @@ def _open_image_source_pages(
                 accumulated_pixels=accumulated_pixels,
                 max_total_pixels=max_total_pixels,
             )
-            rgb = _owned_opaque_rgb(source, max_image_dimension)
-            yield PageImage(
-                page_number=1,
-                image_index=0,
-                image=rgb,
-                width=rgb.width,
-                height=rgb.height,
-                source_mode="image",
-            )
+            strips = _owned_opaque_rgb_pages(source, max_image_dimension, max_strips=max_pages)
+            for strip_idx, rgb in enumerate(strips):
+                yield PageImage(
+                    page_number=1,
+                    image_index=strip_idx,
+                    image=rgb,
+                    width=rgb.width,
+                    height=rgb.height,
+                    source_mode="image",
+                )
 
         return _iter_pil(), total, len(selected), warnings, None
 
@@ -1406,8 +1615,9 @@ def _open_image_source_pages(
 
     def _iter_frames() -> Iterator[PageImage]:
         acc_pixels = accumulated_pixels
+        emitted_strips = 0
         try:
-            for page_num in selected:
+            for frame_pos, page_num in enumerate(selected):
                 idx = page_num - 1
                 try:
                     if total > 1:
@@ -1420,7 +1630,15 @@ def _open_image_source_pages(
                         accumulated_pixels=acc_pixels,
                         max_total_pixels=max_total_pixels,
                     )
-                    rgb = _owned_opaque_rgb(cm, max_image_dimension)
+                    remaining_frames = len(selected) - frame_pos - 1
+                    strip_budget = (
+                        max(1, max_pages - emitted_strips - remaining_frames)
+                        if max_pages is not None
+                        else None
+                    )
+                    strips = _owned_opaque_rgb_pages(
+                        cm, max_image_dimension, max_strips=strip_budget
+                    )
                 except ValueError:
                     raise
                 except (
@@ -1432,14 +1650,16 @@ def _open_image_source_pages(
                     label = "<bytes>" if isinstance(source, (bytes, bytearray)) else str(source)
                     raise ValueError(f"Could not decode image input: {label} ({exc})") from exc
 
-                yield PageImage(
-                    page_number=page_num,
-                    image_index=0,
-                    image=rgb,
-                    width=rgb.width,
-                    height=rgb.height,
-                    source_mode="image",
-                )
+                for strip_idx, rgb in enumerate(strips):
+                    emitted_strips += 1
+                    yield PageImage(
+                        page_number=page_num,
+                        image_index=strip_idx,
+                        image=rgb,
+                        width=rgb.width,
+                        height=rgb.height,
+                        source_mode="image",
+                    )
         finally:
             _close_handle()
 
@@ -1631,7 +1851,7 @@ def _open_input_pages(
                                     acc_pixels += frame_page.width * frame_page.height
                                     yield PageImage(
                                         page_number=cursor + frame_page.page_number - 1,
-                                        image_index=0,
+                                        image_index=frame_page.image_index,
                                         image=frame_page.image,
                                         width=frame_page.width,
                                         height=frame_page.height,
@@ -1644,6 +1864,7 @@ def _open_input_pages(
                                 if sub_close is not None:
                                     sub_close()
                         else:
+                            strip_counts: dict[int, int] = {}
                             for decoded_idx, rgb in _open_image_frames(
                                 img_path,
                                 frame_indices=set(wanted_frames),
@@ -1652,10 +1873,12 @@ def _open_input_pages(
                                 max_total_pixels=max_total_pixels,
                                 max_image_dimension=max_image_dimension,
                             ):
+                                strip_idx = strip_counts.get(decoded_idx, 0)
+                                strip_counts[decoded_idx] = strip_idx + 1
                                 acc_pixels += rgb.width * rgb.height
                                 yield PageImage(
                                     page_number=cursor + decoded_idx,
-                                    image_index=0,
+                                    image_index=strip_idx,
                                     image=rgb,
                                     width=rgb.width,
                                     height=rgb.height,

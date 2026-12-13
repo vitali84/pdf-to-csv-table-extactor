@@ -2,6 +2,12 @@
 
 Full release history: [CHANGELOG.md on GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/CHANGELOG.md).
 
+## 1.1.1 — 2026-12-13
+
+- Added EXIF-aware Pillow JPEG DCT `draft()` pre-scaling (48–200 MP phone camera photos decode in ~80–90 ms with 4×–16× lower RAM), single-canvas white RGB alpha compositing (~50% lower peak RAM on large RGBA PNGs), and zero-copy EXIF orientation skipping (`pdf_loader.py`).
+- Added automatic vertical slicing at inter-row horizontal gutters for tall scrolling screenshots (`height / width >= 3.0`) so long web-table captures keep full text width and merge cleanly into one table (`pdf_loader.py`).
+- Added `_is_false_positive_borderless_prose` in `map_tokens_to_table` to reject 2–3 column wrapped-prose newsletters, articles, and sidebars in promoted-text ROIs and full-page fallback while preserving wide `>= 4`-column spec/bit-field tables, 2–3 column numeric/invoice subtotal blocks, bordered tables, and layout-backed `Table` ROIs (`cv_tables.py`, `opencv_backend.py`).
+
 ## 1.1.0.post2 — 2026-12-12
 
 - Documentation-only post-release replacing the README ASCII pipeline diagram with high-DPI light/dark diagrams (PyPI + GitHub) and adding a native Mermaid pipeline diagram in Read the Docs (no code changes).

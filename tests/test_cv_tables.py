@@ -856,3 +856,178 @@ def test_has_suspicious_digital_bordered_grid() -> None:
             y1 = 100 + r * 50 + 12
             clean_tokens.append(OcrToken(f"v{r}{c}", x1, y1, x1 + 40, y1 + 20, 1.0))
     assert has_suspicious_digital_bordered_grid([clean_grid], clean_tokens) is False
+
+
+def test_borderless_prose_filter_rejects_newsletters_and_preserves_real_tables() -> None:
+    """Borderless wrapped-prose filter rejects 2-3 col newsletters/articles/sidebars while
+    preserving wide >=4-col spec/bitfield tables, 2-3 col numeric/invoice blocks, bordered
+    tables, and layout-backed Table ROIs (filter_borderless_prose=False).
+    """
+    from PIL import Image
+
+    from pdf_table_extractor.models import PageImage
+
+    page_w, page_h = 1000, 1200
+    page = PageImage(
+        page_number=1,
+        image_index=0,
+        image=Image.new("RGB", (page_w, page_h), (255, 255, 255)),
+        width=page_w,
+        height=page_h,
+        source_mode="image",
+    )
+
+    def _tokens_for_grid(
+        grid: DetectedGrid, matrix: list[list[str]], *, pad: float = 8.0
+    ) -> list[OcrToken]:
+        toks: list[OcrToken] = []
+        for r, row in enumerate(matrix):
+            y1 = float(grid.row_bounds[r] + 10)
+            y2 = y1 + 18.0
+            for c, txt in enumerate(row):
+                if not txt:
+                    continue
+                x1 = float(grid.col_bounds[c] + pad)
+                x2 = float(grid.col_bounds[c + 1] - pad)
+                toks.append(OcrToken(txt, x1, y1, x2, y2, 0.99))
+        return toks
+
+    # 1. Wide 2-col wrapped-prose article (w_norm = 0.80 >= 0.60) -> REJECTED.
+    article_grid = DetectedGrid(
+        x1=100,
+        y1=100,
+        x2=900,
+        y2=400,
+        row_bounds=tuple(100 + i * 50 for i in range(7)),
+        col_bounds=(100, 480, 900),
+        is_borderless=True,
+    )
+    article_rows = [
+        ["The quarterly report discusses how", "Recent studies continue to demonstrate"],
+        ["market volatility affected regional", "that careful liquidity management helps"],
+        ["operating margins across several", "protect portfolios from unexpected"],
+        ["industrial sectors during the", "macroeconomic downturns throughout the"],
+        ["second half of the fiscal year.", "entire business cycle and beyond."],
+        ["Management expects steady growth.", "Analysts remain broadly optimistic."],
+    ]
+    article_toks = _tokens_for_grid(article_grid, article_rows, pad=25.0)
+    assert (
+        map_tokens_to_table(
+            article_grid, article_toks, page, table_index=1, backend_name="opencv"
+        )
+        is None
+    )
+    # Same candidate via detect_borderless_tables() -> map_tokens_to_table() is also rejected.
+    detected_article = detect_borderless_tables(page, article_toks, [])
+    assert detected_article, "Expected detect_borderless_tables to see the 2-col alignment"
+    for g in detected_article:
+        assert (
+            map_tokens_to_table(g, article_toks, page, table_index=1, backend_name="opencv")
+            is None
+        )
+
+    # 2. Narrower 5x3 newsletter + sidebar (w_norm = 0.49, 0.42 <= w_norm < 0.60) -> REJECTED.
+    news_grid = DetectedGrid(
+        x1=440,
+        y1=400,
+        x2=930,
+        y2=650,
+        row_bounds=tuple(400 + i * 50 for i in range(6)),
+        col_bounds=(440, 620, 740, 930),
+        is_borderless=True,
+    )
+    news_rows = [
+        ["Transfer Research", "", "SPOTLIGHT"],
+        ["(STTR) program", "", "3 New Resource"],
+        ["supports the work", "", "Enhances Tools"],
+        ["development and", "", "4 NIAAA Expands"],
+        ["commercialization of", "", "Factsheet News"],
+    ]
+    news_toks = _tokens_for_grid(news_grid, news_rows)
+    assert (
+        map_tokens_to_table(news_grid, news_toks, page, table_index=1, backend_name="opencv")
+        is None
+    )
+
+    # 3. Exemption A: 6-col borderless RFC bit-field table (5 compact cols + wrapped Description
+    #    column with lowercase continuations, w_norm = 0.75) -> PRESERVED.
+    rfc_grid = DetectedGrid(
+        x1=110,
+        y1=400,
+        x2=860,
+        y2=880,
+        row_bounds=tuple(400 + i * 60 for i in range(9)),
+        col_bounds=(110, 180, 250, 320, 390, 460, 860),
+        is_borderless=True,
+    )
+    rfc_rows = [
+        ["0", "0", "1", "0", "0", "Unused."],
+        ["0", "0", "1", "0", "1", "The Gregorian time-based UUID specified in"],
+        ["0", "0", "1", "0", "2", "this document for timestamp ordering."],
+        ["0", "0", "1", "0", "3", "Reserved for DCE Security version, with"],
+        ["0", "0", "1", "0", "4", "embedded POSIX UUIDs specified here."],
+        ["0", "0", "1", "0", "5", "The name-based version specified in this"],
+        ["0", "0", "1", "0", "6", "document that uses MD5 hashing rules."],
+        ["0", "0", "1", "0", "7", "Reserved for future UUID definition."],
+    ]
+    rfc_tbl = map_tokens_to_table(
+        rfc_grid, _tokens_for_grid(rfc_grid, rfc_rows), page, table_index=1, backend_name="opencv"
+    )
+    assert rfc_tbl is not None
+    assert len(rfc_tbl.rows) == 8
+    assert rfc_tbl.num_columns == 6
+
+    # 4. Exemption B: 5x2 financial/invoice subtotal block (w_norm = 0.49 < 0.60) with wrapped
+    #    lowercase labels + numeric/currency column -> PRESERVED.
+    inv_grid = DetectedGrid(
+        x1=420,
+        y1=700,
+        x2=910,
+        y2=950,
+        row_bounds=tuple(700 + i * 50 for i in range(6)),
+        col_bounds=(420, 740, 910),
+        is_borderless=True,
+    )
+    inv_rows = [
+        ["auf Betrag von frs.", "207.30"],
+        ["netto rabatt abzug", "3393.40"],
+        ["warenumsatz steuer", "136.--"],
+        ["spesen verpackung", "45.--"],
+        ["restbetrag netto", "3074.40"],
+    ]
+    inv_tbl = map_tokens_to_table(
+        inv_grid, _tokens_for_grid(inv_grid, inv_rows), page, table_index=1, backend_name="opencv"
+    )
+    assert inv_tbl is not None
+    assert len(inv_tbl.rows) == 5
+    assert inv_tbl.num_columns == 2
+
+    # 5. Bordered tables (is_borderless=False) and layout-backed Table ROIs
+    #    (filter_borderless_prose=False) are never dropped by the borderless prose filter.
+    bordered_article = DetectedGrid(
+        x1=article_grid.x1,
+        y1=article_grid.y1,
+        x2=article_grid.x2,
+        y2=article_grid.y2,
+        row_bounds=article_grid.row_bounds,
+        col_bounds=article_grid.col_bounds,
+        is_borderless=False,
+    )
+    assert (
+        map_tokens_to_table(
+            bordered_article, article_toks, page, table_index=1, backend_name="opencv"
+        )
+        is not None
+    )
+    assert (
+        map_tokens_to_table(
+            article_grid,
+            article_toks,
+            page,
+            table_index=1,
+            backend_name="opencv",
+            filter_borderless_prose=False,
+        )
+        is not None
+    )
+
