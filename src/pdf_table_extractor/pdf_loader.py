@@ -179,9 +179,7 @@ def _apply_exif_transpose(img: Image.Image) -> Image.Image:
     return ImageOps.exif_transpose(img)
 
 
-def _is_tall_scrolling_shape(
-    width: int, height: int, max_image_dimension: int | None
-) -> bool:
+def _is_tall_scrolling_shape(width: int, height: int, max_image_dimension: int | None) -> bool:
     """Return True when a tall image (e.g. scrolling screenshot) should be sliced vertically
     rather than uniformly downscaled to `max_image_dimension` (which would crush text width).
     """

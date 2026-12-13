@@ -912,9 +912,7 @@ def test_borderless_prose_filter_rejects_newsletters_and_preserves_real_tables()
     ]
     article_toks = _tokens_for_grid(article_grid, article_rows, pad=25.0)
     assert (
-        map_tokens_to_table(
-            article_grid, article_toks, page, table_index=1, backend_name="opencv"
-        )
+        map_tokens_to_table(article_grid, article_toks, page, table_index=1, backend_name="opencv")
         is None
     )
     # Same candidate via detect_borderless_tables() -> map_tokens_to_table() is also rejected.
@@ -922,8 +920,7 @@ def test_borderless_prose_filter_rejects_newsletters_and_preserves_real_tables()
     assert detected_article, "Expected detect_borderless_tables to see the 2-col alignment"
     for g in detected_article:
         assert (
-            map_tokens_to_table(g, article_toks, page, table_index=1, backend_name="opencv")
-            is None
+            map_tokens_to_table(g, article_toks, page, table_index=1, backend_name="opencv") is None
         )
 
     # 2. Narrower 5x3 newsletter + sidebar (w_norm = 0.49, 0.42 <= w_norm < 0.60) -> REJECTED.
@@ -1030,4 +1027,3 @@ def test_borderless_prose_filter_rejects_newsletters_and_preserves_real_tables()
         )
         is not None
     )
-

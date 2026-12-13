@@ -1168,4 +1168,3 @@ def test_tall_scrolling_screenshot_slices_cleanly_at_row_gaps() -> None:
     extreme.save(buf_e, format="PNG")
     with pytest.raises(ValueError, match="strips|max_pages"):
         load_input_pages(buf_e.getvalue(), max_pages=3, max_image_dimension=3200)
-

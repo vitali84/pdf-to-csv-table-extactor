@@ -343,4 +343,3 @@ def test_tall_scrolling_screenshot_e2e_merges_into_single_table(
     assert len(tbl.rows) == n_data_rows
     assert tbl.rows[0][0] == "Item 01"
     assert tbl.rows[-1][0] == "Item 40"
-
