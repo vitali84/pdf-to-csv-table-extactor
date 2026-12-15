@@ -2817,3 +2817,247 @@ def test_borderless_prose_rejected_in_fallback_and_promoted_roi_but_preserved_in
     )
     assert len(roi_tables) == 1
     assert len(roi_tables[0].rows) == 5
+
+
+def test_auto_lang_ignores_low_conf_ja_hallucinations_and_defers_lock_on_degraded_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Low-confidence PP-OCRv6 Hiragana/Katakana hallucinations must not classify as 'ja', and
+    when page 1 fails both v6 and all script probes, auto-detect defers locking (capped at 3
+    pages) so page 2 can still lock onto Arabic/Persian/Hebrew instead of poisoning the whole PDF.
+    """
+    import numpy as np
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+    from pdf_table_extractor.backends.opencv_backend import AutoLangState, OpenCVBackend
+    from pdf_table_extractor.languages import resolve_rapidocr_config
+
+    backend = OpenCVBackend()
+    acc = _cpu_acc()
+    v6_cfg = resolve_rapidocr_config("en")
+    ar_cfg = resolve_rapidocr_config("ar")
+    cfg = ExtractionConfig(device="cpu", ocr_lang="auto")
+    crops = [np.full((32, 160, 3), 255, dtype=np.uint8) for _ in range(5)]
+
+    monkeypatch.setattr(ob, "list_installed_auto_probe_candidates", lambda **_kw: (["ar"], []))
+
+    # 1. Confident English crops + low-conf (<0.70) Hiragana hallucinations (2/6 = 0.33 low_ratio
+    #    -> enters Case C where ar fails, v6 IS credible at 0.945 med) -> locks 'en', NEVER 'ja'.
+    state_halluc = AutoLangState()
+    crops_6 = [np.full((32, 160, 3), 255, dtype=np.uint8) for _ in range(6)]
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda _crops, *_a, **_kw: (
+            (
+                [
+                    "Quarterly Report",
+                    "Revenue Summary",
+                    "Total Sales",
+                    "Net Margin",
+                    "A33つ",
+                    "Rらっっ",
+                ],
+                [0.96, 0.95, 0.94, 0.93, 0.55, 0.32],
+            )
+            if len(_crops) == 6
+            else (["ok"] * len(_crops), [0.95] * len(_crops))
+        ),
+    )
+    monkeypatch.setattr(
+        backend,
+        "_probe_candidate_rec",
+        lambda *_a, **_kw: (0.20, 0, ar_cfg, "", [""] * 6, [0.1] * 6, None, []),
+    )
+    backend._auto_detect_and_recognize(crops_6, cfg, acc, v6_cfg, None, state_halluc)
+    assert state_halluc.locked is True
+    assert state_halluc.detected_code == "en"
+
+    # 2. Degraded page 1 where v6 hallucinates low-conf Japanese AND ar scores < 0.72 ->
+    #    must NOT lock onto v6/'ja'; clean page 2 then probes & locks onto 'ar'.
+    state_multi = AutoLangState()
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda _crops, *_a, **_kw: (
+            ["A33つ", "Rらっっ", "かう", "100", "こ"],
+            [0.55, 0.32, 0.12, 0.85, 0.21],
+        ),
+    )
+    monkeypatch.setattr(
+        backend,
+        "_probe_candidate_rec",
+        lambda *_a, **_kw: (
+            0.48,
+            8,
+            ar_cfg,
+            "ي ل ا ع",
+            ["ي ل ا ع"] * 5,
+            [0.48] * 5,
+            None,
+            [0, 1, 2],
+        ),
+    )
+    backend._auto_detect_and_recognize(crops, cfg, acc, v6_cfg, None, state_multi)
+    assert state_multi.locked is False
+    assert state_multi.detected_code is None
+
+    # Page 2 is upright & readable Arabic -> probes and locks 'ar' cleanly.
+    monkeypatch.setattr(
+        backend,
+        "_probe_candidate_rec",
+        lambda *_a, **_kw: (
+            0.96,
+            18,
+            ar_cfg,
+            "الإجمالي الكمية الفئة",
+            ["الإجمالي", "الكمية", "الفئة", "100", "حاسوب"],
+            [0.97, 0.98, 0.95, 0.99, 0.96],
+            None,
+            [0, 1, 2, 4],
+        ),
+    )
+    backend._auto_detect_and_recognize(crops, cfg, acc, v6_cfg, None, state_multi)
+    assert state_multi.locked is True
+    assert state_multi.detected_code == "ar"
+
+    # 3. Repeatedly degraded pages cap deferred fallback probes at 3 pages (avoiding 15-page
+    #    probe loops on blurry faxes) and still never label low-conf garbage as 'ja'.
+    state_cap = AutoLangState()
+    monkeypatch.setattr(
+        backend,
+        "_probe_candidate_rec",
+        lambda *_a, **_kw: (0.20, 0, ar_cfg, "", [""] * 5, [0.1] * 5, None, []),
+    )
+    backend._auto_detect_and_recognize(crops, cfg, acc, v6_cfg, None, state_cap)
+    assert state_cap.locked is False
+    backend._auto_detect_and_recognize(crops, cfg, acc, v6_cfg, None, state_cap)
+    assert state_cap.locked is False
+    backend._auto_detect_and_recognize(crops, cfg, acc, v6_cfg, None, state_cap)
+    assert state_cap.locked is True
+    assert state_cap.detected_code == "en"
+
+
+def test_moderate_conf_doc_ori_rotation_keeps_orientation_probe_and_undoes_wrong_180_flip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Moderate-confidence (0.70-0.84) non-0 doc_ori rotations keep orientation_probe active so
+    OCR can correct a wrong flip; undoing a bogus 180 flip leaves rotated_page capture empty
+    (never emitting a '0 deg' rotation warning), while >=0.85 doc_ori skips the probe.
+    """
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
+    from pdf_table_extractor.layout import OrientationPrediction, PageLayoutResult
+    from pdf_table_extractor.models import PageImage
+
+    backend = OpenCVBackend()
+    acc = _cpu_acc()
+    cfg = ExtractionConfig(device="cpu", auto_rotate=True, deskew=False, ocr_lang="auto")
+    page = PageImage(
+        page_number=1,
+        image_index=0,
+        image=Image.new("RGB", (600, 800), (255, 255, 255)),
+        width=600,
+        height=800,
+        source_mode="image",
+    )
+    # Add dark ink so the page is not treated as blank.
+    px = page.image.load()
+    assert px is not None
+    for y in range(100, 300, 4):
+        for x in range(80, 520, 4):
+            px[x, y] = (20, 20, 20)
+
+    empty_layout = PageLayoutResult(regions=(), tables=(), pictures=(), captions=())
+    fake_detector = SimpleNamespace(detect=lambda *_a, **_kw: empty_layout)
+    monkeypatch.setattr(backend, "_get_layout_detector", lambda *_a, **_kw: fake_detector)
+
+    # 1. Moderate-confidence (0.76) doc_ori 180° flip keeps orientation_probe active; when probe
+    #    corrects by another 180° -> net angle 0°, rotated_page holder must be empty!
+    seen_probes: list[object] = []
+    call_idx = [0]
+
+    def _fake_extract_regions(
+        work_page: PageImage,
+        *_args: object,
+        orientation_probe: object = None,
+        **_kwargs: object,
+    ) -> tuple[list[object], bool, int | None]:
+        seen_probes.append(orientation_probe)
+        call_idx[0] += 1
+        if call_idx[0] == 1:
+            assert work_page.rotation_angle == 180
+            return [], True, 180
+        assert work_page.rotation_angle == 0
+        return [], True, None
+
+    monkeypatch.setattr(backend, "_extract_layout_regions_and_grids", _fake_extract_regions)
+    monkeypatch.setattr(
+        backend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(
+            predict=lambda *_p: OrientationPrediction(
+                angle_deg=180, rotate_cw_to_upright=180, confidence=0.76
+            )
+        ),
+    )
+
+    with backend._capture_rotated_page() as rot_holder:
+        backend._extract_scanned_with_layout(
+            page,
+            cfg,
+            acc,
+            allow_ocr=True,
+            resolved_lang=None,
+            is_rtl=None,
+            effective_auto=None,
+            preprocess=False,
+            layout_used=[False],
+        )
+
+    assert len(seen_probes) == 2
+    assert seen_probes[0] is not None, "Moderate-conf doc_ori rotation must keep probe enabled"
+    assert seen_probes[1] is None
+    assert rot_holder == [], "Undoing a bogus 180° flip must clear rotated_page capture"
+
+    # 2. High-confidence (>=0.85) doc_ori 90° flip skips orientation_probe (zero overhead).
+    seen_probes.clear()
+    call_idx[0] = 0
+    monkeypatch.setattr(
+        backend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(
+            predict=lambda *_p: OrientationPrediction(
+                angle_deg=90, rotate_cw_to_upright=270, confidence=0.92
+            )
+        ),
+    )
+
+    def _spy_extract_hi(
+        _wp: PageImage,
+        *_a: object,
+        orientation_probe: object = None,
+        **_kw: object,
+    ) -> tuple[list[object], bool, int | None]:
+        seen_probes.append(orientation_probe)
+        return [], True, None
+
+    monkeypatch.setattr(backend, "_extract_layout_regions_and_grids", _spy_extract_hi)
+    with backend._capture_rotated_page() as rot_holder_hi:
+        backend._extract_scanned_with_layout(
+            page,
+            cfg,
+            acc,
+            allow_ocr=True,
+            resolved_lang=None,
+            is_rtl=None,
+            effective_auto=None,
+            preprocess=False,
+            layout_used=[False],
+        )
+    assert seen_probes == [None]
+    assert len(rot_holder_hi) == 1
+    assert rot_holder_hi[0].rotation_angle == 270

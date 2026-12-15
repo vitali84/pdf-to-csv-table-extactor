@@ -650,6 +650,10 @@ _AUTO_HE_SHORT_CIRCUIT_CHARS = 15
 _AUTO_HE_SHORT_CIRCUIT_MARGIN = 0.30
 _AUTO_WINNER_MIN_CONF = 0.72
 _AUTO_WINNER_MIN_MARGIN = 0.06
+_AUTO_FALLBACK_LOCK_MIN_CONF = 0.78
+_AUTO_FALLBACK_LOCK_MAX_LOW_RATIO = 0.40
+_AUTO_MAX_DEFERRED_PROBE_PAGES = 3
+_ORI_ROTATE_HIGH_CONF_THRESHOLD = 0.85
 _AUTO_MIN_NATIVE_CHARS = 4
 _AUTO_MIN_NATIVE_RATIO = 0.35
 _MAX_WHITE_REC_WIDTH = 2048
@@ -707,6 +711,7 @@ class AutoLangState:
     resolved: ResolvedRapidOCRLanguage | None = None
     detected_code: str | None = None
     locked: bool = False
+    failed_probe_pages: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
 
@@ -2040,7 +2045,8 @@ class OpenCVBackend:
         holder: list[PageImage] | None = getattr(tls, "rotated_page_out", None)
         if holder is not None:
             holder.clear()
-            holder.append(rotated_page)
+            if rotated_page.rotation_angle in (90, 180, 270):
+                holder.append(rotated_page)
 
     @contextlib.contextmanager
     def _capture_processed_page(self) -> Iterator[list[PageImage]]:
@@ -2639,6 +2645,11 @@ class OpenCVBackend:
         v6_low_count = sum(1 for sc in v6_all_scores if sc < _AUTO_LOW_CONF_THRESHOLD)
         v6_low_ratio = v6_low_count / float(max(1, len(v6_all_scores)))
         v6_sample_text = " ".join(v6_txts)
+        v6_confident_text = " ".join(
+            t
+            for t, sc in zip(v6_txts, v6_scores, strict=True)
+            if math.isfinite(float(sc)) and float(sc) >= _AUTO_LOW_CONF_THRESHOLD
+        )
         v6_greek_chars = count_script_chars(v6_sample_text, "el")
 
         def _finish_with_v6(*, lock: bool) -> tuple[list[str], list[float]]:
@@ -2647,7 +2658,7 @@ class OpenCVBackend:
                 auto_state.detected_code = canonical_detected_lang_code(
                     "en",
                     hint=config.ocr_lang_hint,
-                    sample_text=v6_sample_text,
+                    sample_text=v6_confident_text,
                     lang_dir=config.lang_dir,
                 )
                 auto_state.locked = True
@@ -2823,6 +2834,18 @@ class OpenCVBackend:
                 ),
             )
 
+        # Do not permanently lock a multi-page document to PP-OCRv6 when page 1 was degraded,
+        # sparse, or mis-oriented and no script achieved credible confidence; defer up to
+        # `_AUTO_MAX_DEFERRED_PROBE_PAGES` so subsequent readable pages can still detect ar/he/etc.
+        v6_credible = (
+            len(v6_alpha_scores) >= 2
+            and v6_med_alpha >= _AUTO_FALLBACK_LOCK_MIN_CONF
+            and v6_low_ratio < _AUTO_FALLBACK_LOCK_MAX_LOW_RATIO
+        )
+        if not v6_credible:
+            auto_state.failed_probe_pages += 1
+            if auto_state.failed_probe_pages < _AUTO_MAX_DEFERRED_PROBE_PAGES:
+                return _finish_with_v6(lock=False)
         return _finish_with_v6(lock=True)
 
     def _run_page_ocr(
@@ -3370,7 +3393,9 @@ class OpenCVBackend:
                         # state under `auto_state.lock` and commit monotonically ONLY after
                         # confirming the page isn't upside down (never lock then unlock!).
                         target_state = (
-                            AutoLangState() if orientation_probe is not None else auto_state
+                            AutoLangState(failed_probe_pages=auto_state.failed_probe_pages)
+                            if orientation_probe is not None
+                            else auto_state
                         )
                         txts, scores = self._auto_detect_and_recognize(
                             crops,
@@ -3421,6 +3446,7 @@ class OpenCVBackend:
                                 auto_state.resolved = target_state.resolved
                                 auto_state.detected_code = target_state.detected_code
                                 auto_state.locked = True
+                            auto_state.failed_probe_pages = target_state.failed_probe_pages
                     else:
                         run_with_lang = auto_state.resolved or resolved
             else:
@@ -4284,6 +4310,7 @@ class OpenCVBackend:
 
         ori_confident = True
         rotated_initially = False
+        ori_needs_verify = False
         if config.auto_rotate and work_page.rotation_angle == 0:
             ori_clf = self._get_orientation_classifier(config, accelerator)
             pred = ori_clf.predict(_page_to_rgb_array(work_page))
@@ -4292,6 +4319,8 @@ class OpenCVBackend:
                 if pred.angle_deg != 0 and pred.rotate_cw_to_upright in (90, 180, 270):
                     work_page = _rotate_page_image(work_page, pred.rotate_cw_to_upright)
                     rotated_initially = True
+                    if pred.confidence < _ORI_ROTATE_HIGH_CONF_THRESHOLD:
+                        ori_needs_verify = True
             else:
                 ori_confident = False
 
@@ -4347,7 +4376,10 @@ class OpenCVBackend:
 
         probe: dict[str, Any] | None = (
             {}
-            if (not ori_confident and config.auto_rotate and work_page.rotation_angle == 0)
+            if (
+                config.auto_rotate
+                and ((not ori_confident and work_page.rotation_angle == 0) or ori_needs_verify)
+            )
             else None
         )
         extracted, _any_ocr, rot_cw = self._extract_layout_regions_and_grids(
@@ -4541,6 +4573,7 @@ class OpenCVBackend:
             has_native_populated_table = has_native_table_roi or has_native_grid
 
             ori_confident = True
+            ori_needs_verify = False
             if (
                 not has_native_populated_table
                 and config.auto_rotate
@@ -4555,6 +4588,8 @@ class OpenCVBackend:
                         work_page = self._rotate_and_deskew_page(
                             work_page, pred.rotate_cw_to_upright, config
                         )
+                        if pred.confidence < _ORI_ROTATE_HIGH_CONF_THRESHOLD:
+                            ori_needs_verify = True
                         work_gray = _get_page_gray(work_page)
                         layout_res = detector.detect(
                             _page_to_rgb_array(work_page),
@@ -4588,7 +4623,10 @@ class OpenCVBackend:
 
             probe: dict[str, Any] | None = (
                 {}
-                if (not ori_confident and config.auto_rotate and work_page.rotation_angle == 0)
+                if (
+                    config.auto_rotate
+                    and ((not ori_confident and work_page.rotation_angle == 0) or ori_needs_verify)
+                )
                 else None
             )
             extracted, any_ocr_ran, rot_cw = self._extract_layout_regions_and_grids(

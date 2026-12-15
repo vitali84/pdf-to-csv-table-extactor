@@ -2,6 +2,12 @@
 
 Full release history: [CHANGELOG.md on GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/CHANGELOG.md).
 
+## 1.1.2 — 2026-12-15
+
+- Filtered low-confidence (`< 0.70`) default-v6 OCR crops before script/language classification so hallucinated Kana/CJK glyphs on cursive Arabic/Persian scans no longer lock `auto` detection to `ja`, and deferred fallback locking across up to 3 pages when page 1 is degraded/low-confidence (`opencv_backend.py`).
+- Kept the downstream orientation verification probe active when `PP-LCNet_x1_0_doc_ori_onnx` predicts a non-0° rotation with moderate confidence (`0.70 <= confidence < 0.85`) so bogus `180°` flips are caught and undone cleanly, and excluded net-0° cancelled rotations from `ExtractionResult.rotated_pages` (`opencv_backend.py`, `pipeline.py`).
+- Added unit and real-OCR E2E tests for low-confidence Kana hallucinations, degraded page-1 deferral, wrong-180° recovery, and rotated Arabic/Persian scans (`90°`/`180°`/`270°`).
+
 ## 1.1.1 — 2026-12-13
 
 - Added EXIF-aware Pillow JPEG DCT `draft()` pre-scaling (48–200 MP phone camera photos decode in ~80–90 ms with 4×–16× lower RAM), single-canvas white RGB alpha compositing (~50% lower peak RAM on large RGBA PNGs), and zero-copy EXIF orientation skipping (`pdf_loader.py`).

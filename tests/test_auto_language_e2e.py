@@ -838,3 +838,116 @@ def test_auto_detect_blank_page1_then_russian_page2_and_tableless_doc() -> None:
     )
     assert len(res_empty.groups) == 0
     assert res_empty.detected_ocr_lang is None
+
+
+def test_auto_detect_recovers_arabic_from_moderate_conf_wrong_180_doc_ori_flip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real E2E: a moderate-confidence (0.76) wrong 180° doc_ori flip on an upright Arabic scan
+    is caught by real RapidOCR orientation_probe, undone to 0° (no '0°' warning), and locks 'ar'
+    instead of hallucinating 'ja'.
+    """
+    from pdf_table_extractor.layout import OrientationClassifier, OrientationPrediction
+
+    ar_pdf = Path(__file__).parent / "fixtures" / "scanned_languages" / "scan_ar.pdf"
+    if not ar_pdf.is_file() or not _is_script_model_installed("ar"):
+        pytest.skip("Arabic fixture or model not installed locally")
+
+    monkeypatch.setattr(
+        OrientationClassifier,
+        "predict",
+        lambda _self, _img: OrientationPrediction(
+            angle_deg=180, rotate_cw_to_upright=180, confidence=0.76
+        ),
+    )
+
+    res = extract_tables(
+        ar_pdf,
+        ExtractionConfig(
+            device="cpu", text_source="auto", ocr_lang="auto", auto_rotate=True, workers=1
+        ),
+    )
+
+    assert res.detected_ocr_lang == "ar"
+    assert res.rotated_pages == {}
+    assert not any("auto-rotated" in w for w in res.warnings)
+    assert len(res.groups) == 1
+    assert len(res.groups[0].rows) == 3
+    assert count_script_chars(res.groups[0].to_csv_string(), "ar") >= 15
+
+
+def test_auto_detect_degraded_page1_does_not_poison_arabic_page2() -> None:
+    """Real E2E (zero mocks): an upside-down degraded Arabic table on Page 1 must not lock the
+    document onto PP-OCRv6/'ja'; readable Arabic Page 2 still probes and locks 'ar'.
+    """
+    from PIL import ImageEnhance, ImageFilter
+
+    from pdf_table_extractor.pdf_loader import load_input_pages
+
+    ar_pdf = Path(__file__).parent / "fixtures" / "scanned_languages" / "scan_ar.pdf"
+    if not ar_pdf.is_file() or not _is_script_model_installed("ar"):
+        pytest.skip("Arabic fixture or model not installed locally")
+
+    pages, _, _, _ = load_input_pages(ar_pdf, dpi=200)
+    clean_p2 = pages[0].image
+    # Page 1: upside-down + blurred + faded Arabic table (still has borders, low OCR conf).
+    degraded_p1 = ImageEnhance.Contrast(
+        clean_p2.rotate(180, expand=True).filter(ImageFilter.GaussianBlur(radius=1.8))
+    ).enhance(0.55)
+    two_page_pdf = _images_to_scanned_pdf_bytes([degraded_p1, clean_p2])
+
+    res = extract_tables(
+        two_page_pdf,
+        ExtractionConfig(
+            device="cpu",
+            text_source="auto",
+            ocr_lang="auto",
+            auto_rotate=False,
+            workers=1,
+            deskew=False,
+        ),
+    )
+
+    assert res.ocr_pages == 2
+    assert res.detected_ocr_lang == "ar"
+    all_csv = "\n".join(g.to_csv_string() for g in res.groups)
+    assert count_script_chars(all_csv, "ar") >= 15
+    assert count_script_chars(all_csv, "ja") == 0
+
+
+@pytest.mark.parametrize("fixture_name", ["scan_ar.pdf", "scan_fa.pdf"])
+@pytest.mark.parametrize("rot_deg", [90, 180, 270])
+def test_auto_detect_rotated_arabic_and_persian_scans_all_orientations(
+    fixture_name: str,
+    rot_deg: int,
+) -> None:
+    """Real E2E (zero mocks): rotated Arabic & Persian scans recover upright orientation and
+    lock 'ar' cleanly across 90°, 180°, and 270° without hallucinating 'ja'.
+    """
+    from pdf_table_extractor.pdf_loader import load_input_pages
+
+    fixture_path = Path(__file__).parent / "fixtures" / "scanned_languages" / fixture_name
+    if not fixture_path.is_file() or not _is_script_model_installed("ar"):
+        pytest.skip(f"{fixture_name} or Arabic model not installed locally")
+
+    pages, _, _, _ = load_input_pages(fixture_path, dpi=200)
+    rotated_img = pages[0].image.rotate(-rot_deg, expand=True)
+
+    res = extract_tables(
+        rotated_img,
+        ExtractionConfig(
+            device="cpu",
+            text_source="auto",
+            ocr_lang="auto",
+            auto_rotate=True,
+            workers=1,
+        ),
+    )
+
+    assert res.detected_ocr_lang == "ar"
+    assert res.rotated_pages == {1: (360 - rot_deg) % 360}
+    assert len(res.groups) == 1
+    assert len(res.groups[0].rows) == 3
+    csv_text = res.groups[0].to_csv_string()
+    assert count_script_chars(csv_text, "ar") >= 15
+    assert count_script_chars(csv_text, "ja") == 0

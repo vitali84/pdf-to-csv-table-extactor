@@ -316,7 +316,7 @@ def extract_tables(
                     )
             rot_page = rot_holder[0] if rot_holder else None
             proc_page = proc_holder[0] if proc_holder else None
-            if rot_page is not None:
+            if rot_page is not None and rot_page.rotation_angle in (90, 180, 270):
                 rotated_pages[raw_page.page_number] = rot_page.rotation_angle
             debug_page = (
                 rot_page

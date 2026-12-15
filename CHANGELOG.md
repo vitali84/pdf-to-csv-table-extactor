@@ -2,6 +2,13 @@
 
 Notable changes to `pdf-to-csv-table-extractor`.
 
+## [1.1.2] - 2026-12-15
+
+### Fixed & Improved
+- **Auto-language detection robustness on cursive RTL/non-Latin scans (`opencv_backend.py`):** Filtered low-confidence (`< 0.70`) default-v6 OCR crops out of script/language classification so hallucinated Kana/CJK glyphs on cursive Arabic/Persian scans no longer trigger false `ja` locks; deferred locking the default-v6 fallback across up to 3 pages when page 1 is degraded/low-confidence (`mean_conf < 0.78` or `> 40%` low-confidence cells) so readable later pages still detect the true script/language.
+- **Moderate-confidence orientation verification (`opencv_backend.py`, `pipeline.py`):** Kept the downstream orientation probe enabled when `PP-LCNet_x1_0_doc_ori_onnx` predicts a non-0° rotation with moderate confidence (`0.70 <= confidence < 0.85`) so a wrong `180°` flip on Arabic/Persian/RTL scans is caught and undone automatically, and avoided reporting net-0° cancelled rotations in `ExtractionResult.rotated_pages`.
+- **Regression & E2E coverage (`test_backends.py`, `test_auto_language_e2e.py`):** Added unit tests and 8 real-OCR E2E tests covering low-confidence Kana hallucination filtering, degraded-page-1 lock deferral, moderate-confidence wrong-180° recovery, and rotated Arabic/Persian scans across `90°`/`180°`/`270°`.
+
 ## [1.1.1] - 2026-12-13
 
 ### Fixed & Improved
