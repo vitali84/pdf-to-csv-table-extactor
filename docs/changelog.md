@@ -2,6 +2,11 @@
 
 Full release history: [CHANGELOG.md on GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/CHANGELOG.md).
 
+## 1.1.3 — 2026-12-15
+
+- Hardened Windows model downloads, cache removals, and directory swaps against transient `PermissionError` (`WinError 5`) file locks from concurrent threads or antivirus scanners via bounded backoff retries (`languages.py`, `layout.py`).
+- Avoided opening Win32 file handles via `Path.resolve()` on every layout cache lookup on Windows (`os.name == "nt"`), using pure path normalization instead (`layout.py`).
+
 ## 1.1.2 — 2026-12-15
 
 - Filtered low-confidence (`< 0.70`) default-v6 OCR crops before script/language classification so hallucinated Kana/CJK glyphs on cursive Arabic/Persian scans no longer lock `auto` detection to `ja`, and deferred fallback locking across up to 3 pages when page 1 is degraded/low-confidence (`opencv_backend.py`).

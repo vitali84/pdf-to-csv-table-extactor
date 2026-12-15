@@ -2,6 +2,11 @@
 
 Notable changes to `pdf-to-csv-table-extractor`.
 
+## [1.1.3] - 2026-12-15
+
+### Fixed
+- **Windows concurrent model download & cache safety (`languages.py`, `layout.py`):** Added bounded `PermissionError` (`WinError 5`) retry backoff (`_replace_file_with_retry`, `_unlink_file_with_retry`) around atomic ONNX/language-pack replacements and removals so concurrent threads or antivirus real-time scanners on Windows no longer fail downloads, and stopped opening Win32 `Path.resolve()` handles on every cache lookup in `_path_cache_key()` (`os.path.normcase(os.path.abspath(...))` on `nt`).
+
 ## [1.1.2] - 2026-12-15
 
 ### Fixed & Improved
