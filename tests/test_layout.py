@@ -2843,3 +2843,98 @@ def test_dual_layout_model_auto_selection_cpu_int8_vs_gpu_fp32(
 
     with pytest.raises(ValueError, match="Unsupported layout model variant"):
         install_layout_models(lang_dir=install_dir, variant="tpu")  # type: ignore[arg-type]
+
+
+def test_windows_transient_permission_error_retries_and_no_resolve_handle_on_nt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Layout download/remove must retry transient Windows PermissionError (WinError 5),
+    fail cleanly when persistent, and avoid Path.resolve() Win32 handles in _path_cache_key.
+    """
+    import os
+
+    import pdf_table_extractor.layout as layout_mod
+
+    ori_bytes = b"win-retry-ori"
+    egret_bytes = b"win-retry-egret"
+    monkeypatch.setitem(
+        _LAYOUT_MODELS,
+        "ori",
+        replace(_LAYOUT_MODELS["ori"], sha256=hashlib.sha256(ori_bytes).hexdigest()),
+    )
+    monkeypatch.setitem(
+        _LAYOUT_MODELS,
+        "layout",
+        replace(_LAYOUT_MODELS["layout"], sha256=hashlib.sha256(egret_bytes).hexdigest()),
+    )
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, **_kw: _FakeHTTPResponse(
+            ori_bytes
+            if (req.full_url if hasattr(req, "full_url") else str(req)) == _LAYOUT_MODELS["ori"].url
+            else egret_bytes
+        ),
+    )
+
+    # 1. Transient PermissionError (2 fails, then success) during os.replace recovers cleanly.
+    real_replace = os.replace
+    replace_failures_left = {"count": 2}
+    replace_calls = 0
+
+    def _flaky_replace(src: Any, dst: Any) -> None:
+        nonlocal replace_calls
+        replace_calls += 1
+        if replace_failures_left["count"] > 0:
+            replace_failures_left["count"] -= 1
+            raise PermissionError(13, "Access is denied", str(src), 5, str(dst))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _flaky_replace)
+    installed = install_layout_models(lang_dir=tmp_path, force=True, variant="cpu")
+    assert len(installed) == 2
+    assert replace_calls == 4  # 2 retries + 2 successful replaces
+    assert (tmp_path / "layout" / _LAYOUT_MODELS["ori"].filename).read_bytes() == ori_bytes
+    assert (tmp_path / "layout" / _LAYOUT_MODELS["layout"].filename).read_bytes() == egret_bytes
+
+    # 2. Persistent PermissionError still raises RuntimeError and cleans up .part files.
+    monkeypatch.setattr(
+        os,
+        "replace",
+        lambda src, dst: (_ for _ in ()).throw(
+            PermissionError(13, "Access is denied", str(src), 5, str(dst))
+        ),
+    )
+    with pytest.raises(RuntimeError, match="Failed to download"):
+        install_layout_models(lang_dir=tmp_path, force=True, variant="cpu")
+    assert list((tmp_path / "layout").glob("*.part")) == []
+    monkeypatch.setattr(os, "replace", real_replace)
+
+    # 3. Transient PermissionError during remove_layout_models unlink recovers cleanly.
+    real_unlink = Path.unlink
+    unlink_failures_left = {"count": 2}
+
+    def _flaky_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.suffix == ".onnx" and unlink_failures_left["count"] > 0:
+            unlink_failures_left["count"] -= 1
+            raise PermissionError(13, "Access is denied", str(self))
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", _flaky_unlink)
+    assert remove_layout_models(lang_dir=tmp_path) is True
+    assert not (tmp_path / "layout" / _LAYOUT_MODELS["ori"].filename).exists()
+    assert not (tmp_path / "layout" / _LAYOUT_MODELS["layout"].filename).exists()
+
+    # 4. On Windows (os.name == "nt"), _path_cache_key must not call Path.resolve() (no handle).
+    monkeypatch.setattr(layout_mod.os, "name", "nt")
+    monkeypatch.setattr(
+        Path,
+        "resolve",
+        lambda self, strict=False: (_ for _ in ()).throw(
+            AssertionError("Path.resolve() must not be called on Windows in _path_cache_key")
+        ),
+    )
+    key_a = layout_mod._path_cache_key(tmp_path / "layout" / "a.onnx")
+    key_b = layout_mod._path_cache_key(tmp_path / "layout" / "." / "a.onnx")
+    assert key_a == key_b and key_a.endswith("a.onnx")

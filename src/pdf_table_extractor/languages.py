@@ -22,6 +22,7 @@ import shutil
 import stat
 import tempfile
 import threading
+import time
 import uuid
 import warnings as _warnings
 import zipfile
@@ -33,6 +34,37 @@ from typing import Any, Literal
 
 LANGUAGE_ENTRY_POINT_GROUP = "pdf_table_extractor.languages"
 _PACK_CODE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_WIN_FS_RETRY_DELAYS_S: tuple[float, ...] = (0.01, 0.02, 0.04, 0.08, 0.16)
+
+
+def _replace_file_with_retry(src: Path, dst: Path) -> None:
+    """Atomically replace `dst` with `src`, retrying transient Windows `PermissionError` locks."""
+    for delay_s in _WIN_FS_RETRY_DELAYS_S:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            time.sleep(delay_s)
+    os.replace(src, dst)
+
+
+def _unlink_file_with_retry(path: Path) -> bool:
+    """Unlink `path` if present, retrying transient Windows `PermissionError` locks."""
+    for delay_s in _WIN_FS_RETRY_DELAYS_S:
+        try:
+            path.unlink()
+            return True
+        except FileNotFoundError:
+            return False
+        except PermissionError:
+            time.sleep(delay_s)
+    try:
+        path.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
 MAX_PACK_ZIP_FILES = 64
 MAX_PACK_ZIP_UNCOMPRESSED_BYTES = 512 * 1024 * 1024  # 512 MiB cap against ZIP bombs
 
@@ -1105,7 +1137,7 @@ def _download_verified_file(
             raise ValueError(
                 f"SHA-256 mismatch for {final_path.name}: expected {expected}, got {actual}"
             )
-        os.replace(tmp_path, final_path)
+        _replace_file_with_retry(tmp_path, final_path)
     finally:
         if tmp_path.exists():
             with contextlib.suppress(OSError):
@@ -1577,12 +1609,12 @@ def _swap_directory_atomically(staged_dir: Path, dst_dir: Path) -> None:
         backup_dir = dst_dir.parent / f".{dst_dir.name}_bak_{os.getpid()}_{uuid.uuid4().hex[:8]}"
         if backup_dir.exists():
             shutil.rmtree(backup_dir)
-        os.replace(dst_dir, backup_dir)
+        _replace_file_with_retry(dst_dir, backup_dir)
     try:
-        os.replace(staged_dir, dst_dir)
+        _replace_file_with_retry(staged_dir, dst_dir)
     except Exception:
         if backup_dir is not None and backup_dir.exists() and not dst_dir.exists():
-            os.replace(backup_dir, dst_dir)
+            _replace_file_with_retry(backup_dir, dst_dir)
         raise
     else:
         if backup_dir is not None and backup_dir.exists():

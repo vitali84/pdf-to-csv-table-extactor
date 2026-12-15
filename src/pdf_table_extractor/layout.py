@@ -29,7 +29,11 @@ from pdf_table_extractor.hardware import (
     compute_ort_intra_threads,
     detect_available_cpus,
 )
-from pdf_table_extractor.languages import get_languages_dir
+from pdf_table_extractor.languages import (
+    _replace_file_with_retry,
+    _unlink_file_with_retry,
+    get_languages_dir,
+)
 
 LayoutModelKey = Literal["ori", "layout", "layout_fp32"]
 LayoutVariant = Literal["auto", "cpu", "gpu", "all"]
@@ -298,7 +302,7 @@ def _download_verified_model(spec: _LayoutModelSpec, final_path: Path) -> Path:
                 f"SHA-256 mismatch for {spec.filename}: expected {expected}, got {actual}. "
                 "Re-run `pdf2csv-tables layout install --force` or verify your network/proxy."
             )
-        os.replace(part_path, final_path)
+        _replace_file_with_retry(part_path, final_path)
         return final_path
     except RuntimeError:
         raise
@@ -418,8 +422,7 @@ def remove_layout_models(*, lang_dir: Path | str | None = None) -> bool:
     with _LAYOUT_DOWNLOAD_LOCK:
         for key in _LAYOUT_MODEL_KEYS:
             model_file = layout_dir / _LAYOUT_MODELS[key].filename
-            if model_file.is_file():
-                model_file.unlink()
+            if _unlink_file_with_retry(model_file):
                 removed = True
         if layout_dir.is_dir():
             for part_file in layout_dir.glob("*.part"):
@@ -470,6 +473,10 @@ def _provider_cache_key(providers: list[Any]) -> tuple[Any, ...]:
 
 
 def _path_cache_key(path: Path) -> str:
+    if os.name == "nt":
+        # Avoid Path.resolve() opening a Win32 handle (CreateFileW / GetFinalPathNameByHandleW)
+        # on every cache lookup, which collides with concurrent os.replace()/unlink() on Windows.
+        return os.path.normcase(os.path.abspath(str(path)))
     try:
         return str(path.resolve())
     except OSError:
