@@ -71,7 +71,12 @@ from pdf_table_extractor.layout import (
     get_shared_orientation_classifier,
 )
 from pdf_table_extractor.models import ExtractedTable, ExtractionConfig, PageImage
-from pdf_table_extractor.preprocess import clean_cell_text, deskew_image, preprocess_page
+from pdf_table_extractor.preprocess import (
+    clean_cell_text,
+    deskew_image,
+    normalize_ocr_homoglyphs,
+    preprocess_page,
+)
 from pdf_table_extractor.schema import strip_title_banner_rows
 
 _ROCM_PATCH_LOCK = threading.Lock()
@@ -1422,6 +1427,31 @@ def _is_rupee_glyph(mask: np.ndarray) -> bool:
         and bot_right > max(0.14, bot_left)
         and mid_right_void < 0.20
     )
+
+
+_UK_BE_LANG_CODES: frozenset[str] = frozenset(
+    {"uk", "ua", "ukr", "ukrainian", "be", "bel", "belarusian"}
+)
+_LANG_SPEC_SPLIT_RE = re.compile(r"[+,\s]+")
+
+
+def _is_uk_be_ocr_context(
+    config: ExtractionConfig,
+    resolved: ResolvedRapidOCRLanguage,
+    auto_state: AutoLangState | None = None,
+) -> bool:
+    """Return True when the active OCR language/hint (incl. multi-lang specs) targets uk or be."""
+    raw_values = (
+        config.ocr_lang or "",
+        config.ocr_lang_hint or "",
+        resolved.pack.code if resolved.pack is not None else "",
+        auto_state.detected_code or "" if auto_state is not None else "",
+    )
+    for raw in raw_values:
+        for token in _LANG_SPEC_SPLIT_RE.split(raw.strip().lower()):
+            if token in _UK_BE_LANG_CODES:
+                return True
+    return False
 
 
 def _repair_ocr_currency_tokens(
@@ -2909,12 +2939,15 @@ class OpenCVBackend:
             return []
 
         min_conf = max(0.0, min(1.0, config.min_confidence / 100.0))
+        include_uk_be_i = _is_uk_be_ocr_context(config, resolved)
         tokens: list[OcrToken] = []
         for text, score, box in zip(txts, scores, boxes, strict=True):
             conf = float(score)
             if not math.isfinite(conf) or conf < min_conf:
                 continue
-            cleaned = clean_cell_text(str(text))
+            cleaned = normalize_ocr_homoglyphs(
+                clean_cell_text(str(text)), include_uk_be_i=include_uk_be_i
+            )
             if not cleaned:
                 continue
             xs = [float(pt[0]) + x_off for pt in box]
@@ -3515,12 +3548,15 @@ class OpenCVBackend:
             return []
 
         min_conf = max(0.0, min(1.0, config.min_confidence / 100.0))
+        include_uk_be_i = _is_uk_be_ocr_context(config, resolved, auto_state)
         tokens: list[OcrToken] = []
         for text, score, (_wbx, tok) in zip(txts, scores, kept_pairs, strict=True):
             conf = float(score)
             if not math.isfinite(conf) or conf < min_conf:
                 continue
-            cleaned = clean_cell_text(str(text))
+            cleaned = normalize_ocr_homoglyphs(
+                clean_cell_text(str(text)), include_uk_be_i=include_uk_be_i
+            )
             if not cleaned:
                 continue
             tokens.append(

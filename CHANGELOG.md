@@ -2,6 +2,12 @@
 
 Notable changes to `pdf-to-csv-table-extractor`.
 
+## [1.1.4] - 2026-12-16
+
+### Fixed & Improved
+- **Per-word OCR homoglyph cleanup (`preprocess.py`, `opencv_backend.py`):** Added `normalize_ocr_homoglyphs()` running automatically after OCR recognition (leaving native PDF text untouched) to fix mixed-script homoglyphs emitted by multilingual CTC recognizers — covering **Cyrillic ↔ Latin** (18 pairs + mid-word small-caps `B/H/K/M/T` → `в/н/к/м/т` so `CуMма`/`CyMма` → `Сумма`, plus optional Ukrainian/Belarusian `I↔І`/`i↔і`), **Greek ↔ Latin** (15 pairs, with SI/math symbol guards for `μA`, `MΩ`, `ΔT`, etc.), **Greek ↔ Cyrillic** (11 pairs + 3-script words), and mixed fullwidth/ASCII Latin (`Ｔotal` → `Total`), while leaving pure single-script words (`PDF`, `USB`, `A4`), ambiguous all-lookalike tokens (`CA`, `POP`, `MOM`), and mixed-anchor words untouched.
+- **Character-exact fixture regression coverage (`tests/`):** Added `tests/test_scanned_languages_exact_e2e.py` covering all 51 static language fixtures (816 cells, zero fuzzy similarity) and removed all `rapidfuzz.fuzz` cell comparisons from `tests/test_scanned_scenarios_e2e.py` (enforcing char-exact cell matching and zero mixed-script homoglyphs across all 67 static fixtures).
+
 ## [1.1.3] - 2026-12-15
 
 ### Fixed

@@ -161,9 +161,9 @@
             ]
           ],
           "has_header": true,
-          "exact": false,
-          "min_cell_sim": 90.0,
-          "min_num_acc": 95.0
+          "exact": true,
+          "min_cell_sim": 100.0,
+          "min_num_acc": 100.0
         }
       ],
       "max_auto_detect_calls": 1
@@ -233,9 +233,9 @@
             ]
           ],
           "has_header": false,
-          "exact": false,
-          "min_cell_sim": 90.0,
-          "min_num_acc": 95.0
+          "exact": true,
+          "min_cell_sim": 100.0,
+          "min_num_acc": 100.0
         },
         {
           "rows": [
@@ -283,9 +283,9 @@
             ]
           ],
           "has_header": true,
-          "exact": false,
-          "min_cell_sim": 90.0,
-          "min_num_acc": 95.0
+          "exact": true,
+          "min_cell_sim": 100.0,
+          "min_num_acc": 100.0
         }
       ],
       "max_auto_detect_calls": 2
@@ -401,9 +401,9 @@
             ]
           ],
           "has_header": true,
-          "exact": false,
-          "min_cell_sim": 90.0,
-          "min_num_acc": 95.0
+          "exact": true,
+          "min_cell_sim": 100.0,
+          "min_num_acc": 100.0
         }
       ],
       "max_auto_detect_calls": 1
@@ -544,9 +544,9 @@
             ]
           ],
           "has_header": true,
-          "exact": false,
-          "min_cell_sim": 90.0,
-          "min_num_acc": 95.0
+          "exact": true,
+          "min_cell_sim": 100.0,
+          "min_num_acc": 100.0
         },
         {
           "rows": [
@@ -572,9 +572,9 @@
             ]
           ],
           "has_header": true,
-          "exact": false,
-          "min_cell_sim": 90.0,
-          "min_num_acc": 95.0
+          "exact": true,
+          "min_cell_sim": 100.0,
+          "min_num_acc": 100.0
         }
       ],
       "max_auto_detect_calls": 1
@@ -636,9 +636,9 @@
             ]
           ],
           "has_header": true,
-          "exact": false,
-          "min_cell_sim": 90.0,
-          "min_num_acc": 95.0
+          "exact": true,
+          "min_cell_sim": 100.0,
+          "min_num_acc": 100.0
         }
       ],
       "max_auto_detect_calls": 1
@@ -858,9 +858,9 @@
             ]
           ],
           "has_header": true,
-          "exact": false,
-          "min_cell_sim": 90.0,
-          "min_num_acc": 95.0
+          "exact": true,
+          "min_cell_sim": 100.0,
+          "min_num_acc": 100.0
         }
       ],
       "max_auto_detect_calls": 1
@@ -941,9 +941,9 @@
             ]
           ],
           "has_header": true,
-          "exact": false,
-          "min_cell_sim": 90.0,
-          "min_num_acc": 95.0
+          "exact": true,
+          "min_cell_sim": 100.0,
+          "min_num_acc": 100.0
         }
       ],
       "max_auto_detect_calls": 1
@@ -1299,9 +1299,9 @@
             ]
           ],
           "has_header": true,
-          "exact": false,
-          "min_cell_sim": 90.0,
-          "min_num_acc": 95.0
+          "exact": true,
+          "min_cell_sim": 100.0,
+          "min_num_acc": 100.0
         }
       ],
       "max_auto_detect_calls": 1

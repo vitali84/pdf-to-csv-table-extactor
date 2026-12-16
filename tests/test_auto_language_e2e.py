@@ -951,3 +951,28 @@ def test_auto_detect_rotated_arabic_and_persian_scans_all_orientations(
     csv_text = res.groups[0].to_csv_string()
     assert count_script_chars(csv_text, "ar") >= 15
     assert count_script_chars(csv_text, "ja") == 0
+
+
+def test_scan_ru_extracts_clean_cyrillic_summa_header() -> None:
+    """Real E2E: cyrillic_PP-OCRv3 mixed-script 'CуMма' on scan_ru.pdf is normalized to 'Сумма'."""
+    ru_pdf = Path(__file__).parent / "fixtures" / "scanned_languages" / "scan_ru.pdf"
+    if not ru_pdf.is_file() or not _is_script_model_installed("cyrillic"):
+        pytest.skip("scan_ru.pdf fixture or Cyrillic model not installed locally")
+
+    res = extract_tables(
+        ru_pdf,
+        ExtractionConfig(
+            device="cpu",
+            text_source="ocr",
+            ocr_lang="auto",
+            workers=1,
+        ),
+    )
+
+    assert res.detected_ocr_lang == "ru"
+    assert len(res.groups) == 1
+    tbl = res.groups[0]
+    assert len(tbl.schema.headers) == 4
+    assert tbl.schema.headers[3] == "\u0421\u0443\u043c\u043c\u0430"  # Сумма
+    assert all("\u0400" <= ch <= "\u04ff" for ch in tbl.schema.headers[3])
+    assert len(tbl.rows) == 3

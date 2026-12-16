@@ -3061,3 +3061,188 @@ def test_moderate_conf_doc_ori_rotation_keeps_orientation_probe_and_undoes_wrong
     assert seen_probes == [None]
     assert len(rot_holder_hi) == 1
     assert rot_holder_hi[0].rotation_angle == 270
+
+
+def test_run_page_ocr_applies_per_word_homoglyph_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_run_page_ocr normalizes mixed Cyrillic/Latin homoglyphs per word before table assembly."""
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
+    from pdf_table_extractor.hardware import CPU_EP, ResolvedAccelerator
+    from pdf_table_extractor.languages import ResolvedRapidOCRLanguage
+    from pdf_table_extractor.models import PageImage
+
+    backend = OpenCVBackend()
+    img = Image.new("RGB", (400, 120), (255, 255, 255))
+    page = PageImage(
+        page_number=1, image_index=0, image=img, width=400, height=120, source_mode="image"
+    )
+    acc = ResolvedAccelerator("cpu", "cpu", 0, (CPU_EP,), CPU_EP, "cpu")
+    resolved = ResolvedRapidOCRLanguage(lang_rec="cyrillic")
+
+    sample_texts = [
+        "C\u0443M\u043c\u0430",  # CуMма -> Сумма
+        "T\u043etal",  # Tоtal -> Total
+        "PDF",
+        "A4",
+        "C\u0410",  # mixed-script all-lookalike CA -> untouched
+        "\u041ai\u043b\u044c\u043ai\u0441\u0442\u044c",  # Кiлькiсть
+    ]
+    sample_boxes = [
+        [
+            [10.0, 10.0 + i * 16.0],
+            [120.0, 10.0 + i * 16.0],
+            [120.0, 24.0 + i * 16.0],
+            [10.0, 24.0 + i * 16.0],
+        ]
+        for i in range(len(sample_texts))
+    ]
+    sample_scores = [0.95] * len(sample_texts)
+
+    def _fake_ocr(_rgb: object) -> object:
+        return SimpleNamespace(txts=sample_texts, boxes=sample_boxes, scores=sample_scores)
+
+    monkeypatch.setattr(backend, "_get_ocr", lambda *_a, **_kw: _fake_ocr)
+
+    toks_ru = backend._run_page_ocr(
+        page, ExtractionConfig(device="cpu", ocr_lang="ru"), acc, resolved
+    )
+    assert [t.text for t in toks_ru] == [
+        "\u0421\u0443\u043c\u043c\u0430",  # Сумма
+        "Total",
+        "PDF",
+        "A4",
+        "C\u0410",
+        "\u041ai\u043b\u044c\u043ai\u0441\u0442\u044c",  # untouched under ru
+    ]
+
+    toks_uk = backend._run_page_ocr(
+        page, ExtractionConfig(device="cpu", ocr_lang="uk"), acc, resolved
+    )
+    assert [t.text for t in toks_uk] == [
+        "\u0421\u0443\u043c\u043c\u0430",  # Сумма
+        "Total",
+        "PDF",
+        "A4",
+        "C\u0410",
+        "\u041a\u0456\u043b\u044c\u043a\u0456\u0441\u0442\u044c",  # Кількість under uk
+    ]
+
+    # Multi-language spec ("ru+uk") also activates Ukrainian/Belarusian I<->І / i<->і cleanup.
+    toks_multi = backend._run_page_ocr(
+        page, ExtractionConfig(device="cpu", ocr_lang="ru+uk"), acc, resolved
+    )
+    assert toks_multi[-1].text == "\u041a\u0456\u043b\u044c\u043a\u0456\u0441\u0442\u044c"
+
+
+def test_selective_page_ocr_homoglyphs_and_native_pdf_bypass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Primary `_run_selective_page_ocr` applies homoglyph cleanup (incl. auto_state='uk'),
+    while native PDF text (`text_source='native'`) bypasses OCR homoglyph rewriting verbatim.
+    """
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image
+
+    from pdf_table_extractor.backends.opencv_backend import AutoLangState, OpenCVBackend
+    from pdf_table_extractor.cv_tables import DetectedGrid, OcrToken
+    from pdf_table_extractor.hardware import CPU_EP, ResolvedAccelerator
+    from pdf_table_extractor.languages import ResolvedRapidOCRLanguage
+    from pdf_table_extractor.models import PageImage
+
+    backend = OpenCVBackend()
+    img = Image.new("RGB", (400, 140), (255, 255, 255))
+    page = PageImage(
+        page_number=1, image_index=0, image=img, width=400, height=140, source_mode="image"
+    )
+    acc = ResolvedAccelerator("cpu", "cpu", 0, (CPU_EP,), CPU_EP, "cpu")
+    resolved = ResolvedRapidOCRLanguage(lang_rec="cyrillic")
+
+    sample_texts = [
+        "C\u0443M\u043c\u0430",  # CуMма -> Сумма
+        "T\u03b9\u03bc\u03ae",  # Tιμή -> Τιμή
+        "\u041ai\u043b\u044c\u043ai\u0441\u0442\u044c",  # Кiлькiсть -> Кількість when uk locked
+        "\u03b2OH",  # βOH -> untouched
+    ]
+    sample_boxes = [
+        [
+            [10.0, 10.0 + i * 28.0],
+            [160.0, 10.0 + i * 28.0],
+            [160.0, 32.0 + i * 28.0],
+            [10.0, 32.0 + i * 28.0],
+        ]
+        for i in range(len(sample_texts))
+    ]
+
+    class _FakeDetOcr:
+        use_rec = True
+
+        def __call__(self, _pil: object, **_kw: object) -> object:
+            return SimpleNamespace(boxes=sample_boxes)
+
+        def crop_text_regions(self, _bgr: object, boxes: Any) -> list[np.ndarray]:
+            return [np.zeros((24, 120, 3), dtype=np.uint8) for _ in range(len(boxes))]
+
+        def recognize_txt(self, _crops: object) -> object:
+            raise AssertionError("Should use monkeypatched _recognize_crops_with_lang")
+
+    monkeypatch.setattr(backend, "_get_ocr", lambda *_a, **_kw: _FakeDetOcr())
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda crops, *_a, **_kw: (list(sample_texts[: len(crops)]), [0.95] * len(crops)),
+    )
+
+    locked_uk = AutoLangState(locked=True, detected_code="uk", resolved=resolved)
+    grid = DetectedGrid(
+        x1=0,
+        y1=0,
+        x2=400,
+        y2=140,
+        row_bounds=(0, 35, 70, 105, 140),
+        col_bounds=(0, 200, 400),
+    )
+    sel_toks = backend._run_selective_page_ocr(
+        page,
+        ExtractionConfig(device="cpu", ocr_lang="auto"),
+        acc,
+        resolved,
+        bordered_grids=[grid],
+        detect_borderless=False,
+        auto_state=locked_uk,
+    )
+    assert [t.text for t in sel_toks] == [
+        "\u0421\u0443\u043c\u043c\u0430",  # Сумма
+        "\u03a4\u03b9\u03bc\u03ae",  # Τιμή
+        "\u041a\u0456\u043b\u044c\u043a\u0456\u0441\u0442\u044c",  # Кількість
+        "\u03b2OH",  # untouched
+    ]
+
+    # Native PDF tokens bypass OCR homoglyph rewriting verbatim.
+    raw_mixed = "C\u0443M\u043c\u0430"
+    native_page = PageImage(
+        page_number=1,
+        image_index=0,
+        image=img,
+        width=400,
+        height=140,
+        source_mode="render",
+        native_tokens=(
+            OcrToken(text=raw_mixed, x1=10.0, y1=10.0, x2=120.0, y2=30.0, confidence=1.0),
+        ),
+    )
+    native_toks, used_native = backend._get_page_tokens(
+        native_page,
+        ExtractionConfig(device="cpu", text_source="native"),
+        acc,
+        None,
+        [],
+    )
+    assert used_native is True
+    assert [t.text for t in native_toks] == [raw_mixed]

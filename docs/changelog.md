@@ -2,6 +2,11 @@
 
 Full release history: [CHANGELOG.md on GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/CHANGELOG.md).
 
+## 1.1.4 — 2026-12-16
+
+- Added automatic per-word OCR homoglyph cleanup (`normalize_ocr_homoglyphs` in `preprocess.py`, wired into `opencv_backend.py`) fixing mixed Cyrillic/Latin (`CуMма` → `Сумма`, `Tоtal` → `Total`, optional Ukrainian/Belarusian `I↔І`/`i↔і`), Greek/Latin (`Tιμή` → `Τιμή`, guarding SI/math units like `μA`/`MΩ`/`ΔT`), Greek/Cyrillic (`Кοличество` → `Количество`), and mixed fullwidth/ASCII Latin (`Ｔotal` → `Total`), while leaving pure single-script tokens (`PDF`, `USB`, `A4`), ambiguous all-lookalike tokens, and native PDF text untouched.
+- Replaced fuzzy OCR cell checks across all 67 static fixtures (`51` scanned language fixtures + `16` scenario fixtures) with strict character-exact assertions and mixed-script homoglyph guards.
+
 ## 1.1.3 — 2026-12-15
 
 - Hardened Windows model downloads, cache removals, and directory swaps against transient `PermissionError` (`WinError 5`) file locks from concurrent threads or antivirus scanners via bounded backoff retries (`languages.py`, `layout.py`).

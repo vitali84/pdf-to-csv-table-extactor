@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 
 import cv2
 import numpy as np
@@ -15,6 +16,121 @@ _BOX_DRAWING_EDGE_RE = re.compile(r"^[\s│┃┆┇┊┋|─━┌┐└┘├
 _BOX_DRAWING_EDGE_NO_PIPE_RE = re.compile(r"^[\s│┃┆┇┊┋─━┌┐└┘├┤┬┴┼]+|[\s│┃┆┇┊┋─━┌┐└┘├┤┬┴┼]+$")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _MULTI_SPACE_RE = re.compile(r"\s+")
+# Match contiguous Unicode letter runs including trailing NFD combining marks (U+0300..U+036F)
+# so decomposed accents (e.g., й = и + U+0306, ά = α + U+0301) never split a word in half.
+_WORD_LETTERS_RE = re.compile(r"[^\W\d_](?:[^\W\d_]|[\u0300-\u036f])*", re.UNICODE)
+
+# Case-preserving Latin <-> Cyrillic visual homoglyph pairs.
+_LATIN_TO_CYRILLIC_LOOKALIKES: dict[str, str] = {
+    "A": "\u0410",  # А
+    "B": "\u0412",  # В
+    "C": "\u0421",  # С
+    "E": "\u0415",  # Е
+    "H": "\u041d",  # Н
+    "K": "\u041a",  # К
+    "M": "\u041c",  # М
+    "O": "\u041e",  # О
+    "P": "\u0420",  # Р
+    "T": "\u0422",  # Т
+    "X": "\u0425",  # Х
+    "a": "\u0430",  # а
+    "c": "\u0441",  # с
+    "e": "\u0435",  # е
+    "o": "\u043e",  # о
+    "p": "\u0440",  # р
+    "x": "\u0445",  # х
+    "y": "\u0443",  # у
+}
+_CYRILLIC_TO_LATIN_LOOKALIKES: dict[str, str] = {
+    cyr: lat for lat, cyr in _LATIN_TO_CYRILLIC_LOOKALIKES.items()
+}
+_LATIN_TO_CYRILLIC_WITH_UK_BE: dict[str, str] = {
+    **_LATIN_TO_CYRILLIC_LOOKALIKES,
+    "I": "\u0406",  # І
+    "i": "\u0456",  # і
+}
+_CYRILLIC_TO_LATIN_WITH_UK_BE: dict[str, str] = {
+    **_CYRILLIC_TO_LATIN_LOOKALIKES,
+    "\u0406": "I",
+    "\u0456": "i",
+}
+# Uppercase-only Latin lookalikes whose lowercase Cyrillic counterparts share identical small-caps
+# shapes (в, н, к, м, т) with no lowercase Latin twin; OCR models frequently emit these uppercase
+# Latin letters mid-word inside lowercase/Title-Case Cyrillic words (e.g., "CуMма" -> "Сумма").
+_LATIN_SMALL_CAPS_TO_CYRILLIC_LOWER: dict[str, str] = {
+    "B": "\u0432",  # в
+    "H": "\u043d",  # н
+    "K": "\u043a",  # к
+    "M": "\u043c",  # м
+    "T": "\u0442",  # т
+}
+# Ukrainian/Belarusian-specific Cyrillic letters enabling I<->І / i<->і homoglyph mapping.
+_UK_BE_MARKER_CHARS: frozenset[str] = frozenset(
+    "\u0404\u0454\u0406\u0456\u0407\u0457\u0490\u0491\u040e\u045e"  # ЄєІіЇїҐґЎў
+)
+# Case-preserving Latin <-> Greek visual homoglyph pairs.
+_LATIN_TO_GREEK_LOOKALIKES: dict[str, str] = {
+    "A": "\u0391",  # Α
+    "B": "\u0392",  # Β
+    "E": "\u0395",  # Ε
+    "H": "\u0397",  # Η
+    "I": "\u0399",  # Ι
+    "K": "\u039a",  # Κ
+    "M": "\u039c",  # Μ
+    "N": "\u039d",  # Ν
+    "O": "\u039f",  # Ο
+    "P": "\u03a1",  # Ρ
+    "T": "\u03a4",  # Τ
+    "X": "\u03a7",  # Χ
+    "Y": "\u03a5",  # Υ
+    "Z": "\u0396",  # Ζ
+    "o": "\u03bf",  # ο
+}
+_GREEK_TO_LATIN_LOOKALIKES: dict[str, str] = {
+    grk: lat for lat, grk in _LATIN_TO_GREEK_LOOKALIKES.items()
+}
+# Case-preserving Greek <-> Cyrillic visual homoglyph pairs.
+_GREEK_TO_CYRILLIC_LOOKALIKES: dict[str, str] = {
+    "\u0391": "\u0410",  # Α -> А
+    "\u0392": "\u0412",  # Β -> В
+    "\u0395": "\u0415",  # Ε -> Е
+    "\u0397": "\u041d",  # Η -> Н
+    "\u039a": "\u041a",  # Κ -> К
+    "\u039c": "\u041c",  # Μ -> М
+    "\u039f": "\u041e",  # Ο -> О
+    "\u03a1": "\u0420",  # Ρ -> Р
+    "\u03a4": "\u0422",  # Τ -> Т
+    "\u03a7": "\u0425",  # Χ -> Х
+    "\u03bf": "\u043e",  # ο -> о
+}
+_CYRILLIC_TO_GREEK_LOOKALIKES: dict[str, str] = {
+    cyr: grk for grk, cyr in _GREEK_TO_CYRILLIC_LOOKALIKES.items()
+}
+_TO_CYRILLIC_BASE: dict[str, str] = {
+    **_LATIN_TO_CYRILLIC_LOOKALIKES,
+    **_GREEK_TO_CYRILLIC_LOOKALIKES,
+}
+_TO_CYRILLIC_UK_BE: dict[str, str] = {
+    **_LATIN_TO_CYRILLIC_WITH_UK_BE,
+    **_GREEK_TO_CYRILLIC_LOOKALIKES,
+    "\u0399": "\u0406",  # Greek Ι -> Ukrainian/Belarusian І
+}
+_TO_LATIN_BASE: dict[str, str] = {
+    **_CYRILLIC_TO_LATIN_LOOKALIKES,
+    **_GREEK_TO_LATIN_LOOKALIKES,
+}
+_TO_LATIN_UK_BE: dict[str, str] = {
+    **_CYRILLIC_TO_LATIN_WITH_UK_BE,
+    **_GREEK_TO_LATIN_LOOKALIKES,
+}
+_TO_GREEK_BASE: dict[str, str] = {
+    **_LATIN_TO_GREEK_LOOKALIKES,
+    **_CYRILLIC_TO_GREEK_LOOKALIKES,
+}
+_TO_GREEK_UK_BE: dict[str, str] = {
+    **_TO_GREEK_BASE,
+    "\u0406": "\u0399",  # Ukrainian/Belarusian І -> Greek Ι
+}
 
 
 def estimate_skew_angle(gray: np.ndarray, *, max_angle: float = 15.0) -> float:
@@ -183,3 +299,171 @@ def clean_cell_text(text: str | None, *, strip_pipes: bool = True) -> str:
     joined = " ".join(lines)
     edge_re = _BOX_DRAWING_EDGE_RE if strip_pipes else _BOX_DRAWING_EDGE_NO_PIPE_RE
     return edge_re.sub("", joined).strip()
+
+
+def _is_fullwidth_latin(ch: str) -> bool:
+    cp = ord(ch)
+    return 0xFF21 <= cp <= 0xFF3A or 0xFF41 <= cp <= 0xFF5A
+
+
+def _is_latin_letter(ch: str) -> bool:
+    if "A" <= ch <= "Z" or "a" <= ch <= "z":
+        return True
+    cp = ord(ch)
+    if cp < 0x00C0 or not ch.isalpha():
+        return False
+    return unicodedata.name(ch, "").startswith("LATIN ")
+
+
+def _is_cyrillic_letter(ch: str) -> bool:
+    cp = ord(ch)
+    return 0x0400 <= cp <= 0x052F and ch.isalpha()
+
+
+def _is_greek_letter(ch: str) -> bool:
+    cp = ord(ch)
+    return (0x0370 <= cp <= 0x03FF or 0x1F00 <= cp <= 0x1FFF) and ch.isalpha()
+
+
+def _is_combining_mark(ch: str) -> bool:
+    cp = ord(ch)
+    return 0x0300 <= cp <= 0x036F
+
+
+def _is_greek_si_or_math_symbol(base_chars: list[str]) -> bool:
+    """Protect Greek/Latin scientific, biomedical, and math symbols (ΔT, ΔHo, βOH, λMAX, μA, MΩ)."""
+    if len(base_chars) < 3:
+        return True
+    # Any unambiguous lowercase Greek letter (α, β, γ, δ, λ, μ, θ, σ, ... — excluding lookalike ο)
+    # immediately followed by uppercase ASCII Latin (e.g., μAM, βOH, αAT, γδT, λMAX, σMAX).
+    for idx in range(len(base_chars) - 1):
+        if (
+            _is_greek_letter(base_chars[idx])
+            and base_chars[idx].islower()
+            and base_chars[idx] not in _GREEK_TO_LATIN_LOOKALIKES
+            and "A" <= base_chars[idx + 1] <= "Z"
+        ):
+            return True
+    # Uppercase Greek + uppercase ASCII Latin + trailing lowercase (e.g., ΔHo) — Title-Case Greek
+    # only capitalizes index 0, never indices 0 and 1 before lowercase letters.
+    if (
+        _is_greek_letter(base_chars[0])
+        and base_chars[0].isupper()
+        and "A" <= base_chars[1] <= "Z"
+        and any(ch.islower() for ch in base_chars[2:])
+    ):
+        return True
+    # Latin SI prefix followed by Greek Omega (e.g., daΩ).
+    return base_chars[-1] == "\u03a9" and all(
+        "A" <= ch <= "Z" or "a" <= ch <= "z" for ch in base_chars[:-1]
+    )
+
+
+def _normalize_mixed_word(word: str, *, include_uk_be_i: bool = False) -> str:
+    scripts: list[str] = []
+    script_set: set[str] = set()
+    base_chars: list[str] = []
+    for ch in word:
+        if _is_combining_mark(ch):
+            scripts.append("M")
+            continue
+        if _is_latin_letter(ch):
+            tag = "L"
+        elif _is_cyrillic_letter(ch):
+            tag = "C"
+        elif _is_greek_letter(ch):
+            tag = "G"
+        elif _is_fullwidth_latin(ch):
+            tag = "F"
+        else:
+            return word
+        scripts.append(tag)
+        script_set.add(tag)
+        base_chars.append(ch)
+
+    # Mixed fullwidth + ASCII Latin inside the same word (e.g., "Ｔotal" -> "Total").
+    if script_set == {"L", "F"}:
+        return "".join(
+            chr(ord(ch) - 0xFEE0) if tag == "F" else ch
+            for ch, tag in zip(word, scripts, strict=True)
+        )
+
+    if "F" in script_set or len(script_set) < 2:
+        return word
+
+    if "G" in script_set and _is_greek_si_or_math_symbol(base_chars):
+        return word
+
+    use_uk_be_i = include_uk_be_i or any(ch in _UK_BE_MARKER_CHARS for ch in base_chars)
+    to_target: dict[str, dict[str, str]] = {
+        "C": _TO_CYRILLIC_UK_BE if use_uk_be_i else _TO_CYRILLIC_BASE,
+        "L": _TO_LATIN_UK_BE if use_uk_be_i else _TO_LATIN_BASE,
+        "G": _TO_GREEK_UK_BE if use_uk_be_i else _TO_GREEK_BASE,
+    }
+
+    winners: list[str] = []
+    for target in script_set:
+        tmap = to_target[target]
+        other_maps = [to_target[s] for s in script_set if s != target]
+        all_foreign_mappable = True
+        has_native_anchor = False
+        for ch, tag in zip(word, scripts, strict=True):
+            if tag == "M":
+                continue
+            if tag == target:
+                if all(ch not in omap for omap in other_maps):
+                    has_native_anchor = True
+            elif ch not in tmap:
+                all_foreign_mappable = False
+                break
+        if all_foreign_mappable and has_native_anchor:
+            winners.append(target)
+
+    if len(winners) != 1:
+        return word
+
+    winner = winners[0]
+    win_map = to_target[winner]
+    if winner == "C":
+        has_lower = any(ch.islower() for ch in base_chars)
+        has_internal_cyr_upper = any(
+            tag == "C" and ch.isupper()
+            for ch, tag in zip(word[1:], scripts[1:], strict=True)
+            if tag != "M"
+        )
+        lowercase_mid_small_caps = has_lower and not has_internal_cyr_upper
+        out: list[str] = []
+        for idx, (ch, tag) in enumerate(zip(word, scripts, strict=True)):
+            if tag in ("C", "M"):
+                out.append(ch)
+            elif idx > 0 and lowercase_mid_small_caps and ch in _LATIN_SMALL_CAPS_TO_CYRILLIC_LOWER:
+                out.append(_LATIN_SMALL_CAPS_TO_CYRILLIC_LOWER[ch])
+            else:
+                out.append(win_map.get(ch, ch))
+        return "".join(out)
+
+    return "".join(
+        ch if tag in (winner, "M") else win_map.get(ch, ch)
+        for ch, tag in zip(word, scripts, strict=True)
+    )
+
+
+def normalize_ocr_homoglyphs(text: str, *, include_uk_be_i: bool = False) -> str:
+    """Clean per-word mixed Cyrillic/Greek/Latin (and fullwidth Latin) OCR homoglyphs.
+
+    Only rewrites a Unicode letter run when exactly one script provides unambiguous anchor letters
+    and every foreign character in the word is a visual lookalike. Leaves pure single-script words,
+    alphanumeric codes without a script-exclusive anchor, ambiguous all-lookalike tokens, short
+    Greek/Latin SI & math symbols (μA, MΩ, ΔT), and mixed-anchor words untouched.
+    """
+    if not text or text.isascii():
+        return text
+    if not any(
+        0x0370 <= ord(ch) <= 0x052F or 0x1F00 <= ord(ch) <= 0x1FFF or 0xFF21 <= ord(ch) <= 0xFF5A
+        for ch in text
+    ):
+        return text
+    return _WORD_LETTERS_RE.sub(
+        lambda m: _normalize_mixed_word(m.group(0), include_uk_be_i=include_uk_be_i),
+        text,
+    )
