@@ -602,6 +602,7 @@ class ExtractionResult:
     ocr_pages: int = 0
     layout_pages: int = 0
     detected_ocr_lang: str | None = None
+    ocr_lang_uncertain: bool = False
     rotated_pages: dict[int, int] = field(default_factory=dict)
 
     @property
@@ -673,6 +674,8 @@ class ExtractionResult:
         }
         if self.detected_ocr_lang is not None:
             data["detected_ocr_lang"] = self.detected_ocr_lang
+        if self.ocr_lang_uncertain:
+            data["ocr_lang_uncertain"] = True
         if self.rotated_pages:
             data["rotated_pages"] = dict(self.rotated_pages)
         return data

@@ -2,6 +2,12 @@
 
 Full release history: [CHANGELOG.md on GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/CHANGELOG.md).
 
+## 1.1.5 — 2026-12-23
+
+- Added automatic upright `0°` fallback when `doc_ori` misrotates a scanned or hybrid page and yields `0` tables, clearing bogus `rotated_pages` warnings on recovery and isolating unlocked `AutoLangState` during speculative rotated/probe passes (`opencv_backend.py`).
+- Added `ExtractionResult.ocr_lang_uncertain` (also serialized in `to_dict()` and `build_manifest()` when `True`) to flag failed/non-credible auto-language detection without affecting clean numeric-only scans (`models.py`, `exporter.py`, `pipeline.py`, `opencv_backend.py`).
+- Added optional mid-page cooperative `cancel_check` hook on `extract_tables()` wired through layout detection, DBNet Det, orientation/language probes, and `<= 48`-crop OCR recognition batches (`pipeline.py`, `opencv_backend.py`).
+
 ## 1.1.4 — 2026-12-16
 
 - Added automatic per-word OCR homoglyph cleanup (`normalize_ocr_homoglyphs` in `preprocess.py`, wired into `opencv_backend.py`) fixing mixed Cyrillic/Latin (`CуMма` → `Сумма`, `Tоtal` → `Total`, optional Ukrainian/Belarusian `I↔І`/`i↔і`), Greek/Latin (`Tιμή` → `Τιμή`, guarding SI/math units like `μA`/`MΩ`/`ΔT`), Greek/Cyrillic (`Кοличество` → `Количество`), and mixed fullwidth/ASCII Latin (`Ｔotal` → `Total`), while leaving pure single-script tokens (`PDF`, `USB`, `A4`), ambiguous all-lookalike tokens, and native PDF text untouched.

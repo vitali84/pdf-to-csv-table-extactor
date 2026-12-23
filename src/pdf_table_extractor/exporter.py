@@ -372,6 +372,8 @@ def build_manifest(
     }
     if result.detected_ocr_lang is not None:
         payload["detected_ocr_lang"] = result.detected_ocr_lang
+    if result.ocr_lang_uncertain:
+        payload["ocr_lang_uncertain"] = True
     if result.rotated_pages:
         payload["rotated_pages"] = dict(result.rotated_pages)
     return payload

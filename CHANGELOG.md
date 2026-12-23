@@ -2,6 +2,13 @@
 
 Notable changes to `pdf-to-csv-table-extractor`.
 
+## [1.1.5] - 2026-12-23
+
+### Fixed & Improved
+- **Misrotated `doc_ori` upright `0°` fallback (`opencv_backend.py`):** When `PP-LCNet_x1_0_doc_ori_onnx` rotates a page (scanned Category 4 or hybrid Category 3) and extraction yields `0` tables (including after a moderate-confidence `orientation_probe` landing on a non-`0°` angle), the pipeline now retries the upright `0°` page (reusing the already-computed `0°` layout in Category 3). On recovery, it restores the upright processed page and clears the bogus `rotated_pages` entry/warning; normal rotated scans that already find tables incur `0 ms` overhead. Speculative rotated passes also isolate unlocked `AutoLangState` so discarded sideways passes never poison language detection.
+- **Auto-language uncertainty tracking (`models.py`, `exporter.py`, `pipeline.py`, `opencv_backend.py`):** Added `AutoLangState.uncertain` and `ExtractionResult.ocr_lang_uncertain` (serialized in both `to_dict()` and `build_manifest()` when `True`) to distinguish failed/non-credible auto-language detection (including offline fallback) from clean auto-detected or pure-numeric scans.
+- **Mid-page cooperative cancellation (`pipeline.py`, `opencv_backend.py`):** Added optional `cancel_check: Callable[[], None] | None = None` to `extract_tables()` and `OpenCVBackend`, checked before layout detection, per ROI, per-ROI/full-page DBNet Det, inside orientation/language probe loops, and between OCR recognition batches (`<= 48` crops in RapidOCR, including Stage-2 winning non-v6 `rec_ocr` sessions, and per chunk in `_WhitePaddedCtcRecognizer`).
+
 ## [1.1.4] - 2026-12-16
 
 ### Fixed & Improved

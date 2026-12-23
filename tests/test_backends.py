@@ -2951,7 +2951,7 @@ def test_moderate_conf_doc_ori_rotation_keeps_orientation_probe_and_undoes_wrong
 
     from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
     from pdf_table_extractor.layout import OrientationPrediction, PageLayoutResult
-    from pdf_table_extractor.models import PageImage
+    from pdf_table_extractor.models import ExtractedTable, PageImage
 
     backend = OpenCVBackend()
     acc = _cpu_acc()
@@ -3043,7 +3043,14 @@ def test_moderate_conf_doc_ori_rotation_keeps_orientation_probe_and_undoes_wrong
         **_kw: object,
     ) -> tuple[list[object], bool, int | None]:
         seen_probes.append(orientation_probe)
-        return [], True, None
+        dummy = ExtractedTable(
+            page_number=1,
+            table_index_on_page=1,
+            rows=[["A", "B"], ["1", "2"]],
+            bbox=None,
+            backend="opencv",
+        )
+        return [dummy], True, None
 
     monkeypatch.setattr(backend, "_extract_layout_regions_and_grids", _spy_extract_hi)
     with backend._capture_rotated_page() as rot_holder_hi:
@@ -3246,3 +3253,697 @@ def test_selective_page_ocr_homoglyphs_and_native_pdf_bypass(
     )
     assert used_native is True
     assert [t.text for t in native_toks] == [raw_mixed]
+
+
+def test_doc_ori_misrotation_zero_tables_falls_back_to_zero_deg_and_clears_rotation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When doc_ori misrotates a page and layout finds 0 tables, retry upright 0 deg (both
+    scanned Category 4 and hybrid Category 3) and clear bogus rotation warnings on recovery.
+    """
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image
+
+    from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
+    from pdf_table_extractor.layout import LayoutRegion, OrientationPrediction, PageLayoutResult
+    from pdf_table_extractor.models import OcrToken, PageImage
+    from pdf_table_extractor.pdf_loader import OpenedInputPages
+    from pdf_table_extractor.pipeline import extract_tables
+
+    def _make_ink_image(w: int, h: int) -> Image.Image:
+        img = Image.new("RGB", (w, h), (255, 255, 255))
+        px = img.load()
+        assert px is not None
+        for y in range(100, 320, 4):
+            for x in range(80, 520, 4):
+                px[x, y] = (20, 20, 20)
+        return img
+
+    # 1. Scanned page (Category 4): doc_ori falsely predicts 90° -> rotates 270° (800x600),
+    #    where layout finds 0 tables. Fallback retries 0° (600x800), extracts table, clears rot.
+    detect_sizes: list[tuple[int, int]] = []
+
+    class _MisrotDetector:
+        def detect(self, rgb: np.ndarray, *, score_threshold: float = 0.45) -> PageLayoutResult:
+            _ = score_threshold
+            w, h = rgb.shape[1], rgb.shape[0]
+            detect_sizes.append((w, h))
+            if (w, h) == (600, 800):
+                reg = LayoutRegion("table", 0.93, 60.0, 80.0, 540.0, 360.0)
+                return PageLayoutResult((reg,), (reg,), (), ())
+            return PageLayoutResult((), (), (), ())
+
+    def _upright_ocr(
+        _self: OpenCVBackend,
+        page: PageImage,
+        *_args: object,
+        **_kwargs: object,
+    ) -> list[OcrToken]:
+        assert (page.width, page.height) == (600, 800)
+        return [
+            OcrToken("Item", 90, 110, 200, 145, 0.98),
+            OcrToken("Total", 340, 110, 460, 145, 0.98),
+            OcrToken("Widget", 90, 220, 220, 255, 0.97),
+            OcrToken("42.00", 340, 220, 460, 255, 0.97),
+        ]
+
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(
+            predict=lambda *_p: OrientationPrediction(90, 270, 0.92)
+        ),
+    )
+    monkeypatch.setattr(OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _MisrotDetector())
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _upright_ocr)
+
+    scan_page = PageImage(1, 0, _make_ink_image(600, 800), 600, 800, "image")
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages",
+        lambda *_a, **_kw: OpenedInputPages(
+            total_pages=1,
+            selected_count=1,
+            estimated_ocr_pages=1,
+            source_path=Path("misrot_scan.pdf"),
+            warnings=[],
+            pages=iter([scan_page]),
+        ),
+    )
+    res_scan = extract_tables(
+        "misrot_scan.pdf",
+        ExtractionConfig(device="cpu", layout="auto", auto_rotate=True, deskew=False, workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert detect_sizes == [(800, 600), (600, 800)]
+    assert res_scan.rotated_pages == {}
+    assert not any("auto-rotated" in w for w in res_scan.warnings)
+    assert len(res_scan.groups) == 1
+    assert res_scan.groups[0].csv_rows() == [["Item", "Total"], ["Widget", "42.00"]]
+
+    # 2. Hybrid Category 3 (sparse native Bates stamp + raster scan): 0° layout already ran
+    #    before doc_ori misrotated; recovery reuses 0° layout without a 3rd detector call.
+    detect_sizes.clear()
+    hybrid_page = PageImage(
+        page_number=1,
+        image_index=0,
+        image=_make_ink_image(600, 800),
+        width=600,
+        height=800,
+        source_mode="render",
+        has_native_text=True,
+        native_tokens=(OcrToken("BATES-001", 40, 740, 180, 770, 1.0),),
+        has_raster_scan=True,
+    )
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages",
+        lambda *_a, **_kw: OpenedInputPages(
+            total_pages=1,
+            selected_count=1,
+            estimated_ocr_pages=1,
+            source_path=Path("misrot_hybrid.pdf"),
+            warnings=[],
+            pages=iter([hybrid_page]),
+        ),
+    )
+    res_hybrid = extract_tables(
+        "misrot_hybrid.pdf",
+        ExtractionConfig(device="cpu", layout="auto", auto_rotate=True, deskew=False, workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert detect_sizes == [(600, 800), (800, 600)]
+    assert res_hybrid.rotated_pages == {}
+    assert len(res_hybrid.groups) == 1
+    assert res_hybrid.groups[0].csv_rows() == [["Item", "Total"], ["Widget", "42.00"]]
+
+    # 3. Genuinely rotated non-table page (0 tables at BOTH 270° and 0°): keeps 270° rotation.
+    empty_det = SimpleNamespace(detect=lambda *_a, **_kw: PageLayoutResult((), (), (), ()))
+    monkeypatch.setattr(OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: empty_det)
+    empty_page = PageImage(1, 0, _make_ink_image(600, 800), 600, 800, "image")
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages",
+        lambda *_a, **_kw: OpenedInputPages(
+            total_pages=1,
+            selected_count=1,
+            estimated_ocr_pages=1,
+            source_path=Path("rot_prose.pdf"),
+            warnings=[],
+            pages=iter([empty_page]),
+        ),
+    )
+    res_empty = extract_tables(
+        "rot_prose.pdf",
+        ExtractionConfig(device="cpu", layout="auto", auto_rotate=True, deskew=False, workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert res_empty.groups == []
+    assert res_empty.rotated_pages == {1: 270}
+
+
+def test_auto_lang_uncertain_flagged_on_failed_detection_and_cleared_on_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AutoLangState.uncertain and ExtractionResult.ocr_lang_uncertain flag unreadable/unknown
+    scripts when auto-detect fails, reset when a later page succeeds, and stay False on clean
+    numeric-only tables.
+    """
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image
+
+    from pdf_table_extractor.backends.opencv_backend import AutoLangState, OpenCVBackend
+    from pdf_table_extractor.languages import resolve_rapidocr_config
+    from pdf_table_extractor.layout import LayoutRegion, OrientationPrediction, PageLayoutResult
+    from pdf_table_extractor.models import OcrToken, PageImage
+    from pdf_table_extractor.pdf_loader import OpenedInputPages
+    from pdf_table_extractor.pipeline import extract_tables
+
+    backend = OpenCVBackend()
+    acc = _cpu_acc()
+    cfg = ExtractionConfig(device="cpu", ocr_lang="auto")
+    v6_cfg = resolve_rapidocr_config("en")
+    ar_cfg = resolve_rapidocr_config("ar")
+    crops = [np.full((32, 120, 3), 255, dtype=np.uint8) for _ in range(4)]
+
+    # 1. Clean pure-numeric page (Case A): deferred, NOT uncertain.
+    monkeypatch.setattr(
+        "pdf_table_extractor.backends.opencv_backend.list_installed_auto_probe_candidates",
+        lambda **_kw: (["ar"], []),
+    )
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda *_a, **_kw: (["100", "200", "300", "400"], [0.97, 0.96, 0.98, 0.95]),
+    )
+    num_state = AutoLangState()
+    backend._auto_detect_and_recognize(crops, cfg, acc, v6_cfg, None, num_state)
+    assert num_state.locked is False
+    assert num_state.uncertain is False
+
+    # 2. Failed probe with non-credible v6 (unknown/unsupported script): uncertain=True!
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda *_a, **_kw: (["??", "x", "1", ""], [0.35, 0.30, 0.42, 0.20]),
+    )
+    monkeypatch.setattr(
+        backend,
+        "_probe_candidate_rec",
+        lambda *_a, **_kw: (0.40, 1, ar_cfg, "ا", ["", "", "", ""], [0.4] * 4, None, []),
+    )
+    fail_state = AutoLangState()
+    backend._auto_detect_and_recognize(crops, cfg, acc, v6_cfg, None, fail_state)
+    assert fail_state.locked is False
+    assert fail_state.uncertain is True
+
+    # Exhausting deferred probe pages still locks fallback v6 while keeping uncertain=True.
+    backend._auto_detect_and_recognize(crops, cfg, acc, v6_cfg, None, fail_state)
+    backend._auto_detect_and_recognize(crops, cfg, acc, v6_cfg, None, fail_state)
+    assert fail_state.locked is True
+    assert fail_state.uncertain is True
+
+    # 3. Offline fallback (no candidate models installed) with non-credible v6 -> uncertain=True.
+    monkeypatch.setattr(
+        "pdf_table_extractor.backends.opencv_backend.list_installed_auto_probe_candidates",
+        lambda **_kw: ([], []),
+    )
+    offline_state = AutoLangState()
+    backend._auto_detect_and_recognize(crops, cfg, acc, v6_cfg, None, offline_state)
+    assert offline_state.locked is True
+    assert offline_state.uncertain is True
+
+    # 4. Page 1 uncertain -> Page 2 confidently detects Arabic -> uncertain resets to False!
+    monkeypatch.setattr(
+        "pdf_table_extractor.backends.opencv_backend.list_installed_auto_probe_candidates",
+        lambda **_kw: (["ar"], []),
+    )
+    multi_state = AutoLangState(failed_probe_pages=1, uncertain=True)
+    monkeypatch.setattr(
+        backend,
+        "_probe_candidate_rec",
+        lambda *_a, **_kw: (
+            0.94,
+            14,
+            ar_cfg,
+            "المنتج الكمية السعر",
+            ["المنتج", "الكمية", "السعر", "100"],
+            [0.95, 0.94, 0.93, 0.97],
+            None,
+            [0, 1, 2],
+        ),
+    )
+    backend._auto_detect_and_recognize(crops, cfg, acc, v6_cfg, None, multi_state)
+    assert multi_state.locked is True
+    assert multi_state.detected_code == "ar"
+    assert multi_state.uncertain is False
+
+    # 5. End-to-end ExtractionResult surfaces `ocr_lang_uncertain=True` and adds it to to_dict().
+    img = Image.new("RGB", (600, 400), (255, 255, 255))
+    px = img.load()
+    assert px is not None
+    for y in range(60, 260, 4):
+        for x in range(60, 540, 4):
+            px[x, y] = (20, 20, 20)
+
+    def _fake_sel_uncertain(
+        _self: OpenCVBackend,
+        _page: PageImage,
+        *_args: object,
+        auto_state: AutoLangState | None = None,
+        **_kwargs: object,
+    ) -> list[OcrToken]:
+        if auto_state is not None:
+            auto_state.failed_probe_pages += 1
+            auto_state.uncertain = True
+        return []
+
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(predict=lambda *_p: OrientationPrediction(0, 0, 0.99)),
+    )
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda *_a, **_kw: PageLayoutResult(
+                (LayoutRegion("table", 0.9, 50.0, 50.0, 550.0, 300.0),),
+                (LayoutRegion("table", 0.9, 50.0, 50.0, 550.0, 300.0),),
+                (),
+                (),
+            )
+        ),
+    )
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _fake_sel_uncertain)
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages",
+        lambda *_a, **_kw: OpenedInputPages(
+            total_pages=1,
+            selected_count=1,
+            estimated_ocr_pages=1,
+            source_path=Path("unknown_script.pdf"),
+            warnings=[],
+            pages=iter([PageImage(1, 0, img, 600, 400, "image")]),
+        ),
+    )
+    res_uncertain = extract_tables(
+        "unknown_script.pdf",
+        ExtractionConfig(device="cpu", ocr_lang="auto", deskew=False, workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert res_uncertain.ocr_lang_uncertain is True
+    assert res_uncertain.to_dict()["ocr_lang_uncertain"] is True
+
+
+def test_extract_tables_cancel_check_aborts_mid_page_before_ocr_completes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`cancel_check` raises mid-page inside OpenCVBackend (e.g. before layout/OCR) instead of
+    waiting for an entire dense page to complete.
+    """
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
+    from pdf_table_extractor.layout import LayoutRegion, OrientationPrediction, PageLayoutResult
+    from pdf_table_extractor.models import PageImage
+    from pdf_table_extractor.pdf_loader import OpenedInputPages
+    from pdf_table_extractor.pipeline import extract_tables
+
+    class _AbortNow(RuntimeError):
+        pass
+
+    img = Image.new("RGB", (600, 400), (255, 255, 255))
+    px = img.load()
+    assert px is not None
+    for y in range(60, 260, 4):
+        for x in range(60, 540, 4):
+            px[x, y] = (20, 20, 20)
+
+    ocr_called = [False]
+    layout_called = [False]
+
+    def _detect(*_a: object, **_kw: object) -> PageLayoutResult:
+        layout_called[0] = True
+        reg = LayoutRegion("table", 0.9, 50.0, 50.0, 550.0, 300.0)
+        return PageLayoutResult((reg,), (reg,), (), ())
+
+    def _fail_if_ocr_runs(*_a: object, **_kw: object) -> list[object]:
+        ocr_called[0] = True
+        return []
+
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(predict=lambda *_p: OrientationPrediction(0, 0, 0.99)),
+    )
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(detect=_detect),
+    )
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _fail_if_ocr_runs)
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages",
+        lambda *_a, **_kw: OpenedInputPages(
+            total_pages=1,
+            selected_count=1,
+            estimated_ocr_pages=1,
+            source_path=Path("slow_page.pdf"),
+            warnings=[],
+            pages=iter([PageImage(1, 0, img, 600, 400, "image")]),
+        ),
+    )
+
+    def _cancel_after_layout() -> None:
+        if layout_called[0]:
+            raise _AbortNow("mid-page cancel")
+
+    with pytest.raises(_AbortNow, match="mid-page cancel"):
+        extract_tables(
+            "slow_page.pdf",
+            ExtractionConfig(device="cpu", ocr_lang="en", deskew=False, workers=1),
+            backend=OpenCVBackend(),
+            cancel_check=_cancel_after_layout,
+        )
+    assert layout_called[0] is True
+    assert ocr_called[0] is False
+
+
+def test_stage2_win_rec_and_orientation_probe_obey_cancel_check_batching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stage-2 non-v6 RapidOCR (`rec_ocr=win_rec`), `_WhitePaddedCtcRecognizer`, and
+    `_score_orientation_crops` must split >48 crops and honor `cancel_check` mid-page.
+    """
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from pdf_table_extractor.backends.opencv_backend import (
+        OpenCVBackend,
+        _WhitePaddedCtcRecognizer,
+    )
+    from pdf_table_extractor.languages import resolve_rapidocr_config
+
+    class _AbortMidBatch(RuntimeError):
+        pass
+
+    backend = OpenCVBackend()
+    acc = _cpu_acc()
+    cfg = ExtractionConfig(device="cpu", ocr_lang="auto")
+    ar_cfg = resolve_rapidocr_config("ar")
+    crops = [np.full((32, 120, 3), 255, dtype=np.uint8) for _ in range(100)]
+
+    # 1. Stage-2 RapidOCR reuse (`rec_ocr=win_rec`) with 100 crops must split into <=48 chunks
+    #    and invoke `cancel_check` between chunks rather than running one monolithic call.
+    rec_batches: list[int] = []
+
+    class _FakeWinRec:
+        text_rec = object()
+
+        def recognize_txt(self, batch: list[np.ndarray]) -> SimpleNamespace:
+            rec_batches.append(len(batch))
+            return SimpleNamespace(txts=["x"] * len(batch), scores=[0.95] * len(batch))
+
+    def _abort_after_first_batch() -> None:
+        if rec_batches:
+            raise _AbortMidBatch("cancelled between rec batches")
+
+    with (
+        backend._extraction_options(cancel_check=_abort_after_first_batch),
+        pytest.raises(_AbortMidBatch, match="cancelled between rec batches"),
+    ):
+        backend._recognize_crops_with_lang(crops, cfg, acc, ar_cfg, rec_ocr=_FakeWinRec())
+    assert len(rec_batches) == 1
+    assert rec_batches[0] <= 48
+
+    # 2. _WhitePaddedCtcRecognizer.recognize_crops aborts between chunks on cancel_check.
+    ctc_chunks = [0]
+    white_rec = object.__new__(_WhitePaddedCtcRecognizer)
+    white_rec.chars = ["<blank>", "א", " "]
+    white_rec._input_name = "x"
+    white_rec._outputs_probs = True
+
+    class _FakeSession:
+        def run(self, _out: object, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            ctc_chunks[0] += 1
+            bsz = feed["x"].shape[0]
+            probs = np.zeros((bsz, 4, 3), dtype=np.float32)
+            probs[:, :, 1] = 1.0
+            return [probs]
+
+    white_rec._session = _FakeSession()
+    white_crops = [np.full((32, 80, 3), 255, dtype=np.uint8) for _ in range(10)]
+    with pytest.raises(_AbortMidBatch, match="ctc cancel"):
+        white_rec.recognize_crops(
+            white_crops,
+            cancel_check=lambda: (
+                (_ for _ in ()).throw(_AbortMidBatch("ctc cancel")) if ctc_chunks[0] >= 1 else None
+            ),
+        )
+    assert ctc_chunks[0] == 1
+
+    # 3. _score_orientation_crops checks cancel_check inside candidate loop.
+    probed: list[str] = []
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda *_a, **_kw: (["??"], [0.2]),
+    )
+    monkeypatch.setattr(
+        "pdf_table_extractor.backends.opencv_backend.list_installed_auto_probe_candidates",
+        lambda **_kw: (["ar", "cyrillic", "he"], []),
+    )
+
+    def _fake_ori_probe(
+        _crops: object, cand_code: str, *_a: object, **_kw: object
+    ) -> tuple[float, int, object, str, list[str], list[float], object, list[int]]:
+        probed.append(cand_code)
+        return 0.2, 0, ar_cfg, "", [""], [0.2], None, []
+
+    monkeypatch.setattr(backend, "_probe_candidate_rec", _fake_ori_probe)
+    with (
+        backend._extraction_options(
+            cancel_check=lambda: (
+                (_ for _ in ()).throw(_AbortMidBatch("ori cancel")) if probed else None
+            )
+        ),
+        pytest.raises(_AbortMidBatch, match="ori cancel"),
+    ):
+        backend._score_orientation_crops(crops[:2], cfg, acc, ar_cfg, None, allow_auto_probe=True)
+    assert probed == ["ar"]
+
+
+def test_doc_ori_misrotation_fallback_isolates_auto_lang_state_from_sideways_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When doc_ori misrotates a page and OCR fails on the discarded sideways pass (tainting or
+    locking AutoLangState), the upright 0° fallback must run with an untainted AutoLangState.
+    """
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image
+
+    from pdf_table_extractor.backends.opencv_backend import AutoLangState, OpenCVBackend
+    from pdf_table_extractor.languages import resolve_rapidocr_config
+    from pdf_table_extractor.layout import LayoutRegion, OrientationPrediction, PageLayoutResult
+    from pdf_table_extractor.models import OcrToken, PageImage
+    from pdf_table_extractor.pdf_loader import OpenedInputPages
+    from pdf_table_extractor.pipeline import extract_tables
+
+    img = Image.new("RGB", (600, 800), (255, 255, 255))
+    px = img.load()
+    assert px is not None
+    for y in range(100, 320, 4):
+        for x in range(80, 520, 4):
+            px[x, y] = (20, 20, 20)
+
+    class _BothLayout:
+        def detect(self, rgb: np.ndarray, *, score_threshold: float = 0.45) -> PageLayoutResult:
+            _ = score_threshold
+            w, h = rgb.shape[1], rgb.shape[0]
+            reg = LayoutRegion("table", 0.9, 50.0, 60.0, float(w - 50), float(h - 60))
+            return PageLayoutResult((reg,), (reg,), (), ())
+
+    en_cfg = resolve_rapidocr_config("en")
+    ar_cfg = resolve_rapidocr_config("ar")
+
+    def _fake_ocr(
+        _self: OpenCVBackend,
+        page: PageImage,
+        *_args: object,
+        auto_state: AutoLangState | None = None,
+        **_kwargs: object,
+    ) -> list[OcrToken]:
+        assert auto_state is not None
+        if (page.width, page.height) == (800, 600):
+            # Sideways pass fails and locks fallback English with uncertain=True, yielding 0 tables.
+            auto_state.resolved = en_cfg
+            auto_state.detected_code = "en"
+            auto_state.locked = True
+            auto_state.uncertain = True
+            auto_state.failed_probe_pages += 3
+            return []
+        # Upright 0° pass must NOT see the locked/uncertain state from the discarded sideways pass!
+        assert auto_state.locked is False
+        assert auto_state.uncertain is False
+        assert auto_state.failed_probe_pages == 0
+        auto_state.resolved = ar_cfg
+        auto_state.detected_code = "ar"
+        auto_state.locked = True
+        auto_state.uncertain = False
+        return [
+            OcrToken("المنتج", 90, 110, 200, 145, 0.98),
+            OcrToken("السعر", 340, 110, 460, 145, 0.98),
+            OcrToken("حاسوب", 90, 220, 220, 255, 0.97),
+            OcrToken("1200", 340, 220, 460, 255, 0.97),
+        ]
+
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(
+            predict=lambda *_p: OrientationPrediction(90, 270, 0.92)
+        ),
+    )
+    monkeypatch.setattr(OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _BothLayout())
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _fake_ocr)
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages",
+        lambda *_a, **_kw: OpenedInputPages(
+            total_pages=1,
+            selected_count=1,
+            estimated_ocr_pages=1,
+            source_path=Path("sideways_taint.pdf"),
+            warnings=[],
+            pages=iter([PageImage(1, 0, img, 600, 800, "image")]),
+        ),
+    )
+    res = extract_tables(
+        "sideways_taint.pdf",
+        ExtractionConfig(device="cpu", ocr_lang="auto", auto_rotate=True, deskew=False, workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert res.rotated_pages == {}
+    assert res.detected_ocr_lang == "ar"
+    assert res.ocr_lang_uncertain is False
+    assert len(res.groups) == 1
+
+
+def test_post_probe_non_zero_empty_fallthrough_isolates_auto_lang_state_and_manifest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When moderate-conf doc_ori rotates (270°) and orientation_probe flips to non-0° (90°)
+    yielding 0 tables, `_finish_after_probe_rotation` must NOT taint `effective_auto` before the
+    0° fallback runs, and `build_manifest` must serialize `ocr_lang_uncertain` when True.
+    """
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from pdf_table_extractor.backends.opencv_backend import AutoLangState, OpenCVBackend
+    from pdf_table_extractor.exporter import build_manifest
+    from pdf_table_extractor.languages import resolve_rapidocr_config
+    from pdf_table_extractor.layout import LayoutRegion, OrientationPrediction, PageLayoutResult
+    from pdf_table_extractor.models import ExtractedTable, PageImage
+    from pdf_table_extractor.pdf_loader import OpenedInputPages
+    from pdf_table_extractor.pipeline import extract_tables
+
+    img = Image.new("RGB", (600, 800), (255, 255, 255))
+    px = img.load()
+    assert px is not None
+    for y in range(100, 320, 4):
+        for x in range(80, 520, 4):
+            px[x, y] = (20, 20, 20)
+
+    en_cfg = resolve_rapidocr_config("en")
+    ar_cfg = resolve_rapidocr_config("ar")
+    backend = OpenCVBackend()
+
+    monkeypatch.setattr(
+        backend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(
+            predict=lambda *_p: OrientationPrediction(90, 270, 0.76)
+        ),
+    )
+    monkeypatch.setattr(
+        backend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda rgb, **_kw: PageLayoutResult(
+                (LayoutRegion("table", 0.9, 50.0, 60.0, float(rgb.shape[1] - 50), 340.0),),
+                (LayoutRegion("table", 0.9, 50.0, 60.0, float(rgb.shape[1] - 50), 340.0),),
+                (),
+                (),
+            )
+        ),
+    )
+
+    def _fake_extract_regions(
+        work_page: PageImage,
+        *_args: object,
+        effective_auto: AutoLangState | None = None,
+        **_kwargs: object,
+    ) -> tuple[list[ExtractedTable], bool, int | None]:
+        assert effective_auto is not None
+        if work_page.rotation_angle == 270:
+            # Moderate-conf rotated pass triggers 180° probe flip -> lands at 90° (non-0°).
+            return [], True, 180
+        if work_page.rotation_angle == 90:
+            # Probe-rotated 90° pass fails and taints/locks its AutoLangState, yielding 0 tables.
+            effective_auto.resolved = en_cfg
+            effective_auto.detected_code = "en"
+            effective_auto.locked = True
+            effective_auto.uncertain = True
+            effective_auto.failed_probe_pages += 3
+            return [], True, None
+        # 0° recovery pass must receive a completely untainted AutoLangState!
+        assert work_page.rotation_angle == 0
+        assert effective_auto.locked is False
+        assert effective_auto.uncertain is False
+        assert effective_auto.failed_probe_pages == 0
+        effective_auto.resolved = ar_cfg
+        effective_auto.detected_code = "ar"
+        effective_auto.locked = True
+        effective_auto.uncertain = False
+        tbl = ExtractedTable(
+            page_number=1,
+            table_index_on_page=1,
+            rows=[["المنتج", "السعر"], ["حاسوب", "1200"]],
+            bbox=None,
+            backend="opencv",
+        )
+        return [tbl], True, None
+
+    monkeypatch.setattr(backend, "_extract_layout_regions_and_grids", _fake_extract_regions)
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages",
+        lambda *_a, **_kw: OpenedInputPages(
+            total_pages=1,
+            selected_count=1,
+            estimated_ocr_pages=1,
+            source_path=Path("post_probe_fallthrough.pdf"),
+            warnings=[],
+            pages=iter([PageImage(1, 0, img, 600, 800, "image")]),
+        ),
+    )
+    res = extract_tables(
+        "post_probe_fallthrough.pdf",
+        ExtractionConfig(device="cpu", ocr_lang="auto", auto_rotate=True, deskew=False, workers=1),
+        backend=backend,
+    )
+    assert res.rotated_pages == {}
+    assert res.detected_ocr_lang == "ar"
+    assert res.ocr_lang_uncertain is False
+    assert len(res.groups) == 1
+    assert "ocr_lang_uncertain" not in build_manifest(res)
+
+    # Manifest parity when ocr_lang_uncertain is True.
+    res.ocr_lang_uncertain = True
+    assert build_manifest(res)["ocr_lang_uncertain"] is True

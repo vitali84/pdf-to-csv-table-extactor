@@ -94,6 +94,7 @@ def extract_tables(
     *,
     backend: TableExtractionBackend | None = None,
     on_progress: ProgressCallback | None = None,
+    cancel_check: Callable[[], None] | None = None,
     debug_stem_override: str | None = None,
 ) -> ExtractionResult:
     """Run the full document -> preprocessing -> OpenCV/RapidOCR -> schema grouping pipeline.
@@ -284,12 +285,16 @@ def extract_tables(
             if uses_default_extract_meta:
                 input_page = raw_page
                 opt_ctx = active_backend._extraction_options(
-                    preprocess=True, layout_pages_out=layout_pages_list
+                    preprocess=True,
+                    layout_pages_out=layout_pages_list,
+                    cancel_check=cancel_check,
                 )
             else:
                 input_page = preprocess_page(raw_page, deskew=cfg.deskew, denoise=cfg.denoise)
                 opt_ctx = active_backend._extraction_options(
-                    preprocess=False, layout_pages_out=None
+                    preprocess=False,
+                    layout_pages_out=None,
+                    cancel_check=cancel_check,
                 )
 
             with (
@@ -345,12 +350,17 @@ def extract_tables(
             stream_accepts_layout = _accepts_kwarg(
                 active_backend.extract_pages_streaming, "layout_pages_out"
             )
+            stream_accepts_cancel = _accepts_kwarg(
+                active_backend.extract_pages_streaming, "cancel_check"
+            )
             # When ocr_lang="auto" and OCR pages are expected, probe sequentially until the first
             # text-bearing OCR page locks the script so all parallel worker threads immediately
             # reuse the winning model. Skip prefetch for pure-digital PDFs (ocr_candidate_count==0)
             # so native pages run across all workers immediately.
             if auto_state is not None and ocr_candidate_count > 0:
                 while not auto_state.locked:
+                    if cancel_check is not None:
+                        cancel_check()
                     next_page = next(pages_iter, None)
                     if next_page is None:
                         prefetched_exhausted = True
@@ -412,6 +422,8 @@ def extract_tables(
                         stream_kwargs["rotated_pages_out"] = rotated_pages
                     if stream_accepts_layout:
                         stream_kwargs["layout_pages_out"] = layout_pages_list
+                    if cancel_check is not None and stream_accepts_cancel:
+                        stream_kwargs["cancel_check"] = cancel_check
                     return active_backend.extract_pages_streaming(
                         batch_iter, stream_cfg, accelerator, **stream_kwargs
                     )
@@ -512,6 +524,8 @@ def extract_tables(
                 active_backend.extract_with_metadata, "auto_state"
             )
             for idx, page in enumerate(opened.pages, start=1):
+                if cancel_check is not None:
+                    cancel_check()
                 if on_progress is not None:
                     on_progress(
                         idx,
@@ -568,6 +582,7 @@ def extract_tables(
     detected_ocr_lang: str | None = None
     if auto_state is not None and ocr_tables_count > 0:
         detected_ocr_lang = auto_state.detected_code or "en"
+    ocr_lang_uncertain = bool(auto_state is not None and auto_state.uncertain)
 
     if stream_grouper is not None:
         groups = stream_grouper.groups
@@ -674,6 +689,7 @@ def extract_tables(
         ocr_pages=ocr_pages,
         layout_pages=len(layout_pages_list),
         detected_ocr_lang=detected_ocr_lang,
+        ocr_lang_uncertain=ocr_lang_uncertain,
         rotated_pages=sorted_rotated,
     )
     if cfg.strict_verification:

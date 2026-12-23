@@ -716,8 +716,41 @@ class AutoLangState:
     resolved: ResolvedRapidOCRLanguage | None = None
     detected_code: str | None = None
     locked: bool = False
+    uncertain: bool = False
     failed_probe_pages: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
+
+def _clone_tentative_auto_state(auto_state: AutoLangState | None) -> AutoLangState | None:
+    """Clone an unlocked `AutoLangState` for speculative passes (e.g. `doc_ori` rotated pass)."""
+    if auto_state is None:
+        return None
+    with auto_state.lock:
+        if auto_state.locked:
+            return auto_state
+        return AutoLangState(
+            failed_probe_pages=auto_state.failed_probe_pages,
+            uncertain=auto_state.uncertain,
+        )
+
+
+def _commit_tentative_auto_state(
+    target: AutoLangState | None, scratch: AutoLangState | None
+) -> None:
+    """Commit a speculative `AutoLangState` back to `target` unless already locked."""
+    if target is None or scratch is None or target is scratch:
+        return
+    with target.lock:
+        if target.locked:
+            return
+        target.failed_probe_pages = max(target.failed_probe_pages, scratch.failed_probe_pages)
+        if scratch.locked:
+            target.resolved = scratch.resolved
+            target.detected_code = scratch.detected_code
+            target.locked = True
+            target.uncertain = scratch.uncertain
+        else:
+            target.uncertain = target.uncertain or scratch.uncertain
 
 
 class _WhitePaddedCtcRecognizer:
@@ -776,7 +809,12 @@ class _WhitePaddedCtcRecognizer:
         self._input_name = self._session.get_inputs()[0].name
         self._outputs_probs: bool | None = None
 
-    def recognize_crops(self, crops: Sequence[np.ndarray]) -> tuple[list[str], list[float]]:
+    def recognize_crops(
+        self,
+        crops: Sequence[np.ndarray],
+        *,
+        cancel_check: Callable[[], None] | None = None,
+    ) -> tuple[list[str], list[float]]:
         if not crops:
             return [], []
 
@@ -829,6 +867,8 @@ class _WhitePaddedCtcRecognizer:
         n_chars = len(chars)
 
         for chunk in batches:
+            if cancel_check is not None:
+                cancel_check()
             max_w = max(item[1] for item in chunk)
             # Normalized white pixel: (255 / 255 - 0.5) / 0.5 == 1.0.
             batch_arr = np.ones((len(chunk), 3, 48, max_w), dtype=np.float32)
@@ -2108,21 +2148,37 @@ class OpenCVBackend:
         *,
         preprocess: bool = False,
         layout_pages_out: list[int] | None = None,
+        cancel_check: Callable[[], None] | None = None,
     ) -> Iterator[None]:
-        """Thread-local per-call options for deferred preprocessing and layout-page tracking."""
+        """Thread-local per-call options for deferred preprocessing, layout tracking, and cancel."""
         tls = getattr(self, "_tls", None)
         if tls is None:
             tls = threading.local()
             self._tls = tls
         prev_preprocess = getattr(tls, "defer_preprocess", False)
         prev_layout_out = getattr(tls, "layout_pages_out", None)
+        prev_cancel_check = getattr(tls, "cancel_check", None)
         tls.defer_preprocess = preprocess
         tls.layout_pages_out = layout_pages_out
+        tls.cancel_check = cancel_check
         try:
             yield
         finally:
             tls.defer_preprocess = prev_preprocess
             tls.layout_pages_out = prev_layout_out
+            tls.cancel_check = prev_cancel_check
+
+    def _get_cancel_check(self) -> Callable[[], None] | None:
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            return None
+        cb: Callable[[], None] | None = getattr(tls, "cancel_check", None)
+        return cb
+
+    def _check_cancelled(self) -> None:
+        cb = self._get_cancel_check()
+        if cb is not None:
+            cb()
 
     def _has_custom_get_ocr(self) -> bool:
         return (
@@ -2432,21 +2488,27 @@ class OpenCVBackend:
         resolved: ResolvedRapidOCRLanguage,
         *,
         det_ocr: Any | None = None,
+        rec_ocr: Any | None = None,
     ) -> tuple[list[str], list[float]]:
         """Recognize cropped BGR text boxes using either white-padded CTC or RapidOCR."""
         if not crops:
             return [], []
+        self._check_cancelled()
+        cancel_cb = self._get_cancel_check()
         if resolved.rec_pad_mode == "white":
+            candidate_white = rec_ocr if rec_ocr is not None else det_ocr
             rec = (
-                det_ocr
-                if isinstance(det_ocr, _WhitePaddedCtcRecognizer)
+                candidate_white
+                if isinstance(candidate_white, _WhitePaddedCtcRecognizer)
                 else self._get_white_padded_rec(config, accelerator, resolved)
             )
-            return rec.recognize_crops(crops)
+            return rec.recognize_crops(crops, cancel_check=cancel_cb)
 
         from rapidocr.main import RapidOCRError
 
-        if det_ocr is not None:
+        if rec_ocr is not None:
+            ocr = rec_ocr
+        elif det_ocr is not None:
             ocr = det_ocr
         elif self._has_custom_get_ocr():
             ocr = self._get_ocr(config, accelerator, resolved)
@@ -2477,7 +2539,10 @@ class OpenCVBackend:
                         if crop.ndim >= 2 and crop.shape[0] > 0
                         else 1.0
                     )
-                    if cur and ratio > cur_min * _RAPIDOCR_MAX_WH_RATIO_JUMP:
+                    if cur and (
+                        ratio > cur_min * _RAPIDOCR_MAX_WH_RATIO_JUMP
+                        or (cancel_cb is not None and len(cur) >= 48)
+                    ):
                         groups.append(cur)
                         cur = [(idx, crop)]
                         cur_min = ratio
@@ -2491,6 +2556,7 @@ class OpenCVBackend:
                     all_txts = [""] * len(crops)
                     all_scores = [0.0] * len(crops)
                     for grp in groups:
+                        self._check_cancelled()
                         grp_res = ocr.recognize_txt([c for _, c in grp])
                         grp_txts = [str(t) for t in (getattr(grp_res, "txts", None) or ())]
                         grp_scores = [float(s) for s in (getattr(grp_res, "scores", None) or ())]
@@ -2527,7 +2593,7 @@ class OpenCVBackend:
             if not isinstance(rec, _WhitePaddedCtcRecognizer):
                 return 0.0, 0, cand_cfg, "", [], [], None, []
             loaded_rec = rec
-            txts, scores = rec.recognize_crops(probe_crops)
+            txts, scores = rec.recognize_crops(probe_crops, cancel_check=self._get_cancel_check())
         else:
             from rapidocr.main import RapidOCRError
 
@@ -2615,6 +2681,7 @@ class OpenCVBackend:
                     lang_dir=config.lang_dir,
                 )
                 auto_state.locked = True
+                auto_state.uncertain = False
                 return self._recognize_crops_with_lang(crops, config, accelerator, win_cfg)
 
         # Pick up to 16 non-tiny crops with table header rows prioritized first (up to 10 header
@@ -2722,11 +2789,19 @@ class OpenCVBackend:
             and v6_greek_chars < 3
             and v6_low_ratio < _AUTO_MAX_FAST_PATH_LOW_RATIO
         ):
+            auto_state.uncertain = False
             return _finish_with_v6(lock=True)
+
+        v6_credible = (
+            len(v6_alpha_scores) >= 2
+            and v6_med_alpha >= _AUTO_FALLBACK_LOCK_MIN_CONF
+            and v6_low_ratio < _AUTO_FALLBACK_LOCK_MAX_LOW_RATIO
+        )
 
         # Case C: Probe installed non-v6 script models on the crops where v6 scored lowest
         # (focuses candidate Rec on unrecognized non-Latin text instead of numeric columns!).
         if not core_cands and not extra_cands:
+            auto_state.uncertain = not v6_credible
             return _finish_with_v6(lock=True)
 
         ranked_for_cand = sorted(
@@ -2811,12 +2886,14 @@ class OpenCVBackend:
             )
 
         for cand_code in core_cands:
+            self._check_cancelled()
             if _consider_candidate(cand_code, is_core=True):
                 short_circuited = True
                 break
 
         if not short_circuited:
             for cand_code in extra_cands:
+                self._check_cancelled()
                 if _consider_candidate(cand_code, is_core=False):
                     break
 
@@ -2835,17 +2912,19 @@ class OpenCVBackend:
                 lang_dir=config.lang_dir,
             )
             auto_state.locked = True
+            auto_state.uncertain = False
 
             if best_cfg.rec_pad_mode == "white" and isinstance(
                 best_loaded_rec, _WhitePaddedCtcRecognizer
             ):
                 self._white_ctc = best_loaded_rec
+                cancel_cb = self._get_cancel_check()
                 return _stitch_precomputed_crops(
                     crops,
                     cand_orig_indices,
                     best_txts,
                     best_scores,
-                    best_loaded_rec.recognize_crops,
+                    lambda rem: best_loaded_rec.recognize_crops(rem, cancel_check=cancel_cb),
                 )
 
             win_cfg = best_cfg
@@ -2860,22 +2939,20 @@ class OpenCVBackend:
                     config,
                     accelerator,
                     win_cfg,
-                    det_ocr=win_rec,
+                    rec_ocr=win_rec,
                 ),
             )
 
         # Do not permanently lock a multi-page document to PP-OCRv6 when page 1 was degraded,
         # sparse, or mis-oriented and no script achieved credible confidence; defer up to
         # `_AUTO_MAX_DEFERRED_PROBE_PAGES` so subsequent readable pages can still detect ar/he/etc.
-        v6_credible = (
-            len(v6_alpha_scores) >= 2
-            and v6_med_alpha >= _AUTO_FALLBACK_LOCK_MIN_CONF
-            and v6_low_ratio < _AUTO_FALLBACK_LOCK_MAX_LOW_RATIO
-        )
         if not v6_credible:
+            auto_state.uncertain = True
             auto_state.failed_probe_pages += 1
             if auto_state.failed_probe_pages < _AUTO_MAX_DEFERRED_PROBE_PAGES:
                 return _finish_with_v6(lock=False)
+            return _finish_with_v6(lock=True)
+        auto_state.uncertain = False
         return _finish_with_v6(lock=True)
 
     def _run_page_ocr(
@@ -2993,6 +3070,7 @@ class OpenCVBackend:
                 lang_dir=config.lang_dir, hint=config.ocr_lang_hint, engine=probe_engine
             )
             for cand_code in (*core_cands, *extra_cands):
+                self._check_cancelled()
                 (
                     _avg_conf,
                     _script_chars,
@@ -3172,6 +3250,7 @@ class OpenCVBackend:
                         gray_full = _get_work_gray()
                         dedup_adjacent = len(roi_specs) > 1
                         for g_idx, g, rx1, ry1, rx2, ry2 in roi_specs:
+                            self._check_cancelled()
                             roi_bgr = bgr[ry1:ry2, rx1:rx2]
                             roi_h, roi_w = roi_bgr.shape[:2]
                             roi_target_size: tuple[int, int] | None = None
@@ -3297,6 +3376,7 @@ class OpenCVBackend:
                         min_short_side=min_short_for_scale,
                     )
 
+                self._check_cancelled()
                 if can_direct_det:
                     bgr = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2BGR)
                     target_size = (
@@ -3426,7 +3506,10 @@ class OpenCVBackend:
                         # state under `auto_state.lock` and commit monotonically ONLY after
                         # confirming the page isn't upside down (never lock then unlock!).
                         target_state = (
-                            AutoLangState(failed_probe_pages=auto_state.failed_probe_pages)
+                            AutoLangState(
+                                failed_probe_pages=auto_state.failed_probe_pages,
+                                uncertain=auto_state.uncertain,
+                            )
                             if orientation_probe is not None
                             else auto_state
                         )
@@ -3479,6 +3562,7 @@ class OpenCVBackend:
                                 auto_state.resolved = target_state.resolved
                                 auto_state.detected_code = target_state.detected_code
                                 auto_state.locked = True
+                            auto_state.uncertain = target_state.uncertain
                             auto_state.failed_probe_pages = target_state.failed_probe_pages
                     else:
                         run_with_lang = auto_state.resolved or resolved
@@ -3973,6 +4057,7 @@ class OpenCVBackend:
             seen_bordered_keys.add((grid.x1, grid.y1, grid.x2, grid.y2))
 
         for table_reg, is_promoted_text in roi_candidates:
+            self._check_cancelled()
             padded = _build_padded_roi_region(table_reg, pad, page_w, page_h)
             if padded is None:
                 continue
@@ -4127,6 +4212,7 @@ class OpenCVBackend:
         # Run ONE batched selective OCR pass for all unpopulated bordered grids on the page so
         # multi-table pages share one Det/Rec pass and preserve >=65% full-page adaptive scaling.
         if pending_bordered_grids:
+            self._check_cancelled()
             lang_cfg = self._resolve_effective_lang(config, resolved_lang, effective_auto)
             crop_box = (
                 _compute_table_union_crop(pending_bordered_grids, page_w, page_h, force=True)
@@ -4210,6 +4296,7 @@ class OpenCVBackend:
         )
         rot_cw = orientation_probe.get("rotate_cw")
         if isinstance(rot_cw, int) and rot_cw in (90, 180, 270):
+            self._check_cancelled()
             rot_page = self._rotate_and_deskew_page(work_page, rot_cw, config)
             rot_gray = _get_page_gray(rot_page)
             detector = self._get_layout_detector(config, accelerator)
@@ -4295,6 +4382,7 @@ class OpenCVBackend:
         effective_auto: AutoLangState | None,
         layout_used: list[bool],
     ) -> tuple[list[ExtractedTable], bool]:
+        self._check_cancelled()
         rot_page = self._rotate_and_deskew_page(work_page, rot_cw, config)
         rot_gray = _get_page_gray(rot_page)
         detector = self._get_layout_detector(config, accelerator)
@@ -4375,6 +4463,7 @@ class OpenCVBackend:
         if _is_blank_page_gray(work_gray):
             return [], False
 
+        self._check_cancelled()
         detector = self._get_layout_detector(config, accelerator)
         layout_res = detector.detect(
             _page_to_rgb_array(work_page),
@@ -4418,6 +4507,10 @@ class OpenCVBackend:
             )
             else None
         )
+        rot_auto = (
+            _clone_tentative_auto_state(effective_auto) if rotated_initially else effective_auto
+        )
+        tentative_auto = rot_auto
         extracted, _any_ocr, rot_cw = self._extract_layout_regions_and_grids(
             work_page,
             work_gray,
@@ -4429,11 +4522,19 @@ class OpenCVBackend:
             allow_ocr=allow_ocr,
             resolved_lang=resolved_lang,
             is_rtl=is_rtl,
-            effective_auto=effective_auto,
+            effective_auto=rot_auto,
             orientation_probe=probe,
         )
         if rot_cw is not None:
-            return self._finish_after_probe_rotation(
+            probe_can_fallback = (
+                rotated_initially and (work_page.rotation_angle + rot_cw) % 360 != 0
+            )
+            probe_auto = (
+                _clone_tentative_auto_state(effective_auto)
+                if probe_can_fallback
+                else effective_auto
+            )
+            probe_tables, probe_used_native = self._finish_after_probe_rotation(
                 work_page,
                 rot_cw,
                 config,
@@ -4441,9 +4542,55 @@ class OpenCVBackend:
                 allow_ocr=allow_ocr,
                 resolved_lang=resolved_lang,
                 is_rtl=is_rtl,
-                effective_auto=effective_auto,
+                effective_auto=probe_auto,
                 layout_used=layout_used,
             )
+            if probe_tables or not probe_can_fallback:
+                _commit_tentative_auto_state(effective_auto, probe_auto)
+                return probe_tables, probe_used_native
+            tentative_auto = probe_auto
+            extracted = []
+        if extracted:
+            _commit_tentative_auto_state(effective_auto, tentative_auto)
+            return extracted, False
+        # If doc_ori rotated the page and layout/extraction yielded 0 tables, verify the
+        # original upright 0° page before giving up (recovers sideways-table misrotations).
+        if rotated_initially and not extracted:
+            self._check_cancelled()
+            orig_page = (
+                preprocess_page(page, deskew=config.deskew, denoise=config.denoise)
+                if preprocess
+                else page
+            )
+            orig_gray = _get_page_gray(orig_page)
+            if not _is_blank_page_gray(orig_gray):
+                orig_layout = detector.detect(
+                    _page_to_rgb_array(orig_page),
+                    score_threshold=config.layout_score_threshold,
+                )
+                orig_grids = _detect_bordered_tables_compat(orig_page, gray=orig_gray)
+                orig_extracted, orig_ocr, _orig_rot = self._extract_layout_regions_and_grids(
+                    orig_page,
+                    orig_gray,
+                    config,
+                    accelerator,
+                    orig_layout,
+                    orig_grids,
+                    use_native_layer=False,
+                    allow_ocr=allow_ocr,
+                    resolved_lang=resolved_lang,
+                    is_rtl=is_rtl,
+                    effective_auto=effective_auto,
+                    orientation_probe=None,
+                )
+                if orig_extracted:
+                    self._record_processed_page(orig_page)
+                    self._record_rotated_page(orig_page)
+                    return orig_extracted, False
+                if not orig_ocr:
+                    _commit_tentative_auto_state(effective_auto, tentative_auto)
+            else:
+                _commit_tentative_auto_state(effective_auto, tentative_auto)
         return extracted, False
 
     def _extract_with_layout_flow(
@@ -4516,6 +4663,7 @@ class OpenCVBackend:
                         fast_tables.append(tbl)
                 return fast_tables, True
 
+            self._check_cancelled()
             detector = self._get_layout_detector(config, accelerator)
             layout_res = detector.detect(
                 _page_to_rgb_array(work_page),
@@ -4567,6 +4715,7 @@ class OpenCVBackend:
 
             work_gray = _get_page_gray(work_page)
             native_tokens = list(work_page.native_tokens or ())
+            self._check_cancelled()
             detector = self._get_layout_detector(config, accelerator)
             layout_res = detector.detect(
                 _page_to_rgb_array(work_page),
@@ -4610,6 +4759,12 @@ class OpenCVBackend:
 
             ori_confident = True
             ori_needs_verify = False
+            rotated_initially = False
+            orig_page = work_page
+            orig_gray = work_gray
+            orig_layout = layout_res
+            orig_grids = bordered_grids
+            orig_use_native = use_native_layer
             if (
                 not has_native_populated_table
                 and config.auto_rotate
@@ -4624,9 +4779,11 @@ class OpenCVBackend:
                         work_page = self._rotate_and_deskew_page(
                             work_page, pred.rotate_cw_to_upright, config
                         )
+                        rotated_initially = True
                         if pred.confidence < _ORI_ROTATE_HIGH_CONF_THRESHOLD:
                             ori_needs_verify = True
                         work_gray = _get_page_gray(work_page)
+                        self._check_cancelled()
                         layout_res = detector.detect(
                             _page_to_rgb_array(work_page),
                             score_threshold=config.layout_score_threshold,
@@ -4665,6 +4822,10 @@ class OpenCVBackend:
                 )
                 else None
             )
+            rot_auto = (
+                _clone_tentative_auto_state(effective_auto) if rotated_initially else effective_auto
+            )
+            tentative_auto = rot_auto
             extracted, any_ocr_ran, rot_cw = self._extract_layout_regions_and_grids(
                 work_page,
                 work_gray,
@@ -4676,11 +4837,19 @@ class OpenCVBackend:
                 allow_ocr=allow_ocr,
                 resolved_lang=resolved_lang,
                 is_rtl=is_rtl,
-                effective_auto=effective_auto,
+                effective_auto=rot_auto,
                 orientation_probe=probe,
             )
             if rot_cw is not None:
-                return self._finish_after_probe_rotation(
+                probe_can_fallback = (
+                    rotated_initially and (work_page.rotation_angle + rot_cw) % 360 != 0
+                )
+                probe_auto = (
+                    _clone_tentative_auto_state(effective_auto)
+                    if probe_can_fallback
+                    else effective_auto
+                )
+                probe_tables, probe_used_native = self._finish_after_probe_rotation(
                     work_page,
                     rot_cw,
                     config,
@@ -4688,9 +4857,41 @@ class OpenCVBackend:
                     allow_ocr=allow_ocr,
                     resolved_lang=resolved_lang,
                     is_rtl=is_rtl,
-                    effective_auto=effective_auto,
+                    effective_auto=probe_auto,
                     layout_used=layout_used,
                 )
+                if probe_tables or not probe_can_fallback:
+                    _commit_tentative_auto_state(effective_auto, probe_auto)
+                    return probe_tables, probe_used_native
+                tentative_auto = probe_auto
+                extracted = []
+            if extracted:
+                _commit_tentative_auto_state(effective_auto, tentative_auto)
+                used_native = (not allow_ocr) or (use_native_layer and not any_ocr_ran)
+                return extracted, used_native
+            if rotated_initially and not extracted:
+                self._check_cancelled()
+                orig_extracted, orig_any_ocr, _orig_rot = self._extract_layout_regions_and_grids(
+                    orig_page,
+                    orig_gray,
+                    config,
+                    accelerator,
+                    orig_layout,
+                    orig_grids,
+                    use_native_layer=orig_use_native,
+                    allow_ocr=allow_ocr,
+                    resolved_lang=resolved_lang,
+                    is_rtl=is_rtl,
+                    effective_auto=effective_auto,
+                    orientation_probe=None,
+                )
+                if orig_extracted:
+                    self._record_processed_page(orig_page)
+                    self._record_rotated_page(orig_page)
+                    used_native = (not allow_ocr) or (orig_use_native and not orig_any_ocr)
+                    return orig_extracted, used_native
+                if not orig_any_ocr:
+                    _commit_tentative_auto_state(effective_auto, tentative_auto)
             used_native = (not allow_ocr) or (use_native_layer and not any_ocr_ran)
             return extracted, used_native
 
@@ -4835,6 +5036,7 @@ class OpenCVBackend:
         auto_state: AutoLangState | None = None,
         rotated_pages_out: dict[int, int] | None = None,
         layout_pages_out: list[int] | None = None,
+        cancel_check: Callable[[], None] | None = None,
     ) -> list[tuple[int, int, list[ExtractedTable], bool, PageImage | None]]:
         """Stream pages through a bounded multi-threaded worker window in exact input order.
 
@@ -4909,13 +5111,17 @@ class OpenCVBackend:
         def _process_one_page(
             worker: OpenCVBackend, page: PageImage
         ) -> tuple[list[ExtractedTable], bool, PageImage | None, PageImage | None, list[int]]:
+            if cancel_check is not None:
+                cancel_check()
             local_layout: list[int] = []
             if use_direct_context:
                 with (
                     worker._capture_rotated_page() as rot_holder,
                     worker._capture_processed_page() as proc_holder,
                     worker._extraction_options(
-                        preprocess=preprocess, layout_pages_out=local_layout
+                        preprocess=preprocess,
+                        layout_pages_out=local_layout,
+                        cancel_check=cancel_check,
                     ),
                 ):
                     ctx_kwargs: dict[str, Any] = {
@@ -4937,6 +5143,7 @@ class OpenCVBackend:
                 with (
                     worker._capture_rotated_page() as rot_holder,
                     worker._capture_processed_page() as proc_holder,
+                    worker._extraction_options(cancel_check=cancel_check),
                 ):
                     tables, used_native = worker.extract_with_metadata(
                         work_page, config, accelerator
@@ -4954,6 +5161,8 @@ class OpenCVBackend:
         if num_workers <= 1:
             results: list[tuple[int, int, list[ExtractedTable], bool, PageImage | None]] = []
             for idx, page in enumerate(pages, start=1):
+                if cancel_check is not None:
+                    cancel_check()
                 if on_progress is not None:
                     on_progress(
                         idx,
@@ -5058,6 +5267,8 @@ class OpenCVBackend:
             with ThreadPoolExecutor(max_workers=num_workers) as executor:
                 try:
                     for seq_idx, page in enumerate(pages):
+                        if cancel_check is not None:
+                            cancel_check()
                         in_flight.add(executor.submit(_run_one, seq_idx, page))
                         del page
                         # Drain BEFORE pulling the next page from `pages` so at most `num_workers`
