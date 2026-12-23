@@ -436,6 +436,6 @@ uv run --extra rtl python scripts/validate_scenarios_e2e.py       # 16 scanned/d
 
 ## Author, License & Third-Party Notices
 
-Vitali Mogilevsky — MIT License ([LICENSE](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/LICENSE)). For hosted API or custom layout inquiries, use [tablecsv.com/?topic=api#contact](https://tablecsv.com/?topic=api#contact).
+Vitali Mogilevsky — [MIT License](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/LICENSE). For hosted API or custom layout inquiries, use [tablecsv.com/?topic=api#contact](https://tablecsv.com/?topic=api#contact).
 
 Pre-trained ONNX model artifacts (visual layout derived from IBM `docling-layout-egret-medium` / D-FINE, document orientation from `PP-LCNet_x1_0_doc_ori`, and OCR models from RapidOCR / PaddleOCR / `paddleocr-hebrew`) are governed by their respective Apache-2.0 licenses; see [THIRD_PARTY_NOTICES.md](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/THIRD_PARTY_NOTICES.md) for full license text, citations, SHA-256 digests, and modification notices.
