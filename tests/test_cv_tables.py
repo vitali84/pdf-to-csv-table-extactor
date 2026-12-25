@@ -1027,3 +1027,63 @@ def test_borderless_prose_filter_rejects_newsletters_and_preserves_real_tables()
         )
         is not None
     )
+
+
+def test_build_roi_scoped_table_grid_compensates_inflated_native_loose_heights() -> None:
+    """Compact digital borderless tables with tall PDFium loose=True EM boxes still split cleanly
+    when `tight_native_gaps=True`, while single-column prose stays rejected.
+    """
+    page = PageImage(1, 0, Image.new("RGB", (1200, 1000), (255, 255, 255)), 1200, 1000, "render")
+    # Simulate 1.8x inflated loose=True font boxes (height=42px) in a 700px ROI:
+    # standard gap_thr = max(42 * 1.6, 700 * 0.03) = 67.2px swallows 52px column gaps,
+    # whereas tight_native_gaps compensates for EM height (~max(42 * 0.95, 700 * 0.025) = 39.9px).
+    row_h = 42
+    y_rows = [120, 175, 230, 285]
+    # Col 0: [120..260] (10px word space), 52px gap -> Col 1: [312..440], 52px -> Col 2: [492..610]
+    tokens: list[OcrToken] = []
+    data = [
+        ("Item", "Name", "Qty", "Price"),
+        ("Blue", "Widget", "12", "19,50"),
+        ("Red", "Gadget", "8", "42,00"),
+        ("Green", "Sensor", "3", "105,25"),
+    ]
+    for y, (w1, w2, c1, c2) in zip(y_rows, data, strict=True):
+        tokens.extend(
+            [
+                OcrToken(w1, 120, y, 185, y + row_h, 1.0),
+                OcrToken(w2, 195, y, 260, y + row_h, 1.0),
+                OcrToken(c1, 312, y, 440, y + row_h, 1.0),
+                OcrToken(c2, 492, y, 610, y + row_h, 1.0),
+            ]
+        )
+
+    rx1, ry1, rx2, ry2 = 100, 100, 800, 350
+    assert build_roi_scoped_table_grid(tokens, rx1, ry1, rx2, ry2) is None
+
+    grid = build_roi_scoped_table_grid(tokens, rx1, ry1, rx2, ry2, tight_native_gaps=True)
+    assert grid is not None
+    assert grid.num_cols == 3
+    assert grid.num_rows == 4
+    tbl = map_tokens_to_table(grid, tokens, page, table_index=1, backend_name="opencv")
+    assert tbl is not None
+    assert tbl.rows == [
+        ["Item Name", "Qty", "Price"],
+        ["Blue Widget", "12", "19,50"],
+        ["Red Gadget", "8", "42,00"],
+        ["Green Sensor", "3", "105,25"],
+    ]
+
+    # Guardrail: single-column prose with normal inter-word spaces (10px) is still rejected.
+    prose_tokens = [
+        OcrToken("First", 120, 120, 180, 162, 1.0),
+        OcrToken("line", 190, 120, 240, 162, 1.0),
+        OcrToken("of", 250, 120, 275, 162, 1.0),
+        OcrToken("prose", 285, 120, 355, 162, 1.0),
+        OcrToken("Second", 120, 175, 200, 217, 1.0),
+        OcrToken("line", 210, 175, 260, 217, 1.0),
+        OcrToken("continues", 270, 175, 375, 217, 1.0),
+    ]
+    assert (
+        build_roi_scoped_table_grid(prose_tokens, rx1, ry1, rx2, ry2, tight_native_gaps=True)
+        is None
+    )

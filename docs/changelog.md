@@ -2,6 +2,13 @@
 
 Full release history: [CHANGELOG.md on GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/CHANGELOG.md).
 
+## 1.1.6 — 2026-12-25
+
+- Added per-ROI native → OCR fallback under `text_source="auto"` when an `egret-medium`-confirmed `Table` ROI fails native extraction (including per-grid fallback inside multi-grid bordered ROIs), guarded by unexplained-ink masking and ROI height so clean digital banners, callouts, and `"Page N"` separator pages incur zero extra OCR/layout overhead (`opencv_backend.py`).
+- Resolved RTL ordering dynamically for both fallback OCR tables and attached native external captions after auto-language lock (`opencv_backend.py`).
+- Unified `FPDFText_GetUnicode` CMap scanning across preflight (`inspect_pdf_preflight`, `is_pdf_page_pure_digital`) and token extraction to reject broken `/ToUnicode` fonts emitting `>= 3` unmapped `cp == 0` or control codes (`> 15%`) identically without double-rendering (`pdf_loader.py`).
+- Added `tight_native_gaps` EM-box height compensation in `build_roi_scoped_table_grid()` so compact digital borderless tables with tall PDFium `loose=True` boxes extract natively without collapsing columns (`cv_tables.py`).
+
 ## 1.1.5 — 2026-12-23
 
 - Added automatic upright `0°` fallback when `doc_ori` misrotates a scanned or hybrid page and yields `0` tables, clearing bogus `rotated_pages` warnings on recovery and isolating unlocked `AutoLangState` during speculative rotated/probe passes (`opencv_backend.py`).

@@ -569,6 +569,66 @@ def _extract_native_pdf_tokens(
         return _extract_native_pdf_tokens_locked(page, img_w, img_h)
 
 
+def _is_usable_cmap_counts(non_ws_count: int, garbled: int, unmapped: int) -> bool:
+    """Return True if a page's CMap character counts are clean enough for native text."""
+    if non_ws_count < 3:
+        return False
+    if unmapped >= 3:
+        return ((garbled + unmapped) / (non_ws_count + unmapped)) <= 0.15
+    return (garbled / non_ws_count) <= 0.15
+
+
+def _scan_textpage_unicodes_locked(
+    textpage: Any,
+    *,
+    collect_chars: bool,
+) -> tuple[list[tuple[int, str]], int, int, int]:
+    """Scan `FPDFText_GetUnicode` 1-to-1 with char indices; caller must hold `_PDFIUM_LOCK`."""
+    n_chars = int(textpage.count_chars())
+    if n_chars < 3:
+        return [], 0, 0, 0
+
+    tp_raw = getattr(textpage, "raw", textpage)
+    get_unicode = pdfium_c.FPDFText_GetUnicode
+    indexed_chars: list[tuple[int, str]] = []
+    non_ws_count = 0
+    garbled = 0
+    unmapped = 0
+    raw_idx = 0
+    while raw_idx < n_chars:
+        cp = int(get_unicode(tp_raw, raw_idx))
+        if cp == 0 or cp > 0x10FFFF or (0 < cp < 32 and cp not in (9, 10, 12, 13)):
+            if collect_chars:
+                indexed_chars.append((raw_idx, "\x00"))
+            unmapped += 1
+            raw_idx += 1
+            continue
+        if 0xD800 <= cp <= 0xDBFF and raw_idx + 1 < n_chars:
+            cp2 = int(get_unicode(tp_raw, raw_idx + 1))
+            if 0xDC00 <= cp2 <= 0xDFFF:
+                combined = 0x10000 + ((cp - 0xD800) << 10) + (cp2 - 0xDC00)
+                ch = chr(combined)
+                if collect_chars:
+                    indexed_chars.append((raw_idx, ch))
+                if not ch.isspace():
+                    non_ws_count += 1
+                raw_idx += 2
+                continue
+        if 0xD800 <= cp <= 0xDFFF:
+            raw_idx += 1
+            continue
+        ch = chr(cp)
+        if collect_chars:
+            indexed_chars.append((raw_idx, ch))
+        if not ch.isspace():
+            non_ws_count += 1
+            if cp == 0xFFFD or 0xE000 <= cp <= 0xF8FF:
+                garbled += 1
+        raw_idx += 1
+
+    return indexed_chars, non_ws_count, garbled, unmapped
+
+
 def _extract_native_pdf_tokens_locked(
     page: pdfium.PdfPage,
     img_w: int,
@@ -577,51 +637,15 @@ def _extract_native_pdf_tokens_locked(
     textpage = None
     try:
         textpage = page.get_textpage()
-        n_chars = int(textpage.count_chars())
-        if n_chars < 3:
-            return ()
-
         # Read each character directly by its PDFium char index via FPDFText_GetUnicode so
         # indices stay strictly 1-to-1 with textpage.get_charbox(idx, loose=True) (unlike
         # get_text_range(), whose string length can diverge from count_chars()).
-        tp_raw = getattr(textpage, "raw", textpage)
-        get_unicode = pdfium_c.FPDFText_GetUnicode
-        indexed_chars: list[tuple[int, str]] = []
-        non_ws_count = 0
-        garbled = 0
-        raw_idx = 0
-        while raw_idx < n_chars:
-            cp = int(get_unicode(tp_raw, raw_idx))
-            if cp == 0 or cp > 0x10FFFF:
-                indexed_chars.append((raw_idx, "\x00"))
-                raw_idx += 1
-                continue
-            if 0xD800 <= cp <= 0xDBFF and raw_idx + 1 < n_chars:
-                cp2 = int(get_unicode(tp_raw, raw_idx + 1))
-                if 0xDC00 <= cp2 <= 0xDFFF:
-                    combined = 0x10000 + ((cp - 0xD800) << 10) + (cp2 - 0xDC00)
-                    ch = chr(combined)
-                    indexed_chars.append((raw_idx, ch))
-                    if not ch.isspace():
-                        non_ws_count += 1
-                    raw_idx += 2
-                    continue
-            if 0xD800 <= cp <= 0xDFFF:
-                raw_idx += 1
-                continue
-            ch = chr(cp)
-            indexed_chars.append((raw_idx, ch))
-            if not ch.isspace():
-                non_ws_count += 1
-                if cp == 0xFFFD or 0xE000 <= cp <= 0xF8FF:
-                    garbled += 1
-            raw_idx += 1
-
-        if non_ws_count < 3:
-            return ()
-
-        # Reject broken/garbled ToUnicode font maps so `text_source="auto"` falls back to OCR.
-        if (garbled / non_ws_count) > 0.15:
+        indexed_chars, non_ws_count, garbled, unmapped = _scan_textpage_unicodes_locked(
+            textpage, collect_chars=True
+        )
+        # Reject broken/garbled ToUnicode font maps (including missing ToUnicode cp==0 / control
+        # codes when >=3 appear) so `text_source="auto"` falls back cleanly to OCR.
+        if not _is_usable_cmap_counts(non_ws_count, garbled, unmapped):
             return ()
 
         # Calibrate the exact page->device 2D affine transform using 3 FPDF_PageToDevice probes
@@ -644,6 +668,7 @@ def _extract_native_pdf_tokens_locked(
         bx = (float(c_x.value) - x0) / span
         by = (float(c_y.value) - y0) / span
 
+        tp_raw = getattr(textpage, "raw", textpage)
         use_raw_charbox = hasattr(textpage, "raw") and hasattr(pdfium_c, "FPDFText_GetLooseCharBox")
         if use_raw_charbox:
             get_loose = pdfium_c.FPDFText_GetLooseCharBox
@@ -1133,41 +1158,25 @@ class OpenedInputPages:
 def _textpage_has_usable_native_text(textpage: Any) -> bool:
     """Return True if a PDF textpage has >= 3 non-whitespace chars and a non-garbled CMap."""
     with _PDFIUM_LOCK:
+        get_bounded = getattr(textpage, "get_text_bounded", None)
+        # Real PDFium `FPDFText_GetBoundedText` silently strips `cp == 0` unmapped glyphs, so
+        # scan `FPDFText_GetUnicode` directly on real PDFium textpages (`.raw` present) or when
+        # `get_text_bounded` is unavailable, guaranteeing 100% parity with extraction.
+        if hasattr(textpage, "raw") or not callable(get_bounded):
+            _, non_ws_count, garbled, unmapped = _scan_textpage_unicodes_locked(
+                textpage, collect_chars=False
+            )
+            return _is_usable_cmap_counts(non_ws_count, garbled, unmapped)
+
         n_chars = int(textpage.count_chars())
         if n_chars < 3:
             return False
+        text = str(get_bounded())
 
-        get_bounded = getattr(textpage, "get_text_bounded", None)
-        if callable(get_bounded):
-            text = str(get_bounded())
-        else:
-            chars: list[str] = []
-            raw_idx = 0
-            while raw_idx < n_chars:
-                cp = int(pdfium_c.FPDFText_GetUnicode(textpage, raw_idx))
-                if cp == 0 or cp > 0x10FFFF:
-                    chars.append("\x00")
-                    raw_idx += 1
-                    continue
-                if 0xD800 <= cp <= 0xDBFF and raw_idx + 1 < n_chars:
-                    cp2 = int(pdfium_c.FPDFText_GetUnicode(textpage, raw_idx + 1))
-                    if 0xDC00 <= cp2 <= 0xDFFF:
-                        combined = 0x10000 + ((cp - 0xD800) << 10) + (cp2 - 0xDC00)
-                        chars.append(chr(combined))
-                        raw_idx += 2
-                        continue
-                if 0xD800 <= cp <= 0xDFFF:
-                    raw_idx += 1
-                    continue
-                chars.append(chr(cp))
-                raw_idx += 1
-            text = "".join(chars)
-
-    non_ws = [ch for ch in text if not ch.isspace() and ch != "\x00"]
-    if len(non_ws) < 3:
-        return False
+    unmapped = sum(1 for ch in text if ch == "\x00" or (0 < ord(ch) < 32 and ch not in "\t\n\r\f"))
+    non_ws = [ch for ch in text if not ch.isspace() and ch != "\x00" and not (0 < ord(ch) < 32)]
     garbled = sum(1 for ch in non_ws if ch == "\ufffd" or 0xE000 <= ord(ch) <= 0xF8FF)
-    return (garbled / len(non_ws)) <= 0.15
+    return _is_usable_cmap_counts(len(non_ws), garbled, unmapped)
 
 
 def is_pdf_page_pure_digital(page: Any) -> bool:

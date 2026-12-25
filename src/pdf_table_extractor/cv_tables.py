@@ -562,6 +562,8 @@ def build_roi_scoped_table_grid(
     ry1: int,
     rx2: int,
     ry2: int,
+    *,
+    tight_native_gaps: bool = False,
 ) -> DetectedGrid | None:
     """Build a borderless DetectedGrid inside an ROI while preserving 1-col subheader rows."""
     if not roi_tokens or rx2 <= rx1 or ry2 <= ry1:
@@ -573,18 +575,25 @@ def build_roi_scoped_table_grid(
 
     med_h = float(np.median([t.height for t in roi_tokens]))
     roi_w = max(1, rx2 - rx1)
-    gap_thr = max(med_h * 1.6, roi_w * 0.03)
 
-    multi_segs: list[tuple[float, float]] = []
-    for ln in lines:
-        segs = _split_line_into_columns(ln, gap_thr)
-        if len(segs) >= 2:
-            multi_segs.extend(segs)
+    def _find_bands(
+        gap_mult: float, width_ratio: float, merge_mult: float
+    ) -> list[tuple[float, float]]:
+        gap_thr = max(med_h * gap_mult, roi_w * width_ratio)
+        multi_segs: list[tuple[float, float]] = []
+        for ln in lines:
+            segs = _split_line_into_columns(ln, gap_thr)
+            if len(segs) >= 2:
+                multi_segs.extend(segs)
+        if not multi_segs:
+            return []
+        return _merge_x_bands(multi_segs, med_h * merge_mult)
 
-    if not multi_segs:
-        return None
-
-    bands = _merge_x_bands(multi_segs, med_h * 0.4)
+    bands = _find_bands(1.6, 0.03, 0.4)
+    if len(bands) < 2 and tight_native_gaps:
+        # PDFium `loose=True` font-metric boxes are ~1.6-2.1x taller than tight ink boxes; retry
+        # with an EM-height-compensated gap threshold so compact digital tables don't collapse.
+        bands = _find_bands(0.95, 0.025, 0.25)
     if len(bands) < 2:
         return None
 

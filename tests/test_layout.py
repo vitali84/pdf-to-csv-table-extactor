@@ -2938,3 +2938,526 @@ def test_windows_transient_permission_error_retries_and_no_resolve_handle_on_nt(
     key_a = layout_mod._path_cache_key(tmp_path / "layout" / "a.onnx")
     key_b = layout_mod._path_cache_key(tmp_path / "layout" / "." / "a.onnx")
     assert key_a == key_b and key_a.endswith("a.onnx")
+
+
+def test_table_roi_falls_back_to_ocr_when_partial_native_tokens_yield_zero_tables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When an egret-medium Table ROI has >=4 native tokens (e.g. header-only above a
+    vector-outlined or unmapped table body) that produce 0 native tables, `auto` falls back
+    to selective ROI OCR, while `native` skips OCR and clean digital tables stay zero-OCR.
+    """
+    _forbid_network_and_onnx(monkeypatch)
+    _noop_deskew(monkeypatch)
+
+    tbl_reg = LayoutRegion("table", 0.94, 80.0, 120.0, 740.0, 420.0)
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda _rgb, **_kw: PageLayoutResult((tbl_reg,), (tbl_reg,), (), ())
+        ),
+    )
+
+    ocr_crops: list[tuple[int, int, int, int] | None] = []
+
+    def _roi_fallback_ocr(
+        _self: OpenCVBackend,
+        _page: PageImage,
+        _cfg: ExtractionConfig,
+        _acc: ResolvedAccelerator,
+        _resolved: Any,
+        *,
+        bordered_grids: Any,
+        detect_borderless: bool,
+        crop_box: tuple[int, int, int, int] | None = None,
+        auto_state: Any = None,
+    ) -> list[OcrToken]:
+        _ = (bordered_grids, detect_borderless, auto_state)
+        ocr_crops.append(crop_box)
+        return [
+            OcrToken("Date", 100, 140, 175, 165, 0.99),
+            OcrToken("Item", 280, 140, 355, 165, 0.99),
+            OcrToken("Qty", 470, 140, 530, 165, 0.99),
+            OcrToken("Total", 620, 140, 700, 165, 0.99),
+            OcrToken("2026-12-25", 100, 210, 220, 235, 0.99),
+            OcrToken("Widget", 280, 210, 370, 235, 0.99),
+            OcrToken("2", 470, 210, 505, 235, 0.99),
+            OcrToken("19,50", 620, 210, 695, 235, 0.99),
+            OcrToken("2026-12-26", 100, 280, 220, 305, 0.99),
+            OcrToken("Gadget", 280, 280, 375, 305, 0.99),
+            OcrToken("5", 470, 280, 505, 305, 0.99),
+            OcrToken("42,00", 620, 280, 695, 305, 0.99),
+        ]
+
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _roi_fallback_ocr)
+
+    # Page has >=6 native tokens total (letterhead + 4 header tokens inside Table ROI on 1 line),
+    # so `_roi_has_native_population` returns True, yet native tokens yield 0 tables!
+    page_img = _draw_bordered_grid_image(800, 1000, [], extra_ink_rects=[(100, 140, 700, 350)])
+    partial_native = (
+        OcrToken("Company", 100, 40, 210, 65, 1.0),
+        OcrToken("Invoice", 230, 40, 320, 65, 1.0),
+        OcrToken("Date", 100, 140, 175, 165, 1.0),
+        OcrToken("Item", 280, 140, 355, 165, 1.0),
+        OcrToken("Qty", 470, 140, 530, 165, 1.0),
+        OcrToken("Total", 620, 140, 700, 165, 1.0),
+    )
+    partial_page = PageImage(
+        1,
+        0,
+        page_img,
+        800,
+        1000,
+        "render",
+        native_tokens=partial_native,
+        has_native_text=True,
+        has_raster_scan=False,
+    )
+
+    # 1. text_source="auto": falls back to ROI OCR and extracts the full 3x4 table.
+    _mock_opened_pages(monkeypatch, [partial_page], estimated_ocr_pages=0)
+    res_auto = extract_tables(
+        "partial_outlined.pdf",
+        ExtractionConfig(device="cpu", text_source="auto", workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert len(ocr_crops) == 1
+    assert ocr_crops[0] is not None
+    assert res_auto.layout_pages == 1
+    assert res_auto.ocr_pages == 1
+    assert res_auto.native_text_pages == 0
+    assert len(res_auto.groups) == 1
+    assert res_auto.groups[0].csv_rows() == [
+        ["Date", "Item", "Qty", "Total"],
+        ["2026-12-25", "Widget", "2", "19,50"],
+        ["2026-12-26", "Gadget", "5", "42,00"],
+    ]
+
+    # 2. text_source="native": OCR fallback is strictly disabled.
+    ocr_crops.clear()
+    _mock_opened_pages(monkeypatch, [partial_page], estimated_ocr_pages=0)
+    res_native = extract_tables(
+        "partial_outlined.pdf",
+        ExtractionConfig(device="cpu", text_source="native", workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert ocr_crops == []
+    assert res_native.groups == []
+    assert res_native.ocr_pages == 0
+
+    # 3. Clean native borderless table: extracts natively with 0 OCR calls.
+    ocr_crops.clear()
+    full_native = partial_native + (
+        OcrToken("2026-12-25", 100, 210, 220, 235, 1.0),
+        OcrToken("Widget", 280, 210, 370, 235, 1.0),
+        OcrToken("2", 470, 210, 505, 235, 1.0),
+        OcrToken("19,50", 620, 210, 695, 235, 1.0),
+    )
+    full_page = replace(partial_page, native_tokens=full_native)
+    _mock_opened_pages(monkeypatch, [full_page], estimated_ocr_pages=0)
+    res_clean = extract_tables(
+        "clean_digital.pdf",
+        ExtractionConfig(device="cpu", text_source="auto", workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert ocr_crops == []
+    assert res_clean.native_text_pages == 1
+    assert res_clean.ocr_pages == 0
+    assert len(res_clean.groups) == 1
+    assert res_clean.groups[0].csv_rows() == [
+        ["Date", "Item", "Qty", "Total"],
+        ["2026-12-25", "Widget", "2", "19,50"],
+    ]
+
+
+def test_sparse_native_tokens_on_nonblank_page_runs_layout_and_recovers_outlined_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-blank digital page with <6 native tokens (e.g. 'Page 1' footer + vector-outlined
+    borderless table) still runs layout + ROI OCR under `auto` instead of returning 0 tables.
+    """
+    _forbid_network_and_onnx(monkeypatch)
+    _noop_deskew(monkeypatch)
+
+    tbl_reg = LayoutRegion("table", 0.93, 80.0, 140.0, 720.0, 380.0)
+    detect_calls = 0
+
+    class _SpyDet:
+        def detect(self, _rgb: np.ndarray, *, score_threshold: float = 0.45) -> PageLayoutResult:
+            nonlocal detect_calls
+            _ = score_threshold
+            detect_calls += 1
+            return PageLayoutResult((tbl_reg,), (tbl_reg,), (), ())
+
+    monkeypatch.setattr(OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _SpyDet())
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_run_selective_page_ocr",
+        lambda *_a, **_kw: [
+            OcrToken("Code", 110, 170, 190, 195, 0.99),
+            OcrToken("Amount", 500, 170, 620, 195, 0.99),
+            OcrToken("A-1", 110, 240, 175, 265, 0.99),
+            OcrToken("100,00", 500, 240, 610, 265, 0.99),
+        ],
+    )
+
+    page_img = _draw_bordered_grid_image(800, 1000, [], extra_ink_rects=[(100, 160, 680, 340)])
+    sparse_page = PageImage(
+        1,
+        0,
+        page_img,
+        800,
+        1000,
+        "render",
+        native_tokens=(
+            OcrToken("Page", 620, 930, 675, 952, 1.0),
+            OcrToken("1", 685, 930, 705, 952, 1.0),
+        ),
+        has_native_text=True,
+        has_raster_scan=False,
+    )
+
+    _mock_opened_pages(monkeypatch, [sparse_page], estimated_ocr_pages=0)
+    res = extract_tables(
+        "sparse_outlined.pdf",
+        ExtractionConfig(device="cpu", text_source="auto", workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert detect_calls == 1
+    assert res.layout_pages == 1
+    assert res.ocr_pages == 1
+    assert len(res.groups) == 1
+    assert res.groups[0].csv_rows() == [["Code", "Amount"], ["A-1", "100,00"]]
+
+    # Guardrail A: text_source="native" skips layout on sparse <6 native-token pages.
+    detect_calls = 0
+    _mock_opened_pages(monkeypatch, [sparse_page], estimated_ocr_pages=0)
+    res_native = extract_tables(
+        "sparse_outlined.pdf",
+        ExtractionConfig(device="cpu", text_source="native", workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert detect_calls == 0
+    assert res_native.groups == []
+
+    # Guardrail B: blank separator page containing ONLY visible "Page 1" native text (no extra ink)
+    # skips layout completely so separator pages don't waste an egret-medium inference.
+    detect_calls = 0
+    sep_img = Image.new("RGB", (800, 1000), (255, 255, 255))
+    sep_draw = ImageDraw.Draw(sep_img)
+    sep_draw.rectangle([620, 930, 675, 952], fill=(20, 20, 20))
+    sep_draw.rectangle([685, 930, 705, 952], fill=(20, 20, 20))
+    sep_page = replace(sparse_page, image=sep_img)
+    _mock_opened_pages(monkeypatch, [sep_page], estimated_ocr_pages=0)
+    res_sep = extract_tables(
+        "separator_page.pdf",
+        ExtractionConfig(device="cpu", text_source="auto", workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert detect_calls == 0
+    assert res_sep.layout_pages == 0
+    assert res_sep.groups == []
+
+
+def test_roi_ocr_fallback_guardrails_multi_grid_and_rtl_caption(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify:
+    1. Pure-native 1-line banner / callout ROI with no unexplained ink skips OCR fallback.
+    2. Multi-grid bordered ROI where G1 extracts natively and G2 fails natively retries ONLY G2
+       through batched `pending_bordered_grids` (without custom OCR hooks).
+    3. Dynamic RTL resolution updates both OCR fallback table cells and attached native captions
+       when `AutoLangState` locks to an RTL script during ROI OCR fallback.
+    """
+    from pdf_table_extractor.cv_tables import DetectedGrid
+
+    _forbid_network_and_onnx(monkeypatch)
+    _noop_deskew(monkeypatch)
+
+    # 1. Pure-native 1-line banner & single-column callout (no unmasked ink) -> 0 OCR calls.
+    banner_reg = LayoutRegion("table", 0.72, 90.0, 100.0, 700.0, 134.0)
+    callout_reg = LayoutRegion("table", 0.68, 90.0, 220.0, 420.0, 340.0)
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda _rgb, **_kw: PageLayoutResult(
+                (banner_reg, callout_reg), (banner_reg, callout_reg), (), ()
+            )
+        ),
+    )
+    ocr_calls = 0
+
+    def _forbid_ocr(*_a: Any, **_kw: Any) -> list[OcrToken]:
+        nonlocal ocr_calls
+        ocr_calls += 1
+        return []
+
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _forbid_ocr)
+
+    callout_img = Image.new("RGB", (800, 1000), (255, 255, 255))
+    cdraw = ImageDraw.Draw(callout_img)
+    # Paint dark ink strictly inside the native token boxes on a pale-gray callout tint.
+    cdraw.rectangle([90, 220, 420, 340], fill=(235, 235, 235))
+    native_banner_callout = (
+        OcrToken("Quarterly", 100, 106, 200, 128, 1.0),
+        OcrToken("Financial", 210, 106, 300, 128, 1.0),
+        OcrToken("Summary", 310, 106, 400, 128, 1.0),
+        OcrToken("Report", 410, 106, 480, 128, 1.0),
+        OcrToken("Note:", 105, 235, 160, 257, 1.0),
+        OcrToken("All", 170, 235, 200, 257, 1.0),
+        OcrToken("amounts", 210, 235, 290, 257, 1.0),
+        OcrToken("are", 105, 275, 140, 297, 1.0),
+        OcrToken("audited", 150, 275, 225, 297, 1.0),
+        OcrToken("annually.", 235, 275, 325, 297, 1.0),
+    )
+    for tok in native_banner_callout:
+        cdraw.rectangle([int(tok.x1), int(tok.y1), int(tok.x2), int(tok.y2)], fill=(20, 20, 20))
+
+    callout_page = PageImage(
+        1,
+        0,
+        callout_img,
+        800,
+        1000,
+        "render",
+        native_tokens=native_banner_callout,
+        has_native_text=True,
+        has_raster_scan=False,
+    )
+    _mock_opened_pages(monkeypatch, [callout_page], estimated_ocr_pages=0)
+    res_callout = extract_tables(
+        "pure_digital_callout.pdf",
+        ExtractionConfig(device="cpu", text_source="auto", workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert ocr_calls == 0
+    assert res_callout.ocr_pages == 0
+    assert res_callout.native_text_pages == 1
+    assert res_callout.groups == []
+
+    # 2. Multi-grid bordered ROI without custom OCR hooks: G1 extracts natively, G2 fails natively
+    #    (merged header span leaves only 1 populated cell) -> ONLY G2 queued into pending_bordered.
+    monkeypatch.undo()
+    _forbid_network_and_onnx(monkeypatch)
+    _noop_deskew(monkeypatch)
+
+    # Two side-by-side bordered grids inside one egret Table ROI (each >= 40% of roi_h).
+    g1 = DetectedGrid(
+        x1=80,
+        y1=120,
+        x2=370,
+        y2=320,
+        row_bounds=(120, 220, 320),
+        col_bounds=(80, 225, 370),
+    )
+    g2 = DetectedGrid(
+        x1=410,
+        y1=120,
+        x2=700,
+        y2=320,
+        row_bounds=(120, 220, 320),
+        col_bounds=(410, 555, 700),
+        horizontal_merges=((0, 0, 2),),
+    )
+    roi_both = LayoutRegion("table", 0.95, 70.0, 110.0, 710.0, 330.0)
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda _rgb, **_kw: PageLayoutResult((roi_both,), (roi_both,), (), ())
+        ),
+    )
+    monkeypatch.setattr(
+        "pdf_table_extractor.backends.opencv_backend.detect_bordered_tables",
+        lambda _page, **_kw: [g1, g2],
+    )
+    dispatched_grids: list[list[DetectedGrid]] = []
+
+    def _spy_dispatch(
+        _self: OpenCVBackend,
+        _page: PageImage,
+        _cfg: ExtractionConfig,
+        _acc: ResolvedAccelerator,
+        _lang: Any,
+        target_grids: Any,
+        **_kw: Any,
+    ) -> list[OcrToken]:
+        dispatched_grids.append(list(target_grids))
+        return [
+            OcrToken("Summary", 440, 155, 540, 180, 0.98),
+            OcrToken("A", 440, 255, 480, 280, 0.98),
+            OcrToken("42", 590, 255, 640, 280, 0.98),
+        ]
+
+    monkeypatch.setattr(OpenCVBackend, "_dispatch_selective_ocr", _spy_dispatch)
+
+    # G1 has 4 native cells; G2 has 2 tokens in row 0 across cols 0 and 1, so
+    # `_count_populated_grid_cells(g2, ...)` == 2, but horizontal merge (0, 0, 2) consolidates
+    # them into 1 cell so `map_tokens_to_table(g2, native)` returns None!
+    multi_grid_native = (
+        OcrToken("Key", 110, 155, 170, 180, 1.0),
+        OcrToken("Val", 250, 155, 310, 180, 1.0),
+        OcrToken("X", 110, 255, 140, 280, 1.0),
+        OcrToken("10", 250, 255, 290, 280, 1.0),
+        OcrToken("Banner", 440, 155, 530, 180, 1.0),
+        OcrToken("Title", 590, 155, 660, 180, 1.0),
+    )
+    multi_img = _draw_bordered_grid_image(800, 1000, [(80, 120, 370, 320, 2, 2)])
+    multi_page = PageImage(
+        1,
+        0,
+        multi_img,
+        800,
+        1000,
+        "render",
+        native_tokens=multi_grid_native,
+        has_native_text=True,
+        has_raster_scan=False,
+    )
+    _mock_opened_pages(monkeypatch, [multi_page], estimated_ocr_pages=0)
+    res_multi = extract_tables(
+        "multi_grid_partial.pdf",
+        ExtractionConfig(device="cpu", text_source="auto", layout="always", workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert len(dispatched_grids) == 1
+    assert dispatched_grids[0] == [g2]
+    assert len(res_multi.raw_tables) == 2
+    assert res_multi.raw_tables[0].rows == [["Key", "Val"], ["X", "10"]]
+    assert res_multi.raw_tables[1].rows == [["Summary", ""], ["A", "42"]]
+
+    # 3. Dynamic RTL resolution: when AutoLangState locks to Hebrew during ROI OCR fallback,
+    #    BOTH table cells and attached native external caption use RTL word ordering.
+    monkeypatch.undo()
+    _forbid_network_and_onnx(monkeypatch)
+    _noop_deskew(monkeypatch)
+
+    rtl_tbl_reg = LayoutRegion("table", 0.94, 80.0, 150.0, 740.0, 420.0)
+    rtl_cap_reg = LayoutRegion("caption", 0.91, 200.0, 95.0, 620.0, 138.0)
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda _rgb, **_kw: PageLayoutResult(
+                (rtl_cap_reg, rtl_tbl_reg), (rtl_tbl_reg,), (), (rtl_cap_reg,)
+            )
+        ),
+    )
+
+    def _rtl_lock_ocr(
+        _self: OpenCVBackend,
+        _page: PageImage,
+        _cfg: ExtractionConfig,
+        _acc: ResolvedAccelerator,
+        _resolved: Any,
+        *,
+        bordered_grids: Any,
+        detect_borderless: bool,
+        crop_box: tuple[int, int, int, int] | None = None,
+        auto_state: Any = None,
+    ) -> list[OcrToken]:
+        _ = (bordered_grids, detect_borderless, crop_box)
+        if auto_state is not None:
+            auto_state.detected_code = "he"
+            auto_state.resolved = SimpleNamespace(pack=SimpleNamespace(rtl=True))
+            auto_state.locked = True
+        return [
+            # Row 0: two words in col 1 (right-to-left: "שם" at x=600, "מלא" at x=520)
+            OcrToken("שם", 600, 175, 650, 200, 0.98),
+            OcrToken("מלא", 520, 175, 585, 200, 0.98),
+            OcrToken("סכום", 140, 175, 220, 200, 0.98),
+            OcrToken("פריט", 560, 255, 640, 280, 0.98),
+            OcrToken("100", 140, 255, 210, 280, 0.98),
+        ]
+
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _rtl_lock_ocr)
+
+    rtl_img = _draw_bordered_grid_image(800, 1000, [], extra_ink_rects=[(120, 175, 660, 320)])
+    # Native caption tokens arranged right-to-left ("טבלה" on the right, "1" on the left) +
+    # 4 single-line header tokens inside Table ROI so native yields 0 tables -> OCR fallback.
+    rtl_native = (
+        OcrToken("טבלה", 480, 105, 560, 130, 1.0),
+        OcrToken("1", 440, 105, 465, 130, 1.0),
+        OcrToken("א", 140, 175, 165, 200, 1.0),
+        OcrToken("ב", 260, 175, 285, 200, 1.0),
+        OcrToken("ג", 400, 175, 425, 200, 1.0),
+        OcrToken("ד", 540, 175, 565, 200, 1.0),
+    )
+    rtl_page = PageImage(
+        1,
+        0,
+        rtl_img,
+        800,
+        1000,
+        "render",
+        native_tokens=rtl_native,
+        has_native_text=True,
+        has_raster_scan=False,
+    )
+    _mock_opened_pages(monkeypatch, [rtl_page], estimated_ocr_pages=0)
+    res_rtl = extract_tables(
+        "rtl_fallback_caption.pdf",
+        ExtractionConfig(device="cpu", text_source="auto", ocr_lang="auto", workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert len(res_rtl.groups) == 1
+    assert res_rtl.groups[0].csv_rows() == [["סכום", "שם מלא"], ["100", "פריט"]]
+    assert res_rtl.raw_tables[0].title == "טבלה 1"
+
+    # 4. Promoted text ROI (`is_promoted_text=True`) yielding 0 native tables must NOT trigger
+    #    ROI OCR fallback even when dark ink exists inside the region.
+    monkeypatch.undo()
+    _forbid_network_and_onnx(monkeypatch)
+    _noop_deskew(monkeypatch)
+
+    promo_reg = LayoutRegion("text", 0.90, 80.0, 120.0, 740.0, 420.0)
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda _rgb, **_kw: PageLayoutResult((promo_reg,), (), (), ())
+        ),
+    )
+    monkeypatch.setattr(
+        "pdf_table_extractor.backends.opencv_backend._find_promoted_borderless_rois",
+        lambda *_a, **_kw: [promo_reg],
+    )
+    promo_ocr_calls = 0
+
+    def _forbid_promo_ocr(*_a: Any, **_kw: Any) -> list[OcrToken]:
+        nonlocal promo_ocr_calls
+        promo_ocr_calls += 1
+        return []
+
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _forbid_promo_ocr)
+    promo_img = _draw_bordered_grid_image(800, 1000, [], extra_ink_rects=[(100, 140, 700, 350)])
+    promo_native = (
+        OcrToken("Intro", 100, 40, 180, 65, 1.0),
+        OcrToken("Note", 200, 40, 270, 65, 1.0),
+        OcrToken("One", 100, 140, 160, 165, 1.0),
+        OcrToken("Two", 260, 140, 320, 165, 1.0),
+        OcrToken("Three", 420, 140, 490, 165, 1.0),
+        OcrToken("Four", 580, 140, 640, 165, 1.0),
+    )
+    promo_page = PageImage(
+        1,
+        0,
+        promo_img,
+        800,
+        1000,
+        "render",
+        native_tokens=promo_native,
+        has_native_text=True,
+        has_raster_scan=False,
+    )
+    _mock_opened_pages(monkeypatch, [promo_page], estimated_ocr_pages=0)
+    res_promo = extract_tables(
+        "promoted_no_fallback.pdf",
+        ExtractionConfig(device="cpu", text_source="auto", workers=1),
+        backend=OpenCVBackend(),
+    )
+    assert promo_ocr_calls == 0
+    assert res_promo.ocr_pages == 0
+    assert res_promo.groups == []

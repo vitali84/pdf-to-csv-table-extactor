@@ -1168,3 +1168,220 @@ def test_tall_scrolling_screenshot_slices_cleanly_at_row_gaps() -> None:
     extreme.save(buf_e, format="PNG")
     with pytest.raises(ValueError, match="strips|max_pages"):
         load_input_pages(buf_e.getvalue(), max_pages=3, max_image_dimension=3200)
+
+
+def test_garbled_cmap_rejects_unmapped_null_and_control_chars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing ToUnicode glyphs (cp==0) and control chars (>=3, >15%) trigger OCR fallback."""
+    from types import SimpleNamespace
+    from typing import Any
+
+    from pdf_table_extractor.pdf_loader import (
+        _extract_native_pdf_tokens,
+        _textpage_has_usable_native_text,
+    )
+
+    class _MockTextPage:
+        def __init__(self, chars: str) -> None:
+            self.chars = chars
+
+        def count_chars(self) -> int:
+            return len(self.chars)
+
+        def get_text_bounded(self) -> str:
+            return self.chars
+
+        def get_charbox(self, idx: int, *, loose: bool = True) -> tuple[float, float, float, float]:
+            _ = loose
+            x = float(10 + idx * 14)
+            return (x, 20.0, x + 10.0, 36.0)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        "pdf_table_extractor.pdf_loader.pdfium_c.FPDFText_GetUnicode",
+        lambda tp, idx: ord(tp.chars[idx]),
+    )
+
+    def _fake_page_to_device(
+        _page: Any,
+        _sx: int,
+        _sy: int,
+        _w: int,
+        _h: int,
+        _rot: int,
+        px: float,
+        py: float,
+        out_x: Any,
+        out_y: Any,
+    ) -> None:
+        out_x._obj.value = int(round(px))
+        out_y._obj.value = int(round(py))
+
+    monkeypatch.setattr(
+        "pdf_table_extractor.pdf_loader.pdfium_c.FPDF_PageToDevice",
+        _fake_page_to_device,
+    )
+
+    # 1. Normal header + unmapped table font emitting cp==0 (10 unmapped / 19 total = 52.6% > 15%).
+    null_cmap_str = "Invoice 01" + ("\x00" * 10)
+    assert _textpage_has_usable_native_text(_MockTextPage(null_cmap_str)) is False
+    null_page = SimpleNamespace(get_textpage=lambda: _MockTextPage(null_cmap_str))
+    assert _extract_native_pdf_tokens(null_page, 1000, 1000) == ()
+
+    # 2. Broken font emitting non-whitespace control chars (\x01-\x08, >=3 and >15%).
+    ctrl_cmap_str = "Report 2026" + "\x01\x02\x03\x04\x05"
+    assert _textpage_has_usable_native_text(_MockTextPage(ctrl_cmap_str)) is False
+    ctrl_page = SimpleNamespace(get_textpage=lambda: _MockTextPage(ctrl_cmap_str))
+    assert _extract_native_pdf_tokens(ctrl_page, 1000, 1000) == ()
+
+    # 3. Threshold boundaries:
+    #    - unmapped == 2 (>15% of chars, but <3) stays usable
+    #    - unmapped == 3 (<=15% of chars: 3/23 = 13.0%) stays usable
+    #    - combined garbled (2) + unmapped (3) = 5/25 = 20% > 15% rejects
+    two_unmapped = "A B C\x00\x00"
+    assert _textpage_has_usable_native_text(_MockTextPage(two_unmapped)) is True
+    assert (
+        len(
+            _extract_native_pdf_tokens(
+                SimpleNamespace(get_textpage=lambda: _MockTextPage(two_unmapped)), 1000, 1000
+            )
+        )
+        == 3
+    )
+
+    three_low_ratio = ("A" * 20) + ("\x00" * 3)
+    assert _textpage_has_usable_native_text(_MockTextPage(three_low_ratio)) is True
+    assert (
+        len(
+            _extract_native_pdf_tokens(
+                SimpleNamespace(get_textpage=lambda: _MockTextPage(three_low_ratio)), 1000, 1000
+            )
+        )
+        >= 1
+    )
+
+    combined_bad = ("A" * 20) + "\ufffd\ue001\x00\x00\x00"
+    assert _textpage_has_usable_native_text(_MockTextPage(combined_bad)) is False
+    assert (
+        _extract_native_pdf_tokens(
+            SimpleNamespace(get_textpage=lambda: _MockTextPage(combined_bad)), 1000, 1000
+        )
+        == ()
+    )
+
+    # 4. Guardrail: isolated single \x00 marker (<3) and standard whitespace (\t\r\n) stay usable.
+    clean_with_marker = "\x00Invoice\tTotal\r\n123.45"
+    assert _textpage_has_usable_native_text(_MockTextPage(clean_with_marker)) is True
+    clean_page = SimpleNamespace(get_textpage=lambda: _MockTextPage(clean_with_marker))
+    assert len(_extract_native_pdf_tokens(clean_page, 1000, 1000)) >= 3
+
+
+def test_real_pdfium_broken_tounicode_cmap_rejected_by_preflight_and_extraction() -> None:
+    """Real PDFium `get_text_bounded()` strips cp==0; preflight & extraction must stay in parity."""
+    import pypdfium2 as pdfium
+
+    from pdf_table_extractor.pdf_loader import (
+        _extract_native_pdf_tokens,
+        _textpage_has_usable_native_text,
+        inspect_pdf_preflight,
+        is_pdf_page_pure_digital,
+    )
+
+    def _build_cmap_pdf(content_stream: bytes, cmap_mappings: str) -> bytes:
+        cmap = (
+            "/CIDInit /ProcSet findresource begin\n"
+            "12 dict begin\n"
+            "begincmap\n"
+            "/CIDSystemInfo << /Registry (Test) /Ordering (UCS) /Supplement 0 >> def\n"
+            "/CMapName /TestCMap def\n"
+            "/CMapType 2 def\n"
+            "1 begincodespacerange\n"
+            "<00> <FF>\n"
+            "endcodespacerange\n"
+            f"{cmap_mappings}\n"
+            "endcmap\n"
+            "CMapName currentdict /CMap defineresource pop\n"
+            "end\n"
+            "end\n"
+        ).encode("ascii")
+
+        objs: list[bytes] = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
+            b"/Encoding /WinAnsiEncoding /ToUnicode 6 0 R >>",
+            b"<< /Length "
+            + str(len(content_stream)).encode("ascii")
+            + b" >>\nstream\n"
+            + content_stream
+            + b"\nendstream",
+            b"<< /Length "
+            + str(len(cmap)).encode("ascii")
+            + b" >>\nstream\n"
+            + cmap
+            + b"\nendstream",
+        ]
+        parts = [b"%PDF-1.4\n"]
+        offsets: list[int] = []
+        for idx, body in enumerate(objs, start=1):
+            offsets.append(sum(len(p) for p in parts))
+            parts.append(f"{idx} 0 obj\n".encode("ascii") + body + b"\nendobj\n")
+        xref_pos = sum(len(p) for p in parts)
+        xref_lines = [f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii")]
+        for off in offsets:
+            xref_lines.append(f"{off:010d} 00000 n \n".encode("ascii"))
+        trailer = (
+            f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n"
+        ).encode("ascii")
+        return b"".join(parts + xref_lines + [trailer])
+
+    # Map ASCII uppercase/digits/space normally, and map 'a'..'j' (<61>..<6a>) to <0000>.
+    null_pdf = _build_cmap_pdf(
+        b"BT /F1 12 Tf 72 720 Td (INVOICE 01) Tj 0 -24 Td (abcdefghij) Tj ET",
+        "1 beginbfrange\n<20> <5A> <0020>\nendbfrange\n"
+        "10 beginbfchar\n"
+        "<61> <0000>\n<62> <0000>\n<63> <0000>\n<64> <0000>\n<65> <0000>\n"
+        "<66> <0000>\n<67> <0000>\n<68> <0000>\n<69> <0000>\n<6A> <0000>\n"
+        "endbfchar",
+    )
+    assert inspect_pdf_preflight(null_pdf) == (1, False)
+    doc = pdfium.PdfDocument(null_pdf)
+    try:
+        pg = doc[0]
+        try:
+            tp = pg.get_textpage()
+            try:
+                assert _textpage_has_usable_native_text(tp) is False
+            finally:
+                tp.close()
+            assert is_pdf_page_pure_digital(pg) is False
+            assert _extract_native_pdf_tokens(pg, 1000, 1200) == ()
+        finally:
+            pg.close()
+    finally:
+        doc.close()
+
+    # Map 'a'..'e' (<61>..<65>) to non-whitespace control chars <0001>..<0005>.
+    ctrl_pdf = _build_cmap_pdf(
+        b"BT /F1 12 Tf 72 720 Td (REPORT 2026) Tj 0 -24 Td (abcde) Tj ET",
+        "1 beginbfrange\n<20> <5A> <0020>\nendbfrange\n"
+        "5 beginbfchar\n"
+        "<61> <0001>\n<62> <0002>\n<63> <0003>\n<64> <0004>\n<65> <0005>\n"
+        "endbfchar",
+    )
+    assert inspect_pdf_preflight(ctrl_pdf) == (1, False)
+    doc_ctrl = pdfium.PdfDocument(ctrl_pdf)
+    try:
+        pg = doc_ctrl[0]
+        try:
+            assert is_pdf_page_pure_digital(pg) is False
+            assert _extract_native_pdf_tokens(pg, 1000, 1200) == ()
+        finally:
+            pg.close()
+    finally:
+        doc_ctrl.close()

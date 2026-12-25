@@ -214,6 +214,45 @@ def _is_blank_page_gray(gray: np.ndarray) -> bool:
     return glyph_like < _BLANK_PAGE_MAX_GLYPH_COMPONENTS
 
 
+def _has_unexplained_roi_ink(
+    gray: np.ndarray,
+    rx1: int,
+    ry1: int,
+    rx2: int,
+    ry2: int,
+    tokens: Sequence[OcrToken],
+    *,
+    pad: int = 3,
+) -> bool:
+    """Return True if `gray[ry1:ry2, rx1:rx2]` still contains non-blank ink outside `tokens`."""
+    h, w = gray.shape[:2]
+    x1 = max(0, min(w, int(rx1)))
+    y1 = max(0, min(h, int(ry1)))
+    x2 = max(x1, min(w, int(rx2)))
+    y2 = max(y1, min(h, int(ry2)))
+    if x2 <= x1 or y2 <= y1:
+        return False
+    roi = gray[y1:y2, x1:x2]
+    if not tokens:
+        return not _is_blank_page_gray(roi)
+    masked = roi.copy()
+    bg_val = int(np.clip(float(np.median(roi)), 200.0, 255.0))
+    rw, rh = x2 - x1, y2 - y1
+    for tok in tokens:
+        tx1 = max(0, min(rw, math.floor(tok.x1) - x1 - pad))
+        ty1 = max(0, min(rh, math.floor(tok.y1) - y1 - pad))
+        tx2 = max(tx1, min(rw, math.ceil(tok.x2) - x1 + pad))
+        ty2 = max(ty1, min(rh, math.ceil(tok.y2) - y1 + pad))
+        if tx2 > tx1 and ty2 > ty1:
+            masked[ty1:ty2, tx1:tx2] = bg_val
+    if int(masked.min()) <= _BLANK_PAGE_MIN_PIXEL:
+        return True
+    _, glyph_like = _measure_roi_glyph_stats(
+        masked, min_components=_BLANK_PAGE_MAX_GLYPH_COMPONENTS
+    )
+    return glyph_like >= _BLANK_PAGE_MAX_GLYPH_COMPONENTS
+
+
 def _outside_has_borderless_candidate(
     gray: np.ndarray,
     grids: Sequence[DetectedGrid],
@@ -3966,6 +4005,8 @@ class OpenCVBackend:
         config: ExtractionConfig,
         bordered_grids: Sequence[DetectedGrid],
         native_tokens: Sequence[OcrToken],
+        *,
+        gray: np.ndarray | None = None,
     ) -> bool:
         """Apply Row 1 vs Row 2 gating matrix on pure-digital native PDF pages."""
         if config.layout == "always":
@@ -3978,9 +4019,12 @@ class OpenCVBackend:
             )
         if not config.borderless_tables:
             return False
-        return len(native_tokens) >= 6 or bool(
-            detect_borderless_tables(page, list(native_tokens), [])
-        )
+        if len(native_tokens) >= 6:
+            return True
+        if config.text_source == "native":
+            return False
+        page_gray = gray if gray is not None else _get_page_gray(page)
+        return _has_unexplained_roi_ink(page_gray, 0, 0, page.width, page.height, native_tokens)
 
     def _extract_layout_regions_and_grids(
         self,
@@ -4016,7 +4060,6 @@ class OpenCVBackend:
         any_ocr_ran = False
         can_local_roi_bordered = _accepts_kwarg(detect_bordered_tables, "gray")
         use_custom_ocr = self._has_custom_ocr_hooks()
-        rtl_flag = self._resolve_rtl_flag(config, resolved_lang, is_rtl, effective_auto)
 
         def _append_grid(
             grid: DetectedGrid,
@@ -4025,6 +4068,7 @@ class OpenCVBackend:
             used_native: bool,
             filter_borderless_prose: bool = True,
         ) -> ExtractedTable | None:
+            cur_rtl = self._resolve_rtl_flag(config, resolved_lang, is_rtl, effective_auto)
             tbl = map_tokens_to_table(
                 grid,
                 tokens,
@@ -4033,13 +4077,124 @@ class OpenCVBackend:
                 backend_name=self.name,
                 min_confidence=min_conf,
                 implicit_rows=config.implicit_rows,
-                rtl=rtl_flag,
+                rtl=cur_rtl,
                 track_cell_confidences=not used_native,
                 filter_borderless_prose=filter_borderless_prose,
             )
             if tbl is not None:
                 extracted.append(tbl)
             return tbl
+
+        def _run_roi_ocr(
+            matched_grids: Sequence[DetectedGrid],
+            rx1: int,
+            ry1: int,
+            rx2: int,
+            ry2: int,
+        ) -> tuple[list[OcrToken], int | None]:
+            nonlocal any_ocr_ran
+            self._check_cancelled()
+            lang_cfg = self._resolve_effective_lang(config, resolved_lang, effective_auto)
+            if matched_grids:
+                ocr_grids: Sequence[DetectedGrid] = matched_grids
+                ocr_crop_box = (
+                    min(rx1, *(max(0, g.x1 - _TABLE_ROI_PAD_PX) for g in matched_grids)),
+                    min(ry1, *(max(0, g.y1 - _TABLE_ROI_PAD_PX) for g in matched_grids)),
+                    max(rx2, *(min(page_w, g.x2 + _TABLE_ROI_PAD_PX) for g in matched_grids)),
+                    max(ry2, *(min(page_h, g.y2 + _TABLE_ROI_PAD_PX) for g in matched_grids)),
+                )
+            else:
+                ocr_grids = [
+                    DetectedGrid(
+                        x1=rx1,
+                        y1=ry1,
+                        x2=rx2,
+                        y2=ry2,
+                        row_bounds=(ry1, ry2),
+                        col_bounds=(rx1, rx2),
+                        is_borderless=True,
+                    )
+                ]
+                ocr_crop_box = (rx1, ry1, rx2, ry2)
+
+            tokens = self._dispatch_selective_ocr(
+                work_page,
+                config,
+                accelerator,
+                lang_cfg,
+                ocr_grids,
+                detect_borderless=False,
+                crop_box=ocr_crop_box,
+                auto_state=effective_auto,
+                orientation_probe=orientation_probe,
+                use_orientation_probe=orientation_probe is not None,
+                ocr_page_cache=ocr_cache,
+            )
+            any_ocr_ran = True
+            rot_cw = orientation_probe.get("rotate_cw") if orientation_probe is not None else None
+            return tokens, (
+                rot_cw if isinstance(rot_cw, int) and rot_cw in (90, 180, 270) else None
+            )
+
+        def _extract_roi_tables(
+            tokens: list[OcrToken],
+            matched_grids: Sequence[DetectedGrid],
+            rx1: int,
+            ry1: int,
+            rx2: int,
+            ry2: int,
+            *,
+            is_promoted: bool,
+            used_native: bool,
+        ) -> tuple[int, list[DetectedGrid]]:
+            added = 0
+            failed_bordered: list[DetectedGrid] = []
+            if not tokens:
+                return 0, list(matched_grids)
+            if matched_grids:
+                for grid in sorted(matched_grids, key=lambda g: (g.y1, g.x1)):
+                    if _append_grid(grid, tokens, used_native=used_native) is not None:
+                        added += 1
+                        _mark_overlapping_grids_consumed(
+                            grid, vetoed_safe_grids, consumed_grid_indices
+                        )
+                    else:
+                        failed_bordered.append(grid)
+            elif config.borderless_tables:
+                bl_grids = (
+                    detect_borderless_tables(work_page, tokens, [])
+                    if is_promoted
+                    else (
+                        [g]
+                        if (
+                            g := build_roi_scoped_table_grid(
+                                tokens,
+                                rx1,
+                                ry1,
+                                rx2,
+                                ry2,
+                                tight_native_gaps=used_native,
+                            )
+                        )
+                        is not None
+                        else []
+                    )
+                )
+                for bl_grid in bl_grids:
+                    if (
+                        _append_grid(
+                            bl_grid,
+                            tokens,
+                            used_native=used_native,
+                            filter_borderless_prose=is_promoted,
+                        )
+                        is not None
+                    ):
+                        added += 1
+                        _mark_overlapping_grids_consumed(
+                            bl_grid, vetoed_safe_grids, consumed_grid_indices
+                        )
+            return added, failed_bordered
 
         roi_candidates: list[tuple[LayoutRegion, bool]] = [
             (reg, False) for reg in layout_res.tables
@@ -4113,85 +4268,69 @@ class OpenCVBackend:
                     _mark_overlapping_grids_consumed(grid, vetoed_safe_grids, consumed_grid_indices)
                 continue
             else:
-                lang_cfg = self._resolve_effective_lang(config, resolved_lang, effective_auto)
-                if matched_bordered:
-                    ocr_grids: Sequence[DetectedGrid] = matched_bordered
-                    ocr_crop_box = (
-                        min(rx1, *(max(0, g.x1 - _TABLE_ROI_PAD_PX) for g in matched_bordered)),
-                        min(ry1, *(max(0, g.y1 - _TABLE_ROI_PAD_PX) for g in matched_bordered)),
-                        max(
-                            rx2, *(min(page_w, g.x2 + _TABLE_ROI_PAD_PX) for g in matched_bordered)
-                        ),
-                        max(
-                            ry2, *(min(page_h, g.y2 + _TABLE_ROI_PAD_PX) for g in matched_bordered)
-                        ),
-                    )
-                else:
-                    ocr_grids = [
-                        DetectedGrid(
-                            x1=rx1,
-                            y1=ry1,
-                            x2=rx2,
-                            y2=ry2,
-                            row_bounds=(ry1, ry2),
-                            col_bounds=(rx1, rx2),
-                            is_borderless=True,
-                        )
-                    ]
-                    ocr_crop_box = (rx1, ry1, rx2, ry2)
-
-                roi_tokens = self._dispatch_selective_ocr(
-                    work_page,
-                    config,
-                    accelerator,
-                    lang_cfg,
-                    ocr_grids,
-                    detect_borderless=False,
-                    crop_box=ocr_crop_box,
-                    auto_state=effective_auto,
-                    orientation_probe=orientation_probe,
-                    use_orientation_probe=orientation_probe is not None,
-                    ocr_page_cache=ocr_cache,
-                )
-                any_ocr_ran = True
+                roi_tokens, rot_cw = _run_roi_ocr(matched_bordered, rx1, ry1, rx2, ry2)
                 roi_used_native = False
-                if orientation_probe is not None:
-                    rot_cw = orientation_probe.get("rotate_cw")
-                    if isinstance(rot_cw, int) and rot_cw in (90, 180, 270):
-                        return [], True, rot_cw
+                if rot_cw is not None:
+                    return [], True, rot_cw
 
-            if not roi_tokens:
-                continue
-
-            if matched_bordered:
-                for grid in sorted(matched_bordered, key=lambda g: (g.y1, g.x1)):
-                    if _append_grid(grid, roi_tokens, used_native=roi_used_native) is not None:
-                        _mark_overlapping_grids_consumed(
-                            grid, vetoed_safe_grids, consumed_grid_indices
+            added_tables, failed_bordered = _extract_roi_tables(
+                roi_tokens,
+                matched_bordered,
+                rx1,
+                ry1,
+                rx2,
+                ry2,
+                is_promoted=is_promoted_text,
+                used_native=roi_used_native,
+            )
+            # If an egret-medium Table ROI had partial/malformed native text that failed native
+            # extraction, fall back to selective OCR strictly on the failed grid(s) / ROI.
+            if roi_used_native and allow_ocr and not is_promoted_text:
+                if failed_bordered:
+                    if not use_custom_ocr:
+                        for grid in sorted(failed_bordered, key=lambda g: (g.y1, g.x1)):
+                            key = (grid.x1, grid.y1, grid.x2, grid.y2)
+                            if key not in seen_bordered_keys:
+                                _queue_bordered_grid(grid)
+                            _mark_overlapping_grids_consumed(
+                                grid, vetoed_safe_grids, consumed_grid_indices
+                            )
+                    else:
+                        fallback_tokens, rot_cw = _run_roi_ocr(failed_bordered, rx1, ry1, rx2, ry2)
+                        if rot_cw is not None:
+                            return [], True, rot_cw
+                        _extract_roi_tables(
+                            fallback_tokens,
+                            failed_bordered,
+                            rx1,
+                            ry1,
+                            rx2,
+                            ry2,
+                            is_promoted=is_promoted_text,
+                            used_native=False,
                         )
-            elif config.borderless_tables:
-                bl_grids = (
-                    detect_borderless_tables(work_page, roi_tokens, [])
-                    if is_promoted_text
-                    else (
-                        [g]
-                        if (g := build_roi_scoped_table_grid(roi_tokens, rx1, ry1, rx2, ry2))
-                        is not None
-                        else []
+                elif not matched_bordered and added_tables == 0:
+                    med_native_h = (
+                        float(np.median([t.height for t in roi_native_tokens]))
+                        if roi_native_tokens
+                        else 0.0
                     )
-                )
-                for bl_grid in bl_grids:
-                    if (
-                        _append_grid(
-                            bl_grid,
-                            roi_tokens,
-                            used_native=roi_used_native,
-                            filter_borderless_prose=is_promoted_text,
-                        )
-                        is not None
+                    raw_roi_h = max(0.0, float(table_reg.y2 - table_reg.y1))
+                    if raw_roi_h >= max(24.0, 1.9 * med_native_h) and _has_unexplained_roi_ink(
+                        work_gray, rx1, ry1, rx2, ry2, roi_native_tokens
                     ):
-                        _mark_overlapping_grids_consumed(
-                            bl_grid, vetoed_safe_grids, consumed_grid_indices
+                        fallback_tokens, rot_cw = _run_roi_ocr([], rx1, ry1, rx2, ry2)
+                        if rot_cw is not None:
+                            return [], True, rot_cw
+                        _extract_roi_tables(
+                            fallback_tokens,
+                            [],
+                            rx1,
+                            ry1,
+                            rx2,
+                            ry2,
+                            is_promoted=is_promoted_text,
+                            used_native=False,
                         )
 
         # Asymmetric safety net: extract valid non-picture bordered grids missed by layout.
@@ -4257,7 +4396,7 @@ class OpenCVBackend:
                     native_tokens,
                     page_w,
                     page_h,
-                    rtl=rtl_flag,
+                    rtl=self._resolve_rtl_flag(config, resolved_lang, is_rtl, effective_auto),
                 )
 
         return extracted, any_ocr_ran, None
@@ -4640,7 +4779,7 @@ class OpenCVBackend:
             bordered_grids = _detect_bordered_tables_compat(work_page, gray=work_gray)
 
             if not self._should_run_digital_layout(
-                work_page, config, bordered_grids, native_tokens
+                work_page, config, bordered_grids, native_tokens, gray=work_gray
             ):
                 if not bordered_grids:
                     return [], True

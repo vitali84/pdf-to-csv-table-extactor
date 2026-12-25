@@ -2,6 +2,13 @@
 
 Notable changes to `pdf-to-csv-table-extractor`.
 
+## [1.1.6] - 2026-12-25
+
+### Fixed & Improved
+- **Per-ROI native → OCR fallback (`opencv_backend.py`):** Under `text_source="auto"`, when an `egret-medium`-confirmed `Table` ROI (`not is_promoted_text`) has partial or malformed native PDF tokens (e.g., native header row above a vector-outlined/raster table body) that fail native extraction, the pipeline now falls back to selective OCR strictly on the failed grid(s) or ROI crop (including per-grid fallback inside multi-grid bordered ROIs via batched `pending_bordered_grids`), while guarding unbordered ROIs with `_has_unexplained_roi_ink` and raw ROI height (`>= max(24.0, 1.9 * med_native_h)`) so clean digital banners and pale-tinted callouts stay zero-OCR. Also resolves `rtl_flag` dynamically per extracted table and attached native caption after OCR auto-language lock, and runs layout on sparse `<6`-token digital pages when unexplained ink exists outside native tokens (`text_source != "native"`).
+- **Missing `/ToUnicode` CMap parity across preflight and extraction (`pdf_loader.py`):** Unified `_scan_textpage_unicodes_locked` and `_is_usable_cmap_counts` across `_textpage_has_usable_native_text` and `_extract_native_pdf_tokens_locked` so real PDFium documents emitting `>= 3` unmapped `cp == 0` / invalid / ASCII control glyphs (`> 15%`) are rejected identically in preflight (`inspect_pdf_preflight`, `is_pdf_page_pure_digital`) and token extraction without double-rendering, while preserving isolated `< 3` PDFium markers.
+- **Compact digital borderless table recovery (`cv_tables.py`, `opencv_backend.py`):** Added `tight_native_gaps` compensation to `build_roi_scoped_table_grid()` for native tokens (`used_native=True`), retrying once with an EM-height-adjusted gap threshold (`max(0.95 * med_h, 0.025 * roi_w)`) when PDFium's `loose=True` font-metric boxes (`1.6×–2.1×` ink height) collapse narrow columns on standard `1.6 * med_h` splitting, while keeping single-column prose rejected.
+
 ## [1.1.5] - 2026-12-23
 
 ### Fixed & Improved
