@@ -1087,3 +1087,185 @@ def test_build_roi_scoped_table_grid_compensates_inflated_native_loose_heights()
         build_roi_scoped_table_grid(prose_tokens, rx1, ry1, rx2, ry2, tight_native_gaps=True)
         is None
     )
+
+
+def test_detect_borderless_tables_recovers_columns_when_summary_row_bridges_gutter() -> None:
+    """A single spanning subtotal/tax row bridging columns 1–2 must not collapse `_merge_x_bands`
+    and drop the entire borderless table (real-world Korean receipt regression).
+    """
+    page = PageImage(
+        page_number=1,
+        image_index=0,
+        image=Image.new("RGB", (1096, 1500), "white"),
+        width=1096,
+        height=1500,
+        source_mode="image",
+    )
+    # 5 item rows (4 columns) + 1 total row + 1 spanning VAT row that crosses x=386..527.
+    tokens = [
+        # Row 0..4: 4 clean columns ([84..342], [527..677], [754..789], [886..1045])
+        OcrToken("ItemA", 84, 620, 342, 678, 0.99),
+        OcrToken("29,000", 527, 620, 677, 678, 0.99),
+        OcrToken("1", 755, 620, 786, 678, 0.99),
+        OcrToken("29,000", 886, 620, 1045, 678, 0.99),
+        OcrToken("ItemB", 86, 670, 386, 728, 0.99),
+        OcrToken("14,000", 532, 670, 676, 728, 0.99),
+        OcrToken("1", 755, 670, 786, 728, 0.99),
+        OcrToken("14,000", 892, 670, 1045, 728, 0.99),
+        OcrToken("ItemC", 87, 720, 339, 778, 0.99),
+        OcrToken("13,000", 532, 720, 676, 778, 0.99),
+        OcrToken("1", 754, 720, 789, 778, 0.99),
+        OcrToken("13,000", 893, 720, 1045, 778, 0.99),
+        OcrToken("ItemD", 83, 770, 342, 828, 0.99),
+        OcrToken("14,000", 534, 770, 676, 828, 0.99),
+        OcrToken("1", 754, 770, 789, 828, 0.99),
+        OcrToken("14,000", 894, 770, 1045, 828, 0.99),
+        OcrToken("Cola", 86, 820, 184, 878, 0.99),
+        OcrToken("2,000", 549, 820, 676, 878, 0.99),
+        OcrToken("3", 752, 820, 788, 878, 0.99),
+        OcrToken("6,000", 909, 820, 1045, 878, 0.99),
+        # Total row
+        OcrToken("Total", 83, 920, 208, 978, 0.99),
+        OcrToken("76,000", 890, 920, 1055, 978, 0.99),
+        # Spanning VAT row bridging x=290..721 across Col 1..Col 2
+        OcrToken("VAT", 290, 1020, 449, 1078, 0.99),
+        OcrToken("TaxableBase", 443, 1020, 721, 1078, 0.99),
+        OcrToken("69,094", 886, 1020, 1044, 1078, 0.99),
+    ]
+
+    grids = detect_borderless_tables(page, tokens, [])
+    assert len(grids) == 1
+    assert grids[0].num_cols >= 3
+    tbl = map_tokens_to_table(
+        grids[0], tokens, page, table_index=1, backend_name="opencv", filter_borderless_prose=True
+    )
+    assert tbl is not None
+    assert len(tbl.rows) == 7
+    assert tbl.rows[0][0] == "ItemA"
+    assert tbl.rows[0][-1] == "29,000"
+    assert tbl.rows[5][-1] == "76,000"
+
+
+def test_detect_borderless_tables_tight_gutter_closeup_photo_and_prose_guard() -> None:
+    """Close-up large-font receipt photos (med_h ~ 46px where 1.8 * med_h > actual column gaps)
+    must still detect cleanly aligned multi-column rows while rejecting single-column prose.
+    """
+    page = PageImage(
+        page_number=1,
+        image_index=0,
+        image=Image.new("RGB", (1200, 1600), "white"),
+        width=1200,
+        height=1600,
+        source_mode="image",
+    )
+    # 4 receipt item rows modeled on inet_cam_swiss_receipt.jpg (med_h=46, max gap on row 2 = 43px)
+    receipt_tokens = [
+        OcrToken("2xLatte Macchiato", 197, 592, 504, 638, 0.99),
+        OcrToken("à", 544, 592, 574, 638, 0.99),
+        OcrToken("4.50", 611, 592, 699, 638, 0.99),
+        OcrToken("CHF", 710, 592, 778, 638, 0.99),
+        OcrToken("9.00", 836, 592, 918, 638, 0.99),
+        OcrToken("1xGloki", 201, 640, 326, 686, 0.99),
+        OcrToken("à", 546, 640, 575, 686, 0.99),
+        OcrToken("5.00", 610, 640, 697, 686, 0.99),
+        OcrToken("CHF", 715, 640, 778, 686, 0.99),
+        OcrToken("5.00", 836, 640, 919, 686, 0.99),
+        OcrToken("1xSchweinschnitzel", 200, 688, 522, 734, 0.99),
+        OcrToken("à", 544, 688, 574, 734, 0.99),
+        OcrToken("22.00", 594, 688, 699, 734, 0.99),
+        OcrToken("CHF", 717, 688, 779, 734, 0.99),
+        OcrToken("22.00", 822, 688, 919, 734, 0.99),
+        OcrToken("1xChässpätzli", 201, 736, 432, 782, 0.99),
+        OcrToken("à", 549, 736, 576, 782, 0.99),
+        OcrToken("18.50", 600, 736, 697, 782, 0.99),
+        OcrToken("CHF", 717, 736, 781, 782, 0.99),
+        OcrToken("18.50", 826, 736, 921, 782, 0.99),
+    ]
+
+    grids = detect_borderless_tables(page, receipt_tokens, [])
+    assert len(grids) == 1
+    assert grids[0].num_cols >= 3
+    tbl = map_tokens_to_table(
+        grids[0],
+        receipt_tokens,
+        page,
+        table_index=1,
+        backend_name="opencv",
+        filter_borderless_prose=True,
+    )
+    assert tbl is not None
+    assert len(tbl.rows) == 4
+    assert tbl.rows[0][0] == "2xLatte Macchiato"
+    assert tbl.rows[0][-1] == "9.00"
+    assert tbl.rows[2][0] == "1xSchweinschnitzel"
+    assert tbl.rows[2][-1] == "22.00"
+
+    # Guardrail: large-font running prose with staggered normal word gaps must still yield 0 grids.
+    prose_tokens = [
+        OcrToken("This", 180, 200, 290, 246, 0.99),
+        OcrToken("document", 310, 200, 520, 246, 0.99),
+        OcrToken("contains", 540, 200, 740, 246, 0.99),
+        OcrToken("ordinary", 760, 200, 940, 246, 0.99),
+        OcrToken("paragraphs", 180, 255, 420, 301, 0.99),
+        OcrToken("that", 440, 255, 535, 301, 0.99),
+        OcrToken("never", 555, 255, 690, 301, 0.99),
+        OcrToken("form", 710, 255, 830, 301, 0.99),
+        OcrToken("columns", 180, 310, 360, 356, 0.99),
+        OcrToken("even", 380, 310, 490, 356, 0.99),
+        OcrToken("when", 510, 310, 640, 356, 0.99),
+        OcrToken("photographed", 660, 310, 950, 356, 0.99),
+        OcrToken("closely", 180, 365, 340, 411, 0.99),
+        OcrToken("by", 360, 365, 420, 411, 0.99),
+        OcrToken("a", 440, 365, 470, 411, 0.99),
+        OcrToken("smartphone", 490, 365, 760, 411, 0.99),
+    ]
+    assert detect_borderless_tables(page, prose_tokens, []) == []
+
+
+def test_consensus_column_bands_preserves_wide_primary_gutter_over_optional_prefix() -> None:
+    """Descending-width split pruning must keep a wide primary gutter even when a minority of
+    rows carry an optional currency/unit prefix separated by a narrower zero-crossing gutter.
+    """
+    from pdf_table_extractor.cv_tables import _find_consensus_column_bands
+
+    # 6 rows: left description [100..250], wide 180px primary gutter [250..430], optional "USD"
+    # on only 2 of 6 rows [430..470], narrower 35px gutter [470..505], right amount [505..590].
+    lines = [
+        [
+            OcrToken("Item 1", 100, 100, 250, 128, 0.99),
+            OcrToken("USD", 430, 100, 470, 128, 0.99),
+            OcrToken("10.00", 505, 100, 590, 128, 0.99),
+        ],
+        [
+            OcrToken("Item 2", 100, 140, 250, 168, 0.99),
+            OcrToken("20.00", 505, 140, 590, 168, 0.99),
+        ],
+        [
+            OcrToken("Item 3", 100, 180, 250, 208, 0.99),
+            OcrToken("USD", 430, 180, 470, 208, 0.99),
+            OcrToken("30.00", 505, 180, 590, 208, 0.99),
+        ],
+        [
+            OcrToken("Item 4", 100, 220, 250, 248, 0.99),
+            OcrToken("40.00", 505, 220, 590, 248, 0.99),
+        ],
+        [
+            OcrToken("Item 5", 100, 260, 250, 288, 0.99),
+            OcrToken("50.00", 505, 260, 590, 288, 0.99),
+        ],
+        [
+            OcrToken("Item 6", 100, 300, 250, 328, 0.99),
+            OcrToken("60.00", 505, 300, 590, 328, 0.99),
+        ],
+    ]
+    bands = _find_consensus_column_bands(
+        lines,
+        primary_gutter_w=30.0,
+        secondary_gutter_w=20.0,
+        max_cross_ratio=0.20,
+        min_side_ratio=0.50,
+    )
+    assert len(bands) == 2
+    # Split must occur in the wide primary gutter (x=250..430), keeping "USD" with the price side.
+    assert bands[0][1] <= 260.0
+    assert bands[1][0] >= 420.0

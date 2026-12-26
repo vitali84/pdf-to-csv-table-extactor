@@ -604,6 +604,11 @@ class ExtractionResult:
     detected_ocr_lang: str | None = None
     ocr_lang_uncertain: bool = False
     rotated_pages: dict[int, int] = field(default_factory=dict)
+    ocr_invoked_pages: int = 0
+    ocr_token_count: int = 0
+    zero_table_fallback_pages: int = 0
+    borderless_prose_rejected: int = 0
+    layout_label_counts: dict[str, int] = field(default_factory=dict)
 
     @property
     def source(self) -> Path:
@@ -661,6 +666,10 @@ class ExtractionResult:
             "native_text_pages": self.native_text_pages,
             "ocr_pages": self.ocr_pages,
             "layout_pages": self.layout_pages,
+            "ocr_invoked_pages": self.ocr_invoked_pages,
+            "ocr_token_count": self.ocr_token_count,
+            "zero_table_fallback_pages": self.zero_table_fallback_pages,
+            "borderless_prose_rejected": self.borderless_prose_rejected,
             "warnings": list(self.warnings),
             "reconciliation": reconciliation,
             "quality": quality,
@@ -672,6 +681,8 @@ class ExtractionResult:
                 for group in self.groups
             ],
         }
+        if self.layout_label_counts:
+            data["layout_label_counts"] = dict(self.layout_label_counts)
         if self.detected_ocr_lang is not None:
             data["detected_ocr_lang"] = self.detected_ocr_lang
         if self.ocr_lang_uncertain:

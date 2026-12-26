@@ -1975,8 +1975,14 @@ def _mark_overlapping_grids_consumed(
             consumed_grid_indices.add(g_idx)
 
 
-def _region_has_3col_borderless_layout(gray: np.ndarray, region: LayoutRegion) -> bool:
-    """Return True if `region` holds >= 3 rows aligned across >= 3 disjoint column bands."""
+def _region_has_borderless_table_layout(
+    gray: np.ndarray,
+    region: LayoutRegion,
+    *,
+    min_cols: int = 3,
+    require_compact_col: bool = False,
+) -> bool:
+    """Return True if `region` holds >= 3 rows aligned across >= `min_cols` disjoint bands."""
     h, w = gray.shape[:2]
     rx1, ry1 = max(0, int(region.x1)), max(0, int(region.y1))
     rx2, ry2 = min(w, int(region.x2)), min(h, int(region.y2))
@@ -1990,7 +1996,9 @@ def _region_has_3col_borderless_layout(gray: np.ndarray, region: LayoutRegion) -
     v_k = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 45))
     bw = cv2.subtract(bw, cv2.morphologyEx(bw, cv2.MORPH_OPEN, h_k))
     bw = cv2.subtract(bw, cv2.morphologyEx(bw, cv2.MORPH_OPEN, v_k))
-    dil_w = max(12, int(round(w * 0.025)))
+    dil_base = min(w, roi_w) if min_cols <= 2 else w
+    dil_ratio = 0.022 if min_cols <= 2 else 0.025
+    dil_w = max(10 if min_cols <= 2 else 12, int(round(dil_base * dil_ratio)))
     dil = cv2.dilate(bw, cv2.getStructuringElement(cv2.MORPH_RECT, (dil_w, 3)))
     n_labels, _labels, stats, _ = cv2.connectedComponentsWithStats(dil, connectivity=8)
     boxes: list[tuple[int, int, int, int]] = []
@@ -2003,7 +2011,7 @@ def _region_has_3col_borderless_layout(gray: np.ndarray, region: LayoutRegion) -
             x = int(stats[i, cv2.CC_STAT_LEFT])
             y = int(stats[i, cv2.CC_STAT_TOP])
             boxes.append((y, y + ch, x, x + cw))
-    if len(boxes) < 9:
+    if len(boxes) < 3 * min_cols:
         return False
     boxes.sort(key=lambda b: (b[0] + b[1]) * 0.5)
     lines: list[list[tuple[int, int, int, int]]] = []
@@ -2019,7 +2027,7 @@ def _region_has_3col_borderless_layout(gray: np.ndarray, region: LayoutRegion) -
         else:
             lines.append([bx])
 
-    multi_lines = [sorted(ln, key=lambda b: b[2]) for ln in lines if len(ln) >= 3]
+    multi_lines = [sorted(ln, key=lambda b: b[2]) for ln in lines if len(ln) >= min_cols]
     if len(multi_lines) < 3:
         return False
 
@@ -2034,15 +2042,16 @@ def _region_has_3col_borderless_layout(gray: np.ndarray, region: LayoutRegion) -
             bands[-1][2].append((sx1, sx2, row_idx))
         else:
             bands.append([sx1, sx2, [(sx1, sx2, row_idx)]])
-    if len(bands) < 3:
+    if len(bands) < min_cols:
         return False
 
     # Keep only narrow bands with consistent left/right/center x-alignment across >= 3 rows.
     align_tol = max(18.0, 0.02 * float(roi_w))
-    aligned_band_count = 0
+    max_band_frac = 0.68 if min_cols <= 2 else 0.45
+    aligned_bands: list[tuple[int, float, float]] = []
     row_band_hits: dict[int, set[int]] = {}
     for band_idx, (bx1, bx2, segs) in enumerate(bands):
-        if (bx2 - bx1) > 0.45 * float(roi_w):
+        if (bx2 - bx1) > max_band_frac * float(roi_w):
             continue
         by_row: dict[int, tuple[int, int]] = {}
         for sx1, sx2, r_idx in segs:
@@ -2063,13 +2072,38 @@ def _region_has_3col_borderless_layout(gray: np.ndarray, region: LayoutRegion) -
         )
         if edge_spread > align_tol:
             continue
-        aligned_band_count += 1
+        aligned_bands.append((band_idx, float(bx1), float(bx2)))
         for r_idx in by_row:
             row_band_hits.setdefault(r_idx, set()).add(band_idx)
 
-    if aligned_band_count < 3:
+    if len(aligned_bands) < min_cols:
         return False
-    return sum(1 for hits in row_band_hits.values() if len(hits) >= 3) >= 3
+    if sum(1 for hits in row_band_hits.values() if len(hits) >= min_cols) < 3:
+        return False
+
+    if min_cols <= 2 and require_compact_col:
+        aligned_bands.sort(key=lambda item: item[1])
+        # Normalize column widths against ink content span (margin-invariant so wide page/desk
+        # margins cannot make twin 45%/45% prose columns appear falsely compact).
+        content_span = max(1.0, aligned_bands[-1][2] - aligned_bands[0][1])
+        band_fracs = [(bx2 - bx1) / content_span for _, bx1, bx2 in aligned_bands]
+        # Reject twin wide prose columns; require at least one compact value/numeric/code column
+        # (<= 30% of content span) and a clear column gutter.
+        if min(band_fracs) > 0.30:
+            return False
+        min_gutter = max(16.0, 0.03 * content_span)
+        if not any(
+            (aligned_bands[i + 1][1] - aligned_bands[i][2]) >= min_gutter
+            for i in range(len(aligned_bands) - 1)
+        ):
+            return False
+
+    return True
+
+
+def _region_has_3col_borderless_layout(gray: np.ndarray, region: LayoutRegion) -> bool:
+    """Return True if `region` holds >= 3 rows aligned across >= 3 disjoint column bands."""
+    return _region_has_borderless_table_layout(gray, region, min_cols=3, require_compact_col=False)
 
 
 def _find_promoted_borderless_rois(
@@ -2089,6 +2123,217 @@ def _find_promoted_borderless_rois(
             continue
         if _region_has_3col_borderless_layout(gray, reg):
             promoted.append(reg)
+    return promoted
+
+
+_STRUCTURED_FALLBACK_LABELS: frozenset[str] = frozenset(
+    {"document_index", "form", "key_value_region", "code"}
+)
+
+
+def _has_substantial_unlabeled_ink(
+    gray: np.ndarray,
+    regions: Sequence[LayoutRegion],
+    *,
+    min_unlabeled_fraction: float = 0.50,
+    min_active_row_fraction: float = 0.08,
+) -> bool:
+    """Return True when most foreground ink on `gray` lies outside every detected layout box.
+
+    Distinguishes genuine layout-blind pages (e.g. aged/yellowed scans where the detector only
+    tagged header/footer and missed the table body) from short memos with mostly blank whitespace.
+    """
+    h, w = gray.shape[:2]
+    if h < 40 or w < 40:
+        return False
+
+    bin_inv = cv2.adaptiveThreshold(
+        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, 18
+    )
+    mx = max(1, int(0.03 * w))
+    my = max(1, int(0.03 * h))
+    # Zero the 4 outer border strips in-place (avoids extra full-page uint8 array allocations).
+    bin_inv[:my, :] = 0
+    bin_inv[h - my :, :] = 0
+    bin_inv[:, :mx] = 0
+    bin_inv[:, w - mx :] = 0
+
+    total_ink = int(np.count_nonzero(bin_inv))
+    if total_ink < max(400, int(0.001 * h * w)):
+        return False
+
+    pad = 12
+    for reg in regions:
+        x1 = max(0, int(reg.x1) - pad)
+        y1 = max(0, int(reg.y1) - pad)
+        x2 = min(w, int(reg.x2) + pad)
+        y2 = min(h, int(reg.y2) + pad)
+        bin_inv[y1:y2, x1:x2] = 0
+
+    unlabeled_ink = int(np.count_nonzero(bin_inv))
+    if (unlabeled_ink / float(total_ink)) < min_unlabeled_fraction:
+        return False
+
+    row_ink_counts = np.count_nonzero(bin_inv, axis=1)
+    min_row_px = max(10, int(0.015 * w))
+    active_rows = int(np.count_nonzero(row_ink_counts >= min_row_px))
+    return (active_rows / float(h)) >= min_active_row_fraction
+
+
+def _find_zero_table_fallback_rois(
+    gray: np.ndarray,
+    layout_res: PageLayoutResult,
+    effective_pictures: Sequence[LayoutRegion],
+    *,
+    allow_picture_overlap: bool = False,
+) -> list[LayoutRegion]:
+    """Find 2+ column borderless candidate ROIs when primary layout found 0 `table` regions.
+
+    Covers common mobile/web JPEG & scan blind spots:
+    1. `document_index`, `form`, `key_value_region`, and monospaced `code` receipt/table blocks.
+    2. Compact 2-column tables (receipts, invoices, price lists) emitted as `text`/`list_item`.
+    3. Horizontally paired `text`/`list_item` columns (when layout splits col 1 & col 2).
+    4. Vertically stacked horizontal row/card `text`/`list_item` boxes (tight receipt rows first,
+       then wide-spaced mobile app cards).
+    """
+    h, w = gray.shape[:2]
+    page_area = float(max(1, h * w))
+    pic_thresh = 0.78 if allow_picture_overlap else 0.55
+    high_pics = [p for p in effective_pictures if p.score >= pic_thresh]
+    tall_text_count = sum(
+        1 for r in layout_res.regions if r.label == "text" and (r.y2 - r.y1) >= 0.08 * float(h)
+    )
+
+    promoted: list[LayoutRegion] = []
+
+    def _overlaps_any(cand: LayoutRegion, others: Sequence[LayoutRegion], thresh: float) -> bool:
+        return any(_region_overlap_ratio(cand, other) >= thresh for other in others)
+
+    # Pass 1: single structured or compact-2-col text/list regions.
+    text_candidates: list[LayoutRegion] = []
+    for reg in layout_res.regions:
+        if reg.label not in _STRUCTURED_FALLBACK_LABELS and reg.label not in ("text", "list_item"):
+            continue
+        if _overlaps_any(reg, layout_res.tables, 0.25):
+            continue
+        if _overlaps_any(reg, high_pics, 0.25):
+            continue
+        if reg.label in ("text", "list_item"):
+            text_candidates.append(reg)
+        require_compact = reg.label not in _STRUCTURED_FALLBACK_LABELS
+        reg_area = max(0.0, reg.x2 - reg.x1) * max(0.0, reg.y2 - reg.y1)
+        # Monospaced thermal receipts are frequently labeled `code` by layout models and can have
+        # faint ink that breaks adaptive-threshold CCs; promote large `code` blocks on zero-prose
+        # pages directly so DBNet+Rec + borderless gutter validation decides cleanly.
+        is_large_receipt_code = (
+            reg.label == "code" and tall_text_count == 0 and reg_area >= 0.15 * page_area
+        )
+        if (
+            is_large_receipt_code
+            or _region_has_borderless_table_layout(
+                gray, reg, min_cols=2, require_compact_col=require_compact
+            )
+        ) and not _overlaps_any(reg, promoted, 0.50):
+            promoted.append(reg)
+
+    # Pass 2: horizontally paired text/list boxes (layout split left & right columns).
+    unclaimed = [r for r in text_candidates if not _overlaps_any(r, promoted, 0.35)]
+    if len(unclaimed) >= 2:
+        by_x = sorted(unclaimed, key=lambda r: (r.x1, r.y1))
+        min_pair_gap = max(12.0, 0.015 * float(w))
+        used_pair_idx: set[int] = set()
+        for i, left in enumerate(by_x):
+            if i in used_pair_idx:
+                continue
+            lh = max(1.0, left.y2 - left.y1)
+            for j in range(i + 1, len(by_x)):
+                if j in used_pair_idx:
+                    continue
+                right = by_x[j]
+                if right.x1 - left.x2 < min_pair_gap:
+                    continue
+                rh = max(1.0, right.y2 - right.y1)
+                v_overlap = max(0.0, min(left.y2, right.y2) - max(left.y1, right.y1))
+                if v_overlap < 0.50 * min(lh, rh):
+                    continue
+                union_reg = LayoutRegion(
+                    label="text",
+                    score=min(left.score, right.score),
+                    x1=min(left.x1, right.x1),
+                    y1=min(left.y1, right.y1),
+                    x2=max(left.x2, right.x2),
+                    y2=max(left.y2, right.y2),
+                )
+                if _overlaps_any(union_reg, high_pics, 0.35) or _overlaps_any(
+                    union_reg, promoted, 0.50
+                ):
+                    continue
+                if _region_has_borderless_table_layout(
+                    gray, union_reg, min_cols=2, require_compact_col=True
+                ):
+                    promoted.append(union_reg)
+                    used_pair_idx.add(i)
+                    used_pair_idx.add(j)
+                    break
+
+    # Pass 3: vertically stacked short row/card text boxes.
+    # Run tight row spacing first (isolates receipt/invoice item rows from header lines above a
+    # blank gap), then wide card spacing on remaining boxes (mobile app expense cards).
+    row_like = [
+        r
+        for r in text_candidates
+        if not _overlaps_any(r, promoted, 0.35)
+        and (r.y2 - r.y1) <= 0.12 * float(h)
+        and (r.x2 - r.x1) >= 0.25 * float(w)
+    ]
+    if len(row_like) >= 3:
+        row_like.sort(key=lambda r: (r.y1, r.x1))
+        med_bh = float(np.median([max(1.0, r.y2 - r.y1) for r in row_like]))
+        tight_v_gap = max(1.0 * med_bh, 0.03 * float(h))
+        wide_v_gap = max(140.0, 4.0 * med_bh, 0.08 * float(h))
+
+        def _promote_row_stacks(boxes: Sequence[LayoutRegion], v_gap_limit: float) -> None:
+            stacks: list[list[LayoutRegion]] = []
+            for box in boxes:
+                bw = max(1.0, box.x2 - box.x1)
+                placed = False
+                for stack in stacks:
+                    prev = stack[-1]
+                    pw = max(1.0, prev.x2 - prev.x1)
+                    h_ov = max(0.0, min(prev.x2, box.x2) - max(prev.x1, box.x1))
+                    v_gap = box.y1 - prev.y2
+                    if h_ov >= 0.50 * min(pw, bw) and -0.5 * med_bh <= v_gap <= v_gap_limit:
+                        stack.append(box)
+                        placed = True
+                        break
+                if not placed:
+                    stacks.append([box])
+            for stack in stacks:
+                if len(stack) < 3:
+                    continue
+                stack_reg = LayoutRegion(
+                    label="text",
+                    score=float(np.mean([r.score for r in stack])),
+                    x1=min(r.x1 for r in stack),
+                    y1=min(r.y1 for r in stack),
+                    x2=max(r.x2 for r in stack),
+                    y2=max(r.y2 for r in stack),
+                )
+                if _overlaps_any(stack_reg, high_pics, 0.35) or _overlaps_any(
+                    stack_reg, promoted, 0.50
+                ):
+                    continue
+                if _region_has_borderless_table_layout(
+                    gray, stack_reg, min_cols=2, require_compact_col=True
+                ):
+                    promoted.append(stack_reg)
+
+        _promote_row_stacks(row_like, tight_v_gap)
+        remaining_rows = [r for r in row_like if not _overlaps_any(r, promoted, 0.35)]
+        if len(remaining_rows) >= 3 and wide_v_gap > tight_v_gap:
+            _promote_row_stacks(remaining_rows, wide_v_gap)
+
+    promoted.sort(key=lambda r: (r.y1, r.x1))
     return promoted
 
 
@@ -2187,25 +2432,141 @@ class OpenCVBackend:
         *,
         preprocess: bool = False,
         layout_pages_out: list[int] | None = None,
+        layout_label_counts_out: dict[str, int] | None = None,
+        ocr_invoked_pages_out: list[int] | None = None,
+        diagnostics_out: dict[str, int] | None = None,
         cancel_check: Callable[[], None] | None = None,
     ) -> Iterator[None]:
-        """Thread-local per-call options for deferred preprocessing, layout tracking, and cancel."""
+        """Thread-local per-call options for deferred preprocessing, diagnostics, and cancel."""
         tls = getattr(self, "_tls", None)
         if tls is None:
             tls = threading.local()
             self._tls = tls
         prev_preprocess = getattr(tls, "defer_preprocess", False)
         prev_layout_out = getattr(tls, "layout_pages_out", None)
+        prev_label_counts_out = getattr(tls, "layout_label_counts_out", None)
+        prev_ocr_invoked_out = getattr(tls, "ocr_invoked_pages_out", None)
+        prev_diagnostics_out = getattr(tls, "diagnostics_out", None)
+        prev_page_labels = getattr(tls, "page_layout_labels", None)
+        prev_page_ocr_invoked = getattr(tls, "page_ocr_invoked", None)
+        prev_page_diag = getattr(tls, "page_diagnostics", None)
         prev_cancel_check = getattr(tls, "cancel_check", None)
         tls.defer_preprocess = preprocess
         tls.layout_pages_out = layout_pages_out
+        tls.layout_label_counts_out = layout_label_counts_out
+        tls.ocr_invoked_pages_out = ocr_invoked_pages_out
+        tls.diagnostics_out = diagnostics_out
+        tls.page_layout_labels = None
+        tls.page_ocr_invoked = None
+        tls.page_diagnostics = None
         tls.cancel_check = cancel_check
         try:
             yield
         finally:
             tls.defer_preprocess = prev_preprocess
             tls.layout_pages_out = prev_layout_out
+            tls.layout_label_counts_out = prev_label_counts_out
+            tls.ocr_invoked_pages_out = prev_ocr_invoked_out
+            tls.diagnostics_out = prev_diagnostics_out
+            tls.page_layout_labels = prev_page_labels
+            tls.page_ocr_invoked = prev_page_ocr_invoked
+            tls.page_diagnostics = prev_page_diag
             tls.cancel_check = prev_cancel_check
+
+    def _record_page_layout_labels(self, layout_res: PageLayoutResult) -> None:
+        """Record the latest layout label histogram for the current page."""
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            return
+        holder: dict[str, int] | None = getattr(tls, "page_layout_labels", None)
+        if holder is None:
+            return
+        holder.clear()
+        for reg in layout_res.regions:
+            holder[reg.label] = holder.get(reg.label, 0) + 1
+
+    def _record_ocr_invoked(self) -> None:
+        """Mark that OCR actually ran on the current page."""
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            return
+        holder: list[bool] | None = getattr(tls, "page_ocr_invoked", None)
+        if holder is not None:
+            holder[0] = True
+
+    def _record_page_diag_delta(self, key: str, delta: int) -> None:
+        """Accumulate a zero-PII integer counter on the current page."""
+        if delta <= 0:
+            return
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            return
+        holder: dict[str, int] | None = getattr(tls, "page_diagnostics", None)
+        if holder is not None:
+            holder[key] = holder.get(key, 0) + delta
+
+    def _record_zero_table_fallback(self) -> None:
+        """Mark that the zero-table borderless fallback ran OCR on the current page."""
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            return
+        holder: dict[str, int] | None = getattr(tls, "page_diagnostics", None)
+        if holder is not None:
+            holder["zero_table_fallback_pages"] = 1
+
+    def _snapshot_page_diagnostics(self) -> tuple[dict[str, int], bool, dict[str, int]]:
+        """Capture current page diagnostic state before probing an alternate orientation."""
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            return {}, False, {}
+        labels: dict[str, int] | None = getattr(tls, "page_layout_labels", None)
+        ocr_flag: list[bool] | None = getattr(tls, "page_ocr_invoked", None)
+        diag: dict[str, int] | None = getattr(tls, "page_diagnostics", None)
+        return (
+            dict(labels) if labels is not None else {},
+            bool(ocr_flag[0]) if ocr_flag is not None else False,
+            dict(diag) if diag is not None else {},
+        )
+
+    def _restore_page_diagnostics(
+        self, snapshot: tuple[dict[str, int], bool, dict[str, int]]
+    ) -> None:
+        """Restore previously captured page diagnostics when discarding an alternate probe."""
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            return
+        snap_labels, snap_ocr, snap_diag = snapshot
+        labels: dict[str, int] | None = getattr(tls, "page_layout_labels", None)
+        if labels is not None:
+            labels.clear()
+            labels.update(snap_labels)
+        ocr_flag: list[bool] | None = getattr(tls, "page_ocr_invoked", None)
+        if ocr_flag is not None:
+            ocr_flag[0] = snap_ocr
+        diag: dict[str, int] | None = getattr(tls, "page_diagnostics", None)
+        if diag is not None:
+            diag.clear()
+            diag.update(snap_diag)
+
+    def _reset_page_diagnostics(self) -> None:
+        """Clear per-page diagnostic counters before evaluating a fresh orientation candidate."""
+        self._restore_page_diagnostics(({}, False, {}))
+
+    def _detect_page_layout(
+        self,
+        detector: Any,
+        work_page: PageImage,
+        config: ExtractionConfig,
+        layout_used: list[bool],
+    ) -> PageLayoutResult:
+        """Run layout detector on `work_page`, setting `layout_used` and label diagnostics."""
+        res: PageLayoutResult = detector.detect(
+            _page_to_rgb_array(work_page),
+            score_threshold=config.layout_score_threshold,
+        )
+        layout_used[0] = True
+        self._record_page_layout_labels(res)
+        return res
 
     def _get_cancel_check(self) -> Callable[[], None] | None:
         tls = getattr(self, "_tls", None)
@@ -3812,6 +4173,7 @@ class OpenCVBackend:
         ocr_page_cache: list[tuple[PageImage, float, float, float, float]] | None = None,
     ) -> list[OcrToken]:
         """Run OCR (with lazy `ensure_full_rgb` upgrade + coordinate rescaling) on `page`."""
+        self._record_ocr_invoked()
         use_legacy_ocr = (
             "_run_page_ocr" in self.__dict__
             or getattr(type(self), "_run_page_ocr", None) is not _DEFAULT_RUN_PAGE_OCR
@@ -3868,6 +4230,7 @@ class OpenCVBackend:
                 auto_state=auto_state,
             )
 
+        self._record_page_diag_delta("ocr_token_count", len(out_tokens))
         if inv_sx != 1.0 or inv_sy != 1.0:
             return [
                 OcrToken(
@@ -4069,6 +4432,7 @@ class OpenCVBackend:
             filter_borderless_prose: bool = True,
         ) -> ExtractedTable | None:
             cur_rtl = self._resolve_rtl_flag(config, resolved_lang, is_rtl, effective_auto)
+            prose_rej = [0]
             tbl = map_tokens_to_table(
                 grid,
                 tokens,
@@ -4080,7 +4444,10 @@ class OpenCVBackend:
                 rtl=cur_rtl,
                 track_cell_confidences=not used_native,
                 filter_borderless_prose=filter_borderless_prose,
+                prose_rejected_out=prose_rej,
             )
+            if prose_rej[0]:
+                self._record_page_diag_delta("borderless_prose_rejected", prose_rej[0])
             if tbl is not None:
                 extracted.append(tbl)
             return tbl
@@ -4436,14 +4803,11 @@ class OpenCVBackend:
         rot_cw = orientation_probe.get("rotate_cw")
         if isinstance(rot_cw, int) and rot_cw in (90, 180, 270):
             self._check_cancelled()
+            self._reset_page_diagnostics()
             rot_page = self._rotate_and_deskew_page(work_page, rot_cw, config)
             rot_gray = _get_page_gray(rot_page)
             detector = self._get_layout_detector(config, accelerator)
-            rot_layout = detector.detect(
-                _page_to_rgb_array(rot_page),
-                score_threshold=config.layout_score_threshold,
-            )
-            layout_used[0] = True
+            rot_layout = self._detect_page_layout(detector, rot_page, config, layout_used)
             rot_grids = _detect_bordered_tables_compat(rot_page, gray=rot_gray)
             extracted, _ocr_ran, _ = self._extract_layout_regions_and_grids(
                 rot_page,
@@ -4459,6 +4823,17 @@ class OpenCVBackend:
                 effective_auto=effective_auto,
                 orientation_probe=None,
             )
+            if not extracted and config.borderless_tables and not rot_layout.tables:
+                extracted = self._extract_zero_table_borderless_fallback(
+                    rot_page,
+                    rot_gray,
+                    config,
+                    accelerator,
+                    rot_layout,
+                    resolved_lang=resolved_lang,
+                    is_rtl=is_rtl,
+                    effective_auto=effective_auto,
+                )
             return extracted, False
 
         if not tokens:
@@ -4493,6 +4868,7 @@ class OpenCVBackend:
         rtl_flag = self._resolve_rtl_flag(config, resolved_lang, is_rtl, effective_auto)
         fallback_tables: list[ExtractedTable] = []
         for grid in sorted(safe_grids, key=lambda g: (g.y1, g.x1)):
+            prose_rej = [0]
             tbl = map_tokens_to_table(
                 grid,
                 tokens,
@@ -4503,7 +4879,10 @@ class OpenCVBackend:
                 implicit_rows=config.implicit_rows,
                 rtl=rtl_flag,
                 track_cell_confidences=not used_native,
+                prose_rejected_out=prose_rej,
             )
+            if prose_rej[0]:
+                self._record_page_diag_delta("borderless_prose_rejected", prose_rej[0])
             if tbl is not None:
                 fallback_tables.append(tbl)
         return fallback_tables, used_native
@@ -4522,14 +4901,11 @@ class OpenCVBackend:
         layout_used: list[bool],
     ) -> tuple[list[ExtractedTable], bool]:
         self._check_cancelled()
+        self._reset_page_diagnostics()
         rot_page = self._rotate_and_deskew_page(work_page, rot_cw, config)
         rot_gray = _get_page_gray(rot_page)
         detector = self._get_layout_detector(config, accelerator)
-        rot_layout = detector.detect(
-            _page_to_rgb_array(rot_page),
-            score_threshold=config.layout_score_threshold,
-        )
-        layout_used[0] = True
+        rot_layout = self._detect_page_layout(detector, rot_page, config, layout_used)
         rot_grids = _detect_bordered_tables_compat(rot_page, gray=rot_gray)
         extracted, any_ocr, _ = self._extract_layout_regions_and_grids(
             rot_page,
@@ -4546,7 +4922,189 @@ class OpenCVBackend:
             orientation_probe=None,
         )
         _ = any_ocr
+        if not extracted and allow_ocr and config.borderless_tables and not rot_layout.tables:
+            extracted = self._extract_zero_table_borderless_fallback(
+                rot_page,
+                rot_gray,
+                config,
+                accelerator,
+                rot_layout,
+                resolved_lang=resolved_lang,
+                is_rtl=is_rtl,
+                effective_auto=effective_auto,
+            )
         return extracted, (config.text_source == "native")
+
+    def _extract_zero_table_borderless_fallback(
+        self,
+        work_page: PageImage,
+        work_gray: np.ndarray,
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+        layout_res: PageLayoutResult,
+        *,
+        resolved_lang: ResolvedRapidOCRLanguage | None,
+        is_rtl: bool | None,
+        effective_auto: AutoLangState | None,
+    ) -> list[ExtractedTable]:
+        """Guarded fallback when primary layout + bordered detection yield 0 tables on a scan/image.
+
+        Recovers 2-column receipts/invoices, mobile app lists (`document_index` / stacked cards),
+        horizontally split `text` columns, and shadowed desk photos while keeping high-confidence
+        charts, flowcharts, and 2-column wrapped prose at 0 tables.
+        """
+        if not config.borderless_tables or layout_res.tables:
+            return []
+
+        page_w, page_h = work_page.width, work_page.height
+        page_area = float(max(1, page_w * page_h))
+        effective_pics = _filter_effective_pictures(layout_res.pictures, page_w, page_h)
+        has_large_chart_picture = any(
+            p.score >= 0.65 and (max(0.0, p.x2 - p.x1) * max(0.0, p.y2 - p.y1)) >= 0.12 * page_area
+            for p in effective_pics
+        )
+        has_doc_chart_context = has_large_chart_picture and any(
+            r.label in ("caption", "section_header") for r in layout_res.regions
+        )
+        allow_pic_overlap = not has_doc_chart_context
+
+        fallback_rois = _find_zero_table_fallback_rois(
+            work_gray,
+            layout_res,
+            effective_pics,
+            allow_picture_overlap=allow_pic_overlap,
+        )
+
+        # Unified layout-blind fallbacks (identical flow for scanned PDFs and standalone images):
+        # 1. Catch-all full-frame `picture`-only photo (handheld desk photo or Scan-to-PDF).
+        # 2. Sparse-layout missed-body scan (<8% non-picture coverage, <=8 non-picture boxes,
+        #    0 large pictures, 0 tall prose blocks — e.g., aged invoices where only header/footer
+        #    were tagged).
+        # 3. Moderate-confidence `picture` or full-page CC-validated borderless table fallback.
+        if not fallback_rois and not has_doc_chart_context:
+            high_chart_pics = [p for p in effective_pics if p.score >= 0.78]
+            if not high_chart_pics:
+                full_reg = LayoutRegion("image", 1.0, 0.0, 0.0, float(page_w), float(page_h))
+                has_full_frame_photo_picture = bool(layout_res.pictures) and not effective_pics
+                non_pic_regions = [r for r in layout_res.regions if r.label != "picture"]
+                has_non_picture_region = bool(non_pic_regions)
+                tall_text_count = sum(
+                    1
+                    for r in non_pic_regions
+                    if r.label == "text" and (r.y2 - r.y1) >= 0.08 * float(page_h)
+                )
+                non_pic_coverage = (
+                    sum(max(0.0, r.x2 - r.x1) * max(0.0, r.y2 - r.y1) for r in non_pic_regions)
+                    / page_area
+                )
+                max_pic_area_ratio = max(
+                    (
+                        (max(0.0, p.x2 - p.x1) * max(0.0, p.y2 - p.y1)) / page_area
+                        for p in effective_pics
+                    ),
+                    default=0.0,
+                )
+                is_sparse_missed_body = (
+                    bool(layout_res.regions)
+                    and max_pic_area_ratio < 0.08
+                    and tall_text_count == 0
+                    and non_pic_coverage < 0.08
+                    and len(non_pic_regions) <= 8
+                    and _has_substantial_unlabeled_ink(work_gray, layout_res.regions)
+                )
+                if (has_full_frame_photo_picture and not has_non_picture_region) or (
+                    is_sparse_missed_body
+                ):
+                    fallback_rois.append(full_reg)
+                else:
+                    for pic in sorted(effective_pics, key=lambda r: r.score, reverse=True):
+                        pic_area = max(0.0, pic.x2 - pic.x1) * max(0.0, pic.y2 - pic.y1)
+                        if pic_area >= 0.15 * page_area and _region_has_borderless_table_layout(
+                            work_gray, pic, min_cols=2, require_compact_col=True
+                        ):
+                            fallback_rois.append(pic)
+                            break
+                    if not fallback_rois and _region_has_borderless_table_layout(
+                        work_gray, full_reg, min_cols=2, require_compact_col=True
+                    ):
+                        fallback_rois.append(full_reg)
+
+        if not fallback_rois:
+            return []
+
+        self._record_zero_table_fallback()
+        pad = max(_LAYOUT_ROI_MIN_PAD_PX, round(_LAYOUT_ROI_PAD_RATIO * min(page_w, page_h)))
+        min_conf = max(0.0, min(1.0, config.min_confidence / 100.0))
+        ocr_cache: list[tuple[PageImage, float, float, float, float]] = []
+        extracted: list[ExtractedTable] = []
+
+        for reg in fallback_rois:
+            self._check_cancelled()
+            padded = _build_padded_roi_region(reg, pad, page_w, page_h)
+            if padded is None:
+                continue
+            rx1, ry1, rx2, ry2, _ = padded
+            lang_cfg = self._resolve_effective_lang(config, resolved_lang, effective_auto)
+            roi_grid = DetectedGrid(
+                x1=rx1,
+                y1=ry1,
+                x2=rx2,
+                y2=ry2,
+                row_bounds=(ry1, ry2),
+                col_bounds=(rx1, rx2),
+                is_borderless=True,
+            )
+            roi_tokens = self._dispatch_selective_ocr(
+                work_page,
+                config,
+                accelerator,
+                lang_cfg,
+                [roi_grid],
+                detect_borderless=False,
+                crop_box=(rx1, ry1, rx2, ry2),
+                auto_state=effective_auto,
+                orientation_probe=None,
+                use_orientation_probe=False,
+                ocr_page_cache=ocr_cache,
+            )
+            if len(roi_tokens) < 4:
+                continue
+            bl_grids = detect_borderless_tables(work_page, roi_tokens, [])
+            if not bl_grids and reg.label not in ("image", "code"):
+                scoped = build_roi_scoped_table_grid(roi_tokens, rx1, ry1, rx2, ry2)
+                if scoped is not None and scoped.num_rows >= 3 and scoped.num_cols >= 2:
+                    bl_grids = [scoped]
+            cur_rtl = self._resolve_rtl_flag(config, resolved_lang, is_rtl, effective_auto)
+            for bl_grid in bl_grids:
+                prose_rej = [0]
+                tbl = map_tokens_to_table(
+                    bl_grid,
+                    roi_tokens,
+                    work_page,
+                    table_index=len(extracted) + 1,
+                    backend_name=self.name,
+                    min_confidence=min_conf,
+                    implicit_rows=config.implicit_rows,
+                    rtl=cur_rtl,
+                    track_cell_confidences=True,
+                    filter_borderless_prose=True,
+                    prose_rejected_out=prose_rej,
+                )
+                if prose_rej[0]:
+                    self._record_page_diag_delta("borderless_prose_rejected", prose_rej[0])
+                if tbl is not None:
+                    extracted.append(tbl)
+
+        if extracted:
+            extracted.sort(
+                key=lambda t: (
+                    t.bbox.y1 if t.bbox else float(t.table_index_on_page),
+                    t.bbox.x1 if t.bbox else 0.0,
+                )
+            )
+            for idx, tbl in enumerate(extracted, start=1):
+                tbl.table_index_on_page = idx
+        return extracted
 
     def _extract_scanned_with_layout(
         self,
@@ -4604,11 +5162,7 @@ class OpenCVBackend:
 
         self._check_cancelled()
         detector = self._get_layout_detector(config, accelerator)
-        layout_res = detector.detect(
-            _page_to_rgb_array(work_page),
-            score_threshold=config.layout_score_threshold,
-        )
-        layout_used[0] = True
+        layout_res = self._detect_page_layout(detector, work_page, config, layout_used)
         bordered_grids = _detect_bordered_tables_compat(work_page, gray=work_gray)
         has_promoted_rois = config.borderless_tables and bool(
             _find_promoted_borderless_rois(
@@ -4693,20 +5247,22 @@ class OpenCVBackend:
             _commit_tentative_auto_state(effective_auto, tentative_auto)
             return extracted, False
         # If doc_ori rotated the page and layout/extraction yielded 0 tables, verify the
-        # original upright 0° page before giving up (recovers sideways-table misrotations).
+        # original upright 0° page first before running zero-table borderless OCR fallback
+        # (avoids wasting OCR on a sideways misrotation when upright 0° has a clean table).
         if rotated_initially and not extracted:
             self._check_cancelled()
+            rot_diag_snapshot = self._snapshot_page_diagnostics()
+            self._reset_page_diagnostics()
             orig_page = (
                 preprocess_page(page, deskew=config.deskew, denoise=config.denoise)
                 if preprocess
                 else page
             )
             orig_gray = _get_page_gray(orig_page)
+            orig_layout: PageLayoutResult | None = None
+            orig_ocr = False
             if not _is_blank_page_gray(orig_gray):
-                orig_layout = detector.detect(
-                    _page_to_rgb_array(orig_page),
-                    score_threshold=config.layout_score_threshold,
-                )
+                orig_layout = self._detect_page_layout(detector, orig_page, config, layout_used)
                 orig_grids = _detect_bordered_tables_compat(orig_page, gray=orig_gray)
                 orig_extracted, orig_ocr, _orig_rot = self._extract_layout_regions_and_grids(
                     orig_page,
@@ -4726,10 +5282,69 @@ class OpenCVBackend:
                     self._record_processed_page(orig_page)
                     self._record_rotated_page(orig_page)
                     return orig_extracted, False
-                if not orig_ocr:
+
+            orig_diag_snapshot = self._snapshot_page_diagnostics()
+            if allow_ocr and config.borderless_tables and not layout_res.tables:
+                self._restore_page_diagnostics(rot_diag_snapshot)
+                rot_fallback = self._extract_zero_table_borderless_fallback(
+                    work_page,
+                    work_gray,
+                    config,
+                    accelerator,
+                    layout_res,
+                    resolved_lang=resolved_lang,
+                    is_rtl=is_rtl,
+                    effective_auto=tentative_auto,
+                )
+                if rot_fallback:
                     _commit_tentative_auto_state(effective_auto, tentative_auto)
-            else:
+                    return rot_fallback, False
+                rot_diag_snapshot = self._snapshot_page_diagnostics()
+
+            if (
+                orig_layout is not None
+                and allow_ocr
+                and config.borderless_tables
+                and not orig_layout.tables
+            ):
+                self._restore_page_diagnostics(orig_diag_snapshot)
+                orig_fallback = self._extract_zero_table_borderless_fallback(
+                    orig_page,
+                    orig_gray,
+                    config,
+                    accelerator,
+                    orig_layout,
+                    resolved_lang=resolved_lang,
+                    is_rtl=is_rtl,
+                    effective_auto=effective_auto,
+                )
+                if orig_fallback:
+                    self._record_processed_page(orig_page)
+                    self._record_rotated_page(orig_page)
+                    return orig_fallback, False
+                orig_diag_snapshot = self._snapshot_page_diagnostics()
+
+            if not orig_ocr:
+                self._restore_page_diagnostics(rot_diag_snapshot)
                 _commit_tentative_auto_state(effective_auto, tentative_auto)
+            else:
+                self._restore_page_diagnostics(orig_diag_snapshot)
+            return extracted, False
+
+        if allow_ocr and config.borderless_tables and not layout_res.tables:
+            fallback_extracted = self._extract_zero_table_borderless_fallback(
+                work_page,
+                work_gray,
+                config,
+                accelerator,
+                layout_res,
+                resolved_lang=resolved_lang,
+                is_rtl=is_rtl,
+                effective_auto=tentative_auto,
+            )
+            if fallback_extracted:
+                _commit_tentative_auto_state(effective_auto, tentative_auto)
+                return fallback_extracted, False
         return extracted, False
 
     def _extract_with_layout_flow(
@@ -4804,11 +5419,7 @@ class OpenCVBackend:
 
             self._check_cancelled()
             detector = self._get_layout_detector(config, accelerator)
-            layout_res = detector.detect(
-                _page_to_rgb_array(work_page),
-                score_threshold=config.layout_score_threshold,
-            )
-            layout_used[0] = True
+            layout_res = self._detect_page_layout(detector, work_page, config, layout_used)
             extracted, any_ocr_ran, _ = self._extract_layout_regions_and_grids(
                 work_page,
                 work_gray,
@@ -4856,11 +5467,7 @@ class OpenCVBackend:
             native_tokens = list(work_page.native_tokens or ())
             self._check_cancelled()
             detector = self._get_layout_detector(config, accelerator)
-            layout_res = detector.detect(
-                _page_to_rgb_array(work_page),
-                score_threshold=config.layout_score_threshold,
-            )
-            layout_used[0] = True
+            layout_res = self._detect_page_layout(detector, work_page, config, layout_used)
             bordered_grids = _detect_bordered_tables_compat(work_page, gray=work_gray)
             vetoed_grids = filter_bordered_grids_by_layout(
                 bordered_grids,
@@ -4923,9 +5530,8 @@ class OpenCVBackend:
                             ori_needs_verify = True
                         work_gray = _get_page_gray(work_page)
                         self._check_cancelled()
-                        layout_res = detector.detect(
-                            _page_to_rgb_array(work_page),
-                            score_threshold=config.layout_score_threshold,
+                        layout_res = self._detect_page_layout(
+                            detector, work_page, config, layout_used
                         )
                         bordered_grids = _detect_bordered_tables_compat(work_page, gray=work_gray)
                         use_native_layer = False
@@ -5063,19 +5669,52 @@ class OpenCVBackend:
         layout_pages_out: list[int] | None = (
             getattr(tls, "layout_pages_out", None) if tls is not None else None
         )
-        layout_used = [False]
-        tables, used_native = self._extract_with_layout_flow(
-            page,
-            config,
-            accelerator,
-            resolved_lang=resolved_lang,
-            is_rtl=is_rtl,
-            auto_state=auto_state,
-            preprocess=preprocess,
-            layout_used=layout_used,
+        label_counts_out: dict[str, int] | None = (
+            getattr(tls, "layout_label_counts_out", None) if tls is not None else None
         )
+        ocr_invoked_out: list[int] | None = (
+            getattr(tls, "ocr_invoked_pages_out", None) if tls is not None else None
+        )
+        diagnostics_out: dict[str, int] | None = (
+            getattr(tls, "diagnostics_out", None) if tls is not None else None
+        )
+        page_labels: dict[str, int] = {}
+        page_ocr_invoked = [False]
+        page_diag: dict[str, int] = {}
+        prev_page_labels = getattr(tls, "page_layout_labels", None) if tls is not None else None
+        prev_page_ocr = getattr(tls, "page_ocr_invoked", None) if tls is not None else None
+        prev_page_diag = getattr(tls, "page_diagnostics", None) if tls is not None else None
+        if tls is not None:
+            tls.page_layout_labels = page_labels
+            tls.page_ocr_invoked = page_ocr_invoked
+            tls.page_diagnostics = page_diag
+        layout_used = [False]
+        try:
+            tables, used_native = self._extract_with_layout_flow(
+                page,
+                config,
+                accelerator,
+                resolved_lang=resolved_lang,
+                is_rtl=is_rtl,
+                auto_state=auto_state,
+                preprocess=preprocess,
+                layout_used=layout_used,
+            )
+        finally:
+            if tls is not None:
+                tls.page_layout_labels = prev_page_labels
+                tls.page_ocr_invoked = prev_page_ocr
+                tls.page_diagnostics = prev_page_diag
         if layout_used[0] and layout_pages_out is not None:
             layout_pages_out.append(page.page_number)
+        if page_labels and label_counts_out is not None:
+            for lbl, cnt in page_labels.items():
+                label_counts_out[lbl] = label_counts_out.get(lbl, 0) + cnt
+        if page_ocr_invoked[0] and ocr_invoked_out is not None:
+            ocr_invoked_out.append(page.page_number)
+        if page_diag and diagnostics_out is not None:
+            for key, cnt in page_diag.items():
+                diagnostics_out[key] = diagnostics_out.get(key, 0) + cnt
         return tables, used_native
 
     def extract_with_metadata(
@@ -5175,6 +5814,9 @@ class OpenCVBackend:
         auto_state: AutoLangState | None = None,
         rotated_pages_out: dict[int, int] | None = None,
         layout_pages_out: list[int] | None = None,
+        layout_label_counts_out: dict[str, int] | None = None,
+        ocr_invoked_pages_out: list[int] | None = None,
+        diagnostics_out: dict[str, int] | None = None,
         cancel_check: Callable[[], None] | None = None,
     ) -> list[tuple[int, int, list[ExtractedTable], bool, PageImage | None]]:
         """Stream pages through a bounded multi-threaded worker window in exact input order.
@@ -5249,10 +5891,22 @@ class OpenCVBackend:
 
         def _process_one_page(
             worker: OpenCVBackend, page: PageImage
-        ) -> tuple[list[ExtractedTable], bool, PageImage | None, PageImage | None, list[int]]:
+        ) -> tuple[
+            list[ExtractedTable],
+            bool,
+            PageImage | None,
+            PageImage | None,
+            list[int],
+            dict[str, int],
+            list[int],
+            dict[str, int],
+        ]:
             if cancel_check is not None:
                 cancel_check()
             local_layout: list[int] = []
+            local_labels: dict[str, int] = {}
+            local_ocr_invoked: list[int] = []
+            local_diag: dict[str, int] = {}
             if use_direct_context:
                 with (
                     worker._capture_rotated_page() as rot_holder,
@@ -5260,6 +5914,9 @@ class OpenCVBackend:
                     worker._extraction_options(
                         preprocess=preprocess,
                         layout_pages_out=local_layout,
+                        layout_label_counts_out=local_labels,
+                        ocr_invoked_pages_out=local_ocr_invoked,
+                        diagnostics_out=local_diag,
                         cancel_check=cancel_check,
                     ),
                 ):
@@ -5295,7 +5952,16 @@ class OpenCVBackend:
                 if rot_page is not None
                 else (proc_page if proc_page is not None else work_page)
             )
-            return tables, used_native, rot_page, debug_page, local_layout
+            return (
+                tables,
+                used_native,
+                rot_page,
+                debug_page,
+                local_layout,
+                local_labels,
+                local_ocr_invoked,
+                local_diag,
+            )
 
         if num_workers <= 1:
             results: list[tuple[int, int, list[ExtractedTable], bool, PageImage | None]] = []
@@ -5308,13 +5974,28 @@ class OpenCVBackend:
                         max(total_steps, idx),
                         f"Page {page.page_number} (image {page.image_index + 1})",
                     )
-                tables, used_native, rot_page, debug_page, local_layout = _process_one_page(
-                    self, page
-                )
+                (
+                    tables,
+                    used_native,
+                    rot_page,
+                    debug_page,
+                    local_layout,
+                    local_labels,
+                    local_ocr_invoked,
+                    local_diag,
+                ) = _process_one_page(self, page)
                 if rot_page is not None and rotated_pages_out is not None:
                     rotated_pages_out[page.page_number] = rot_page.rotation_angle
                 if local_layout and layout_pages_out is not None:
                     layout_pages_out.extend(local_layout)
+                if local_labels and layout_label_counts_out is not None:
+                    for lbl, cnt in local_labels.items():
+                        layout_label_counts_out[lbl] = layout_label_counts_out.get(lbl, 0) + cnt
+                if local_ocr_invoked and ocr_invoked_pages_out is not None:
+                    ocr_invoked_pages_out.extend(local_ocr_invoked)
+                if local_diag and diagnostics_out is not None:
+                    for key, cnt in local_diag.items():
+                        diagnostics_out[key] = diagnostics_out.get(key, 0) + cnt
                 results.append(
                     (
                         page.page_number,
@@ -5336,21 +6017,42 @@ class OpenCVBackend:
             int, tuple[int, int, list[ExtractedTable], bool, PageImage | None]
         ] = {}
         ordered_layout: dict[int, list[int]] = {}
+        ordered_labels: dict[int, dict[str, int]] = {}
+        ordered_ocr_invoked: dict[int, list[int]] = {}
+        ordered_diag: dict[int, dict[str, int]] = {}
         progress_lock = threading.Lock()
         completed_count = 0
 
         def _run_one(
             seq_idx: int, page: PageImage
-        ) -> tuple[int, int, int, list[ExtractedTable], bool, PageImage | None, list[int]]:
+        ) -> tuple[
+            int,
+            int,
+            int,
+            list[ExtractedTable],
+            bool,
+            PageImage | None,
+            list[int],
+            dict[str, int],
+            list[int],
+            dict[str, int],
+        ]:
             nonlocal completed_count
             page_num = page.page_number
             img_idx = page.image_index
             worker = worker_queue.get()
             rot_page: PageImage | None = None
             try:
-                tables, used_native, rot_page, debug_page, local_layout = _process_one_page(
-                    worker, page
-                )
+                (
+                    tables,
+                    used_native,
+                    rot_page,
+                    debug_page,
+                    local_layout,
+                    local_labels,
+                    local_ocr_invoked,
+                    local_diag,
+                ) = _process_one_page(worker, page)
             finally:
                 worker_queue.put(worker)
 
@@ -5373,10 +6075,26 @@ class OpenCVBackend:
                 used_native,
                 debug_page if keep_debug_images else None,
                 local_layout,
+                local_labels,
+                local_ocr_invoked,
+                local_diag,
             )
 
         in_flight: set[
-            Future[tuple[int, int, int, list[ExtractedTable], bool, PageImage | None, list[int]]]
+            Future[
+                tuple[
+                    int,
+                    int,
+                    int,
+                    list[ExtractedTable],
+                    bool,
+                    PageImage | None,
+                    list[int],
+                    dict[str, int],
+                    list[int],
+                    dict[str, int],
+                ]
+            ]
         ] = set()
 
         def _drain_completed(wait_all: bool = False) -> None:
@@ -5392,6 +6110,9 @@ class OpenCVBackend:
                         used_native,
                         kept_page,
                         local_layout,
+                        local_labels,
+                        local_ocr_invoked,
+                        local_diag,
                     ) = fut.result()
                     ordered_results[seq_idx] = (
                         page_num,
@@ -5401,6 +6122,9 @@ class OpenCVBackend:
                         kept_page,
                     )
                     ordered_layout[seq_idx] = local_layout
+                    ordered_labels[seq_idx] = local_labels
+                    ordered_ocr_invoked[seq_idx] = local_ocr_invoked
+                    ordered_diag[seq_idx] = local_diag
 
         try:
             with ThreadPoolExecutor(max_workers=num_workers) as executor:
@@ -5424,6 +6148,17 @@ class OpenCVBackend:
         if layout_pages_out is not None:
             for i in range(len(ordered_results)):
                 layout_pages_out.extend(ordered_layout[i])
+        if layout_label_counts_out is not None:
+            for i in range(len(ordered_results)):
+                for lbl, cnt in ordered_labels[i].items():
+                    layout_label_counts_out[lbl] = layout_label_counts_out.get(lbl, 0) + cnt
+        if ocr_invoked_pages_out is not None:
+            for i in range(len(ordered_results)):
+                ocr_invoked_pages_out.extend(ordered_ocr_invoked[i])
+        if diagnostics_out is not None:
+            for i in range(len(ordered_results)):
+                for key, cnt in ordered_diag[i].items():
+                    diagnostics_out[key] = diagnostics_out.get(key, 0) + cnt
         return [ordered_results[i] for i in range(len(ordered_results))]
 
     def extract_pages(

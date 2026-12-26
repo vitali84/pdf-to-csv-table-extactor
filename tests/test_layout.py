@@ -3461,3 +3461,398 @@ def test_roi_ocr_fallback_guardrails_multi_grid_and_rtl_caption(
     assert promo_ocr_calls == 0
     assert res_promo.ocr_pages == 0
     assert res_promo.groups == []
+
+
+def test_extraction_result_layout_diagnostics_serialization() -> None:
+    """ExtractionResult exposes zero-PII layout_label_counts and ocr_invoked_pages."""
+    from pdf_table_extractor.exporter import build_manifest
+
+    res = ExtractionResult(
+        source_pdf=Path("photo.jpg"),
+        backend="opencv",
+        resolved_device="cpu",
+        execution_provider="CPUExecutionProvider",
+        total_pages=1,
+        processed_pages=[1],
+        raw_tables=[],
+        groups=[],
+        ocr_pages=1,
+        layout_pages=1,
+        ocr_invoked_pages=1,
+        ocr_token_count=42,
+        zero_table_fallback_pages=1,
+        borderless_prose_rejected=2,
+        layout_label_counts={"text": 2, "picture": 1},
+    )
+    assert res.ocr_invoked_pages == 1
+    assert res.ocr_token_count == 42
+    assert res.zero_table_fallback_pages == 1
+    assert res.borderless_prose_rejected == 2
+    assert res.layout_label_counts == {"text": 2, "picture": 1}
+
+    as_dict = res.to_dict()
+    assert as_dict["ocr_invoked_pages"] == 1
+    assert as_dict["ocr_token_count"] == 42
+    assert as_dict["zero_table_fallback_pages"] == 1
+    assert as_dict["borderless_prose_rejected"] == 2
+    assert as_dict["layout_label_counts"] == {"text": 2, "picture": 1}
+
+    manifest = build_manifest(res, {})
+    assert manifest["ocr_invoked_pages"] == 1
+    assert manifest["ocr_token_count"] == 42
+    assert manifest["zero_table_fallback_pages"] == 1
+    assert manifest["borderless_prose_rejected"] == 2
+    assert manifest["layout_label_counts"] == {"text": 2, "picture": 1}
+
+    default_res = ExtractionResult(
+        source_pdf=Path("digital.pdf"),
+        backend="opencv",
+        resolved_device="cpu",
+        execution_provider="CPUExecutionProvider",
+        total_pages=1,
+        processed_pages=[1],
+        raw_tables=[],
+        groups=[],
+    )
+    assert default_res.ocr_invoked_pages == 0
+    assert default_res.layout_label_counts == {}
+    assert "layout_label_counts" not in default_res.to_dict()
+    assert "layout_label_counts" not in build_manifest(default_res, {})
+
+
+def test_promoted_borderless_rois_supports_document_index_2col_and_paired_text() -> None:
+    """Zero-table fallback ROI promoter supports document_index/form/kv, compact 2-col text,
+    and horizontally paired 2-col text boxes while rejecting wide 2-col prose columns.
+    """
+    from pdf_table_extractor.backends.opencv_backend import (
+        _find_zero_table_fallback_rois,
+    )
+
+    # 1. Clean 2-col document_index (label + right-aligned price) -> promoted.
+    # Draw glyph-like stroke sequences rather than hollow-edged solid blocks.
+    gray_idx = np.full((600, 900), 255, dtype=np.uint8)
+    for r in range(5):
+        y = 80 + r * 80
+        for gx in range(70, 290, 12):
+            gray_idx[y : y + 20, gx : gx + 6] = 30
+        for gx in range(680, 785, 12):
+            gray_idx[y : y + 20, gx : gx + 6] = 30
+    doc_idx_reg = LayoutRegion("document_index", 0.56, 40.0, 50.0, 840.0, 520.0)
+    lr_idx = PageLayoutResult((doc_idx_reg,), (), (), ())
+    promoted_idx = _find_zero_table_fallback_rois(gray_idx, lr_idx, ())
+    assert len(promoted_idx) == 1
+
+    # 2. Compact 2-col invoice inside a single text region -> promoted.
+    text_reg = LayoutRegion("text", 0.80, 40.0, 50.0, 840.0, 520.0)
+    lr_txt = PageLayoutResult((text_reg,), (), (), ())
+    promoted_txt = _find_zero_table_fallback_rois(gray_idx, lr_txt, ())
+    assert len(promoted_txt) == 1
+
+    # 3. Horizontally paired left/right text regions (split 2-col table) -> union ROI promoted.
+    left_reg = LayoutRegion("text", 0.58, 50.0, 60.0, 340.0, 500.0)
+    right_reg = LayoutRegion("text", 0.52, 640.0, 60.0, 820.0, 500.0)
+    lr_pair = PageLayoutResult((left_reg, right_reg), (), (), ())
+    promoted_pair = _find_zero_table_fallback_rois(gray_idx, lr_pair, ())
+    assert len(promoted_pair) == 1
+    assert promoted_pair[0].x1 <= 50.0 and promoted_pair[0].x2 >= 820.0
+
+    # 4. Wide 2-col prose (two ~45% width columns with dense wrapped text) -> NOT promoted.
+    gray_prose = np.full((600, 900), 255, dtype=np.uint8)
+    for r in range(8):
+        y = 60 + r * 50
+        for gx in range(40, 415, 12):
+            gray_prose[y : y + 18, gx : gx + 6] = 30
+        for gx in range(465, 845, 12):
+            gray_prose[y : y + 18, gx : gx + 6] = 30
+    prose_left = LayoutRegion("text", 0.95, 35.0, 50.0, 420.0, 500.0)
+    prose_right = LayoutRegion("text", 0.95, 460.0, 50.0, 850.0, 500.0)
+    lr_prose = PageLayoutResult((prose_left, prose_right), (), (), ())
+    assert _find_zero_table_fallback_rois(gray_prose, lr_prose, ()) == []
+
+
+def test_zero_table_fallback_promotes_tight_row_stack_and_large_code_roi() -> None:
+    """Pass 3 groups tightly-spaced item rows separately from wide header lines above a blank gap,
+    and large monospaced 'code' regions on zero-prose pages are promoted as fallback ROIs.
+    """
+    from pdf_table_extractor.backends.opencv_backend import (
+        _find_zero_table_fallback_rois,
+    )
+
+    # 1. Two wide header lines (y=200..285) separated by a 60px blank gap from 4 tight item rows
+    #    (y=345..520, v_gap=10px) with compact right-aligned prices -> tight item stack promoted!
+    gray_receipt = np.full((900, 1000), 255, dtype=np.uint8)
+    for y in (205, 250):
+        # Wide left + wide right header fields (> 35% width, fails compact check if merged)
+        for gx in range(120, 460, 12):
+            gray_receipt[y : y + 20, gx : gx + 6] = 30
+        for gx in range(520, 880, 12):
+            gray_receipt[y : y + 20, gx : gx + 6] = 30
+    item_ys = (350, 395, 440, 485)
+    for y in item_ys:
+        for gx in range(130, 440, 12):
+            gray_receipt[y : y + 20, gx : gx + 6] = 30
+        for gx in range(770, 860, 12):
+            gray_receipt[y : y + 20, gx : gx + 6] = 30
+
+    regions = (
+        LayoutRegion("text", 0.65, 110.0, 200.0, 890.0, 235.0),
+        LayoutRegion("text", 0.65, 110.0, 245.0, 890.0, 280.0),
+        LayoutRegion("text", 0.72, 120.0, 345.0, 880.0, 380.0),
+        LayoutRegion("text", 0.74, 120.0, 390.0, 880.0, 425.0),
+        LayoutRegion("text", 0.76, 120.0, 435.0, 880.0, 470.0),
+        LayoutRegion("text", 0.78, 120.0, 480.0, 880.0, 515.0),
+    )
+    promoted = _find_zero_table_fallback_rois(
+        gray_receipt, PageLayoutResult(regions, (), (), ()), ()
+    )
+    assert len(promoted) == 1
+    assert promoted[0].y1 >= 340.0
+    assert promoted[0].y2 <= 525.0
+
+    # 2. Large monospaced 'code' region (e.g. faded thermal receipt with broken low-contrast CCs)
+    #    on a zero-prose page -> promoted even when adaptive-threshold CC is blank/faint.
+    gray_faint = np.full((1000, 800), 255, dtype=np.uint8)
+    code_reg = LayoutRegion("code", 0.65, 60.0, 100.0, 740.0, 900.0)
+    hdr_reg = LayoutRegion("section_header", 0.55, 260.0, 95.0, 500.0, 140.0)
+    promoted_code = _find_zero_table_fallback_rois(
+        gray_faint, PageLayoutResult((code_reg, hdr_reg), (), (), ()), ()
+    )
+    assert len(promoted_code) == 1
+    assert promoted_code[0].label == "code"
+
+
+def test_sparse_layout_body_fallback_recovers_scanned_pdf_and_blocks_charts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When layout covers <8% of a scanned PDF/image with <=8 non-picture boxes, substantial
+    unlabeled ink, no large pictures, and 0 tall prose blocks (aged/faded invoice where layout
+    missed the body), zero-table fallback runs guarded OCR on both scanned PDFs and standalone
+    images; short memos and confirmed chart pages remain at 0 OCR calls.
+    """
+    _forbid_network_and_onnx(monkeypatch)
+    _noop_deskew(monkeypatch)
+
+    hdr_reg = LayoutRegion("section_header", 0.60, 60.0, 40.0, 320.0, 85.0)
+    ftr_reg = LayoutRegion("page_footer", 0.70, 300.0, 940.0, 520.0, 970.0)
+
+    class _SparseDet:
+        def detect(self, _rgb: np.ndarray, *, score_threshold: float = 0.45) -> PageLayoutResult:
+            _ = score_threshold
+            return PageLayoutResult((hdr_reg, ftr_reg), (), (), ())
+
+    ocr_calls = 0
+
+    def _fake_ocr(*_a: Any, **_kw: Any) -> list[OcrToken]:
+        nonlocal ocr_calls
+        ocr_calls += 1
+        return [
+            OcrToken("Item", 80, 260, 180, 288, 0.99),
+            OcrToken("Price", 580, 260, 690, 288, 0.99),
+            OcrToken("Velour", 80, 320, 200, 348, 0.99),
+            OcrToken("164.50", 580, 320, 695, 348, 0.99),
+            OcrToken("Seide", 80, 380, 190, 408, 0.99),
+            OcrToken("291.60", 580, 380, 695, 408, 0.99),
+        ]
+
+    monkeypatch.setattr(OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _SparseDet())
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _fake_ocr)
+
+    # Scanned PDF page (source_mode="render", has_native_text=False) with faint ink
+    scan_img = _draw_bordered_grid_image(800, 1000, [], extra_ink_rects=[(80, 260, 700, 420)])
+    scan_page = PageImage(1, 0, scan_img, 800, 1000, "render", has_native_text=False)
+    _mock_opened_pages(monkeypatch, [scan_page], estimated_ocr_pages=1)
+
+    res = extract_tables(
+        "aged_scan_invoice.pdf",
+        ExtractionConfig(
+            device="cpu", layout="auto", borderless_tables=True, auto_rotate=False, workers=1
+        ),
+        backend=OpenCVBackend(),
+    )
+    assert ocr_calls == 1
+    assert res.ocr_invoked_pages == 1
+    assert len(res.groups) == 1
+    assert res.groups[0].csv_rows() == [
+        ["Item", "Price"],
+        ["Velour", "164.50"],
+        ["Seide", "291.60"],
+    ]
+
+    # Guardrail B: short memo with sparse boxes (<8% area) and NO unlabeled body ink skips OCR.
+    ocr_calls = 0
+    memo_img = _draw_bordered_grid_image(
+        800, 1000, [], extra_ink_rects=[(65, 45, 315, 80), (305, 945, 515, 965)]
+    )
+    memo_page = PageImage(1, 0, memo_img, 800, 1000, "render", has_native_text=False)
+    monkeypatch.setattr(OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _SparseDet())
+    _mock_opened_pages(monkeypatch, [memo_page], estimated_ocr_pages=1)
+    res_memo = extract_tables(
+        "short_memo.pdf",
+        ExtractionConfig(
+            device="cpu", layout="auto", borderless_tables=True, auto_rotate=False, workers=1
+        ),
+        backend=OpenCVBackend(),
+    )
+    assert ocr_calls == 0
+    assert res_memo.groups == []
+
+    # Guardrail C: confirmed chart page (large picture score>=0.65 + section_header) skips OCR.
+    ocr_calls = 0
+    chart_pic = LayoutRegion("picture", 0.85, 100.0, 200.0, 700.0, 650.0)
+
+    class _ChartOnlyDet:
+        def detect(self, _rgb: np.ndarray, *, score_threshold: float = 0.45) -> PageLayoutResult:
+            _ = score_threshold
+            return PageLayoutResult((hdr_reg, chart_pic), (), (chart_pic,), ())
+
+    monkeypatch.setattr(OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _ChartOnlyDet())
+    _mock_opened_pages(monkeypatch, [scan_page], estimated_ocr_pages=1)
+    res_chart = extract_tables(
+        "chart_only.pdf",
+        ExtractionConfig(
+            device="cpu", layout="auto", borderless_tables=True, auto_rotate=False, workers=1
+        ),
+        backend=OpenCVBackend(),
+    )
+    assert ocr_calls == 0
+    assert res_chart.groups == []
+
+
+def test_compact_col_check_is_margin_invariant_and_probe_rotation_runs_zero_table_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wide outer page margins must not make twin equal prose columns pass `require_compact_col`,
+    and low-confidence `doc_ori` rotation recovery must still run zero-table borderless fallback.
+    """
+    from pdf_table_extractor.backends.opencv_backend import (
+        _region_has_borderless_table_layout,
+    )
+
+    # 1. Twin equal 45%/45% prose columns centered inside wide desk margins (25% each side)
+    #    occupy only ~23% of full page width each, yet must still be rejected by compact check.
+    gray_wide_margin_prose = np.full((600, 1200), 255, dtype=np.uint8)
+    for r in range(6):
+        y = 80 + r * 65
+        for gx in range(300, 560, 12):
+            gray_wide_margin_prose[y : y + 18, gx : gx + 6] = 30
+        for gx in range(640, 900, 12):
+            gray_wide_margin_prose[y : y + 18, gx : gx + 6] = 30
+    full_page_reg = LayoutRegion("image", 1.0, 0.0, 0.0, 1200.0, 600.0)
+    assert not _region_has_borderless_table_layout(
+        gray_wide_margin_prose, full_page_reg, min_cols=2, require_compact_col=True
+    )
+
+    # 2. Low-confidence doc_ori -> OCR orientation probe rotates 90° CW -> upright layout tags
+    #    receipt as `code` (0 `table` regions) -> zero-table fallback still extracts the table
+    #    and resets discarded sideways diagnostics cleanly.
+    _forbid_network_and_onnx(monkeypatch)
+    _noop_deskew(monkeypatch)
+
+    class _LowConfOri:
+        def predict(self, _rgb: np.ndarray) -> OrientationPrediction:
+            return OrientationPrediction(angle_deg=0, rotate_cw_to_upright=0, confidence=0.42)
+
+    class _RotateAwareDet:
+        def detect(self, rgb: np.ndarray, *, score_threshold: float = 0.45) -> PageLayoutResult:
+            _ = score_threshold
+            h, w = rgb.shape[:2]
+            if w > h:
+                # Sideways (initial 1000x800): only a stray header
+                hdr = LayoutRegion("section_header", 0.55, 50.0, 50.0, 260.0, 95.0)
+                return PageLayoutResult((hdr,), (), (), ())
+            # Upright (rotated 800x1000): receipt labeled as large `code` block
+            code = LayoutRegion("code", 0.68, 60.0, 100.0, 740.0, 880.0)
+            return PageLayoutResult((code,), (), (), ())
+
+    def _fake_probe_and_roi_ocr(
+        _self: OpenCVBackend,
+        page: PageImage,
+        *_args: Any,
+        **kwargs: Any,
+    ) -> list[OcrToken]:
+        probe = kwargs.get("orientation_probe")
+        if probe is not None and page.width > page.height:
+            probe["rotate_cw"] = 90
+            return [OcrToken("sideways", 100, 100, 200, 140, 0.90)]
+        return [
+            OcrToken("Item", 90, 180, 190, 210, 0.99),
+            OcrToken("Price", 560, 180, 680, 210, 0.99),
+            OcrToken("Coffee", 90, 240, 220, 270, 0.99),
+            OcrToken("4.50", 575, 240, 680, 270, 0.99),
+            OcrToken("Tea", 90, 300, 180, 330, 0.99),
+            OcrToken("3.00", 575, 300, 680, 330, 0.99),
+        ]
+
+    monkeypatch.setattr(
+        OpenCVBackend, "_get_orientation_classifier", lambda *_a, **_kw: _LowConfOri()
+    )
+    monkeypatch.setattr(OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _RotateAwareDet())
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _fake_probe_and_roi_ocr)
+
+    sideways_img = _draw_bordered_grid_image(1000, 800, [], extra_ink_rects=[(100, 120, 820, 640)])
+    sideways_page = PageImage(1, 0, sideways_img, 1000, 800, "image", has_native_text=False)
+    _mock_opened_pages(monkeypatch, [sideways_page], estimated_ocr_pages=1)
+
+    res = extract_tables(
+        "sideways_receipt.jpg",
+        ExtractionConfig(
+            device="cpu", layout="auto", borderless_tables=True, auto_rotate=True, workers=1
+        ),
+        backend=OpenCVBackend(),
+    )
+    assert len(res.groups) == 1
+    assert res.groups[0].csv_rows() == [["Item", "Price"], ["Coffee", "4.50"], ["Tea", "3.00"]]
+    assert res.layout_label_counts == {"code": 1}
+    assert res.ocr_token_count == 6
+    assert res.zero_table_fallback_pages == 1
+    assert res.rotated_pages == {1: 90}
+
+
+def test_streaming_multiworker_diagnostics_aggregation_matches_single_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-worker streaming (`workers=2`) aggregates layout_label_counts, ocr_invoked_pages,
+    ocr_token_count, and zero_table_fallback_pages identically to `workers=1`.
+    """
+    _forbid_network_and_onnx(monkeypatch)
+    _noop_deskew(monkeypatch)
+
+    code_reg = LayoutRegion("code", 0.66, 60.0, 100.0, 740.0, 880.0)
+
+    class _CodeDet:
+        def detect(self, _rgb: np.ndarray, *, score_threshold: float = 0.45) -> PageLayoutResult:
+            _ = score_threshold
+            return PageLayoutResult((code_reg,), (), (), ())
+
+    def _fake_ocr(*_a: Any, **_kw: Any) -> list[OcrToken]:
+        return [
+            OcrToken("Item", 90, 180, 190, 210, 0.99),
+            OcrToken("Price", 560, 180, 680, 210, 0.99),
+            OcrToken("Milk", 90, 240, 200, 270, 0.99),
+            OcrToken("2.49", 575, 240, 680, 270, 0.99),
+            OcrToken("Bread", 90, 300, 210, 330, 0.99),
+            OcrToken("3.20", 575, 300, 680, 330, 0.99),
+        ]
+
+    monkeypatch.setattr(OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _CodeDet())
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _fake_ocr)
+
+    img = _draw_bordered_grid_image(800, 1000, [], extra_ink_rects=[(90, 180, 680, 340)])
+    pages = [
+        PageImage(1, 0, img.copy(), 800, 1000, "render", has_native_text=False),
+        PageImage(2, 0, img.copy(), 800, 1000, "render", has_native_text=False),
+    ]
+    _mock_opened_pages(monkeypatch, pages, estimated_ocr_pages=2)
+    res_w2 = extract_tables(
+        "two_page_scan.pdf",
+        ExtractionConfig(
+            device="cpu", layout="auto", borderless_tables=True, auto_rotate=False, workers=2
+        ),
+        backend=OpenCVBackend(),
+    )
+    assert res_w2.layout_pages == 2
+    assert res_w2.ocr_invoked_pages == 2
+    assert res_w2.ocr_token_count == 12
+    assert res_w2.zero_table_fallback_pages == 2
+    assert res_w2.layout_label_counts == {"code": 2}
+    assert len(res_w2.groups) == 1

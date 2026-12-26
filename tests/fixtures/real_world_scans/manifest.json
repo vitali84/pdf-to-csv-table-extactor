@@ -1,0 +1,114 @@
+[
+  {
+    "file": "inet_korean_receipt_scan.jpg",
+    "kind": "positive",
+    "license": "Public Domain (Wikimedia Commons)",
+    "expected_lang": "ko",
+    "min_tables": 1,
+    "min_rows": 6,
+    "min_cols": 3,
+    "must_contain_substrings": ["29,000", "14,000", "13,000", "76,000"],
+    "notes": "Real camera photo of Korean restaurant receipt labeled as 'code' by egret; tests spanning summary row gutter recovery and auto Korean OCR"
+  },
+  {
+    "file": "inet_cam_swiss_receipt.jpg",
+    "kind": "positive",
+    "license": "CC BY-SA 3.0 (Wikimedia Commons)",
+    "expected_lang": "en",
+    "min_tables": 1,
+    "min_rows": 4,
+    "min_cols": 3,
+    "must_contain_substrings": ["Latte Macchiato", "4.50", "9.00", "22.00", "18.50"],
+    "notes": "Real smartphone desk photo of Swiss Berghotel receipt; tests tight-first Pass 3 row stack and large-font close-up vertical gutter extraction"
+  },
+  {
+    "file": "inet_german_invoice_1948.jpg",
+    "kind": "positive",
+    "license": "Public Domain (Wikimedia Commons)",
+    "expected_lang": "en",
+    "min_tables": 2,
+    "min_rows": 12,
+    "min_cols": 2,
+    "must_contain_substrings": ["Velour", "23.50", "164.50", "Restbetrag", "3074.40"],
+    "notes": "Real 1948 aged yellowed Swiss-German invoice scan where egret misses middle 75% of page; tests sparse-layout body fallback"
+  },
+  {
+    "file": "inet_wikimedia_invoice_receipt.png",
+    "kind": "positive",
+    "license": "CC0 1.0 (Wikimedia Commons)",
+    "expected_lang": "en",
+    "min_tables": 1,
+    "min_rows": 4,
+    "min_cols": 2,
+    "must_contain_substrings": ["DESCRIPTION", "AMOUNT", "20,000.00"],
+    "notes": "Real commercial event-hall invoice PNG with bordered 2-column table"
+  },
+  {
+    "file": "inet_proforma_invoice_scan.jpg",
+    "kind": "positive",
+    "license": "CC0 1.0 (Wikimedia Commons)",
+    "expected_lang": "en",
+    "min_tables": 1,
+    "min_rows": 5,
+    "min_cols": 2,
+    "must_contain_substrings": ["COMPANY NAME", "SUB TOTAL"],
+    "notes": "Real scanned proforma merchandising invoice JPEG"
+  },
+  {
+    "file": "inet_airline_timetable_scan.jpg",
+    "kind": "positive",
+    "license": "Public Domain (Wikimedia Commons)",
+    "expected_lang": "en",
+    "min_tables": 5,
+    "min_rows": 10,
+    "min_cols": 2,
+    "must_contain_substrings": ["MIAMI", "VERO BEACH", "ORLANDO"],
+    "notes": "Real 1974 dense multi-table scanned flight timetable JPEG"
+  },
+  {
+    "file": "inet_wikimedia_parcelforce_invoice_scan.pdf",
+    "kind": "positive",
+    "license": "Public Domain (Wikimedia Commons)",
+    "expected_lang": "en",
+    "min_tables": 1,
+    "min_rows": 5,
+    "min_cols": 2,
+    "must_contain_substrings": ["Customs Duty", "Import VAT", "36.74"],
+    "notes": "Real camera-photographed customs invoice wrapped as 1-page image-only scanned PDF; verifies PDF OCR parity with JPEG"
+  },
+  {
+    "file": "inet_archive_von_neumann_letter_scan.pdf",
+    "kind": "negative",
+    "license": "CC0 1.0 (Internet Archive)",
+    "expect_ocr_zero": true,
+    "notes": "Real 1954 scanned typewritten letter PDF; must extract 0 tables with 0 OCR pages"
+  },
+  {
+    "file": "inet_archive_war_dept_memo_scan.pdf",
+    "kind": "negative",
+    "license": "CC0 1.0 (Internet Archive)",
+    "expect_ocr_zero": true,
+    "notes": "Real 1945 scanned War Department memorandum PDF; must extract 0 tables with 0 OCR pages"
+  },
+  {
+    "file": "inet_usda_water_quality_p3.pdf",
+    "kind": "negative",
+    "license": "Public Domain (US USDA / Internet Archive)",
+    "expect_ocr_zero": true,
+    "notes": "Real scanned 2-column USDA archival newsletter PDF; must extract 0 tables with 0 OCR pages"
+  },
+  {
+    "file": "inet_belarus_letter_1992.webp",
+    "kind": "negative",
+    "license": "Public Domain (Wikimedia Commons)",
+    "expect_ocr_zero": true,
+    "notes": "Real 1992 scanned Cyrillic archival letter WebP; must extract 0 tables with 0 OCR pages"
+  },
+  {
+    "file": "inet_stouffers_menu_scan.jpg",
+    "kind": "negative",
+    "license": "Public Domain (DPLA / Wikimedia Commons)",
+    "expect_ocr_zero": true,
+    "notes": "Real scanned vintage restaurant address cover JPEG; must extract 0 tables with 0 OCR pages"
+  }
+]

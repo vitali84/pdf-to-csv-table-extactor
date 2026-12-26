@@ -153,6 +153,9 @@ def extract_tables(
     raw_tables: list[ExtractedTable] = []
     rotated_pages: dict[int, int] = {}
     layout_pages_list: list[int] = []
+    layout_label_counts: dict[str, int] = {}
+    ocr_invoked_pages_list: list[int] = []
+    diag_counts: dict[str, int] = {}
     native_text_pages = 0
     ocr_pages = 0
     ocr_tables_count = 0
@@ -287,6 +290,9 @@ def extract_tables(
                 opt_ctx = active_backend._extraction_options(
                     preprocess=True,
                     layout_pages_out=layout_pages_list,
+                    layout_label_counts_out=layout_label_counts,
+                    ocr_invoked_pages_out=ocr_invoked_pages_list,
+                    diagnostics_out=diag_counts,
                     cancel_check=cancel_check,
                 )
             else:
@@ -349,6 +355,15 @@ def extract_tables(
             )
             stream_accepts_layout = _accepts_kwarg(
                 active_backend.extract_pages_streaming, "layout_pages_out"
+            )
+            stream_accepts_labels = _accepts_kwarg(
+                active_backend.extract_pages_streaming, "layout_label_counts_out"
+            )
+            stream_accepts_ocr_invoked = _accepts_kwarg(
+                active_backend.extract_pages_streaming, "ocr_invoked_pages_out"
+            )
+            stream_accepts_diag = _accepts_kwarg(
+                active_backend.extract_pages_streaming, "diagnostics_out"
             )
             stream_accepts_cancel = _accepts_kwarg(
                 active_backend.extract_pages_streaming, "cancel_check"
@@ -422,6 +437,12 @@ def extract_tables(
                         stream_kwargs["rotated_pages_out"] = rotated_pages
                     if stream_accepts_layout:
                         stream_kwargs["layout_pages_out"] = layout_pages_list
+                    if stream_accepts_labels:
+                        stream_kwargs["layout_label_counts_out"] = layout_label_counts
+                    if stream_accepts_ocr_invoked:
+                        stream_kwargs["ocr_invoked_pages_out"] = ocr_invoked_pages_list
+                    if stream_accepts_diag:
+                        stream_kwargs["diagnostics_out"] = diag_counts
                     if cancel_check is not None and stream_accepts_cancel:
                         stream_kwargs["cancel_check"] = cancel_check
                     return active_backend.extract_pages_streaming(
@@ -688,6 +709,11 @@ def extract_tables(
         native_text_pages=native_text_pages,
         ocr_pages=ocr_pages,
         layout_pages=len(layout_pages_list),
+        ocr_invoked_pages=len(ocr_invoked_pages_list),
+        ocr_token_count=diag_counts.get("ocr_token_count", 0),
+        zero_table_fallback_pages=diag_counts.get("zero_table_fallback_pages", 0),
+        borderless_prose_rejected=diag_counts.get("borderless_prose_rejected", 0),
+        layout_label_counts=dict(sorted(layout_label_counts.items())),
         detected_ocr_lang=detected_ocr_lang,
         ocr_lang_uncertain=ocr_lang_uncertain,
         rotated_pages=sorted_rotated,

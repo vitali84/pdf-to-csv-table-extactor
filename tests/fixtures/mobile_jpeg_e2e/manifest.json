@@ -1,0 +1,114 @@
+[
+  {
+    "file": "thermal_receipt_photo.jpg",
+    "expected_tables": 1,
+    "min_rows": 10,
+    "expected_cols": 2,
+    "must_contain_pairs": [
+      [
+        "MILK 1L",
+        "2.49"
+      ],
+      [
+        "COFFEE BEANS",
+        "12.50"
+      ],
+      [
+        "TOTAL",
+        "53.86"
+      ]
+    ],
+    "notes": "Handheld noisy/shadowed/perspective phone photo of thermal receipt on wood desk (picture-only layout)"
+  },
+  {
+    "file": "invoice_2col_borderless.jpg",
+    "expected_tables": 1,
+    "min_rows": 6,
+    "expected_cols": 2,
+    "expected_headers": [
+      "Description",
+      "Amount"
+    ],
+    "must_contain_pairs": [
+      [
+        "Consulting Hours",
+        "$1,200.00"
+      ],
+      [
+        "Total Due",
+        "$2,800.00"
+      ]
+    ],
+    "notes": "Clean 2-col borderless invoice table emitted as single text block by egret"
+  },
+  {
+    "file": "tight_crop_borderless_2col.jpg",
+    "expected_tables": 1,
+    "min_rows": 6,
+    "expected_cols": 2,
+    "expected_headers": [
+      "Item",
+      "Qty"
+    ],
+    "must_contain_pairs": [
+      [
+        "Widget A",
+        "12"
+      ],
+      [
+        "Bracket F",
+        "6"
+      ]
+    ],
+    "notes": "Tight-cropped 2-col borderless table split into two side-by-side text boxes by egret"
+  },
+  {
+    "file": "mobile_app_expense_cards.jpg",
+    "expected_tables": 1,
+    "min_rows": 7,
+    "expected_cols": 2,
+    "must_contain_pairs": [
+      [
+        "Groceries",
+        "$142.50"
+      ],
+      [
+        "Insurance",
+        "$210.00"
+      ]
+    ],
+    "notes": "Mobile screenshot of rounded expense cards emitted as document_index by egret"
+  },
+  {
+    "file": "desk_photo_borderless_3col.jpg",
+    "expected_tables": 1,
+    "min_rows": 7,
+    "expected_cols": 3,
+    "expected_headers": [
+      "Code",
+      "Units",
+      "Rate"
+    ],
+    "must_contain_pairs": [
+      [
+        "A-101",
+        "18.50"
+      ],
+      [
+        "D-401",
+        "31.00"
+      ]
+    ],
+    "notes": "Handheld noisy/shadowed/perspective phone photo of 3-col borderless sheet on wood desk"
+  },
+  {
+    "file": "non_table_two_col_article.jpg",
+    "expected_tables": 0,
+    "notes": "Negative control: 2-column wrapped-prose JPEG must stay 0 tables"
+  },
+  {
+    "file": "non_table_prose_note_photo.jpg",
+    "expected_tables": 0,
+    "notes": "Negative control: handheld noisy/shadowed photo of printed single-column prose memo on desk must stay 0 tables"
+  }
+]

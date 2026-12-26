@@ -2,6 +2,14 @@
 
 Notable changes to `pdf-to-csv-table-extractor`.
 
+## [1.1.7] - 2026-12-26
+
+### Fixed & Improved
+- **Unified scanned-PDF & JPEG zero-table borderless fallback (`opencv_backend.py`):** Removed the standalone-image divergence so image-only scanned PDFs and JPEGs/PNGs/WebPs execute the exact same Category-4 pipeline. Added `_find_zero_table_fallback_rois()` (covering `document_index`, `form`, `key_value_region`, large monospaced `code` receipts, margin-invariant compact 2-column `text`/`list_item` regions, horizontally paired columns, and tight-first / wide-second vertically stacked row/card boxes) and `_extract_zero_table_borderless_fallback()` (recovering catch-all full-frame desk photos and sparse-layout aged scans gated by in-place `_has_substantial_unlabeled_ink()`, plus wiring zero-table fallback after low/mid-confidence orientation-probe rotations) while keeping charts, flowcharts, short memos, and 2-column wrapped prose at zero tables.
+- **Consensus vertical-gutter borderless column recovery (`cv_tables.py`):** Added `_find_consensus_column_bands()` with descending gutter-width greedy split pruning so an isolated spanning summary/VAT row bridging columns no longer collapses `_merge_x_bands` into 1–2 columns, and added a strictly-validated tight-gutter retry in `detect_borderless_tables()` for close-up large-font smartphone receipts where `1.8 * median_h` exceeds clean zero-crossing gutters.
+- **Zero-PII extraction diagnostics (`models.py`, `exporter.py`, `pipeline.py`, `opencv_backend.py`, `cv_tables.py`):** Added `ocr_invoked_pages`, `ocr_token_count`, `zero_table_fallback_pages`, `borderless_prose_rejected`, and `layout_label_counts` to `ExtractionResult`, `to_dict()`, and `build_manifest()` — thread-isolated across streaming multi-worker execution and cleanly snapshotted/restored across orientation retries.
+- **Real-world scan & mobile JPEG E2E suites (`tests/`):** Added `tests/test_mobile_jpeg_e2e.py` (7 mobile/web JPEG fixtures) and `tests/test_real_world_scans_e2e.py` (12 openly licensed Wikimedia Commons / Internet Archive scans across JPEG, PNG, WebP, and 1-page scanned PDFs, including JPEG-vs-scanned-PDF parity tests and provenance/attribution in `SOURCES.md` and `THIRD_PARTY_NOTICES.md`).
+
 ## [1.1.6] - 2026-12-25
 
 ### Fixed & Improved

@@ -360,6 +360,10 @@ def build_manifest(
         "native_text_pages": result.native_text_pages,
         "ocr_pages": result.ocr_pages,
         "layout_pages": result.layout_pages,
+        "ocr_invoked_pages": result.ocr_invoked_pages,
+        "ocr_token_count": result.ocr_token_count,
+        "zero_table_fallback_pages": result.zero_table_fallback_pages,
+        "borderless_prose_rejected": result.borderless_prose_rejected,
         "raw_table_count": len(result.raw_tables),
         "logical_table_count": len(result.groups),
         "reconciliation": reconciliation,
@@ -370,6 +374,8 @@ def build_manifest(
         "warnings": list(result.warnings),
         "debug_images": [str(p) for p in result.debug_images],
     }
+    if result.layout_label_counts:
+        payload["layout_label_counts"] = dict(result.layout_label_counts)
     if result.detected_ocr_lang is not None:
         payload["detected_ocr_lang"] = result.detected_ocr_lang
     if result.ocr_lang_uncertain:

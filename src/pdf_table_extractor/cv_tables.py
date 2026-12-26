@@ -439,6 +439,205 @@ def _merge_x_bands(
     return [(band[0], band[1]) for band in bands]
 
 
+def _collect_borderless_runs(
+    lines: Sequence[list[OcrToken]],
+    line_segments: Sequence[list[tuple[float, float]]],
+    max_row_gap: float,
+) -> list[list[int]]:
+    """Group consecutive multi-segment lines within `max_row_gap` into runs of >=3 rows."""
+    runs: list[list[int]] = []
+    current_run: list[int] = []
+    for idx, segs in enumerate(line_segments):
+        if len(segs) >= 2:
+            if current_run:
+                prev_line = lines[current_run[-1]]
+                prev_y2 = max(t.y2 for t in prev_line)
+                curr_y1 = min(t.y1 for t in lines[idx])
+                if curr_y1 - prev_y2 > max_row_gap:
+                    if len(current_run) >= 3:
+                        runs.append(current_run)
+                    current_run = [idx]
+                else:
+                    current_run.append(idx)
+            else:
+                current_run = [idx]
+        else:
+            if len(current_run) >= 3:
+                runs.append(current_run)
+            current_run = []
+    if len(current_run) >= 3:
+        runs.append(current_run)
+    return runs
+
+
+def _find_consensus_column_bands(
+    run_lines: Sequence[Sequence[OcrToken]],
+    *,
+    primary_gutter_w: float,
+    secondary_gutter_w: float,
+    max_cross_ratio: float,
+    min_side_ratio: float,
+) -> list[tuple[float, float]]:
+    """Find column x-bands from token-level vertical whitespace gutters across `run_lines`.
+
+    Resists isolated spanning summary/tax rows that bridge adjacent columns and cause pure-union
+    `_merge_x_bands` to collapse into a single band, and recovers tightly aligned large-font
+    columns when at least one strong primary vertical gutter is confirmed.
+    """
+    n_rows = len(run_lines)
+    if n_rows < 3:
+        return []
+
+    all_toks = [t for ln in run_lines for t in ln]
+    if len(all_toks) < 6:
+        return []
+
+    x_min = int(math.floor(min(t.x1 for t in all_toks)))
+    x_max = int(math.ceil(max(t.x2 for t in all_toks)))
+    span = x_max - x_min
+    if span < max(16, int(math.ceil(primary_gutter_w))):
+        return []
+
+    # Build per-x row occupancy (at most +1 per row using merged intra-row token spans).
+    occ = np.zeros(span, dtype=np.int32)
+    for ln in run_lines:
+        row_spans = _merge_x_bands([(t.x1, t.x2) for t in ln], 0.0)
+        for sx1, sx2 in row_spans:
+            lo = max(0, int(math.floor(sx1)) - x_min)
+            hi = min(span, int(math.ceil(sx2)) - x_min)
+            if hi > lo:
+                occ[lo:hi] += 1
+
+    max_cross = int(math.floor(max_cross_ratio * n_rows))
+    min_side_rows = max(3, math.ceil(min_side_ratio * n_rows))
+
+    def _extract_runs(mask: np.ndarray, min_width: float) -> list[tuple[int, int]]:
+        found: list[tuple[int, int]] = []
+        start: int | None = None
+        for idx, is_empty in enumerate(mask):
+            if is_empty:
+                if start is None:
+                    start = idx
+            elif start is not None:
+                if start > 0 and (idx - start) >= min_width:
+                    found.append((start, idx))
+                start = None
+        return found
+
+    primary_gutters = _extract_runs(occ <= max_cross, primary_gutter_w)
+    if not primary_gutters:
+        return []
+
+    # Combine confirmed primary gutters with strict zero-crossing secondary gutters.
+    candidates: list[tuple[int, int]] = list(primary_gutters)
+    zero_gutters = _extract_runs(occ == 0, secondary_gutter_w)
+    for zg1, zg2 in zero_gutters:
+        if not any(min(zg2, pg2) > max(zg1, pg1) for pg1, pg2 in candidates):
+            candidates.append((zg1, zg2))
+    candidates.sort()
+
+    # Keep only gutters that split tokens into populated bands on both sides.
+    candidate_splits: list[tuple[float, float]] = []
+    for gx1, gx2 in candidates:
+        mid = x_min + 0.5 * (gx1 + gx2)
+        left_rows = sum(1 for ln in run_lines if any(t.cx < mid for t in ln))
+        right_rows = sum(1 for ln in run_lines if any(t.cx >= mid for t in ln))
+        if left_rows >= min_side_rows and right_rows >= min_side_rows:
+            candidate_splits.append((mid, float(gx2 - gx1)))
+
+    if not candidate_splits:
+        return []
+
+    # Greedily accept splits in descending gutter-width order so a wide primary gutter is never
+    # discarded because of a narrow adjacent secondary gutter around an optional sub-token.
+    kept_splits: list[float] = []
+    for mid, _width in sorted(candidate_splits, key=lambda item: (-item[1], item[0])):
+        pos = bisect.bisect_left(kept_splits, mid)
+        lo_bound = kept_splits[pos - 1] if pos > 0 else float(x_min) - 1.0
+        hi_bound = kept_splits[pos] if pos < len(kept_splits) else float(x_max) + 1.0
+        left_pop = sum(1 for ln in run_lines if any(lo_bound <= t.cx < mid for t in ln))
+        right_pop = sum(1 for ln in run_lines if any(mid <= t.cx < hi_bound for t in ln))
+        if left_pop >= min_side_rows and right_pop >= min_side_rows:
+            kept_splits.insert(pos, mid)
+
+    if not kept_splits:
+        return []
+
+    # Build clean non-overlapping band extents clamped to each split midpoint.
+    edges = [float(x_min), *kept_splits, float(x_max)]
+    bands: list[tuple[float, float]] = []
+    for bi in range(len(edges) - 1):
+        lo_edge = edges[bi]
+        hi_edge = edges[bi + 1]
+        band_toks = [
+            t
+            for t in all_toks
+            if lo_edge <= t.cx < hi_edge or (bi == len(edges) - 2 and t.cx == hi_edge)
+        ]
+        if not band_toks:
+            return []
+        bx1 = max(lo_edge, min(t.x1 for t in band_toks))
+        bx2 = min(hi_edge, max(t.x2 for t in band_toks))
+        if bx2 <= bx1:
+            bx1 = lo_edge
+            bx2 = hi_edge
+        bands.append((bx1, bx2))
+
+    return bands
+
+
+def _build_borderless_grid_from_run(
+    page: PageImage,
+    lines: Sequence[list[OcrToken]],
+    run: Sequence[int],
+    bands: Sequence[tuple[float, float]],
+) -> DetectedGrid:
+    """Build a borderless `DetectedGrid` from a validated row run and column x-bands."""
+    x_start = max(0, int(bands[0][0] - 8))
+    x_end = min(page.width, int(bands[-1][1] + 8))
+    col_bounds = [x_start]
+    for idx in range(len(bands) - 1):
+        mid_x = max(col_bounds[-1] + 1, round(0.5 * (bands[idx][1] + bands[idx + 1][0])))
+        col_bounds.append(mid_x)
+    col_bounds.append(max(col_bounds[-1] + 1, x_end))
+
+    line_y_ranges = [(min(t.y1 for t in lines[li]), max(t.y2 for t in lines[li])) for li in run]
+    row_bounds = [max(0, int(line_y_ranges[0][0] - 6))]
+    for idx in range(len(line_y_ranges) - 1):
+        mid_y = round(0.5 * (line_y_ranges[idx][1] + line_y_ranges[idx + 1][0]))
+        # Guarantee strictly increasing bounds even when adjacent text lines slightly overlap.
+        row_bounds.append(max(row_bounds[-1] + 1, mid_y))
+    row_bounds.append(max(row_bounds[-1] + 1, min(page.height, int(line_y_ranges[-1][1] + 6))))
+
+    return DetectedGrid(
+        x1=col_bounds[0],
+        y1=row_bounds[0],
+        x2=col_bounds[-1],
+        y2=row_bounds[-1],
+        row_bounds=tuple(row_bounds),
+        col_bounds=tuple(col_bounds),
+        is_borderless=True,
+    )
+
+
+def _count_multi_band_rows(
+    run_items: Sequence[Sequence[tuple[float, float]]],
+    bands: Sequence[tuple[float, float]],
+) -> int:
+    """Count rows whose intervals overlap at least two distinct column bands."""
+    multi_band_rows = 0
+    for row_intervals in run_items:
+        hit_bands = {
+            b_idx
+            for sx1, sx2 in row_intervals
+            for b_idx, (bx1, bx2) in enumerate(bands)
+            if min(sx2, bx2) - max(sx1, bx1) > 0
+        }
+        if len(hit_bands) >= 2:
+            multi_band_rows += 1
+    return multi_band_rows
+
+
 def _build_clamped_bounds(
     intervals: Sequence[tuple[float, float]],
     lo: int,
@@ -480,78 +679,67 @@ def detect_borderless_tables(
     max_row_gap = max(median_h * 3.2, page.height * 0.04)
 
     line_segments = [_split_line_into_columns(ln, gap_threshold) for ln in lines]
-
-    runs: list[list[int]] = []
-    current_run: list[int] = []
-    for idx, segs in enumerate(line_segments):
-        if len(segs) >= 2:
-            if current_run:
-                prev_line = lines[current_run[-1]]
-                prev_y2 = max(t.y2 for t in prev_line)
-                curr_y1 = min(t.y1 for t in lines[idx])
-                if curr_y1 - prev_y2 > max_row_gap:
-                    if len(current_run) >= 3:
-                        runs.append(current_run)
-                    current_run = [idx]
-                else:
-                    current_run.append(idx)
-            else:
-                current_run = [idx]
-        else:
-            if len(current_run) >= 3:
-                runs.append(current_run)
-            current_run = []
-    if len(current_run) >= 3:
-        runs.append(current_run)
+    runs = _collect_borderless_runs(lines, line_segments, max_row_gap)
 
     borderless_grids: list[DetectedGrid] = []
     for run in runs:
         all_segs = [(seg[0], seg[1]) for line_idx in run for seg in line_segments[line_idx]]
         bands = _merge_x_bands(all_segs, median_h * 0.4)
+        used_consensus = False
+
+        # When `_merge_x_bands` collapses to 1 band (spanning row bridged all columns) or merges
+        # multiple sub-columns into an overly wide band (e.g. summary row bridging Col 1–2 on a
+        # 4-column receipt while Col 4 stayed separate), check token-level vertical gutters.
+        run_span = max(1.0, max(s[1] for s in all_segs) - min(s[0] for s in all_segs))
+        has_wide_band = any((bx2 - bx1) >= 0.45 * run_span for bx1, bx2 in bands)
+        if len(bands) < 2 or (len(bands) <= 2 and has_wide_band and len(run) >= 5):
+            consensus_bands = _find_consensus_column_bands(
+                [lines[li] for li in run],
+                primary_gutter_w=max(median_h * 0.70, page.width * 0.03),
+                secondary_gutter_w=max(median_h * 0.45, page.width * 0.02),
+                max_cross_ratio=0.20,
+                min_side_ratio=0.45,
+            )
+            if len(consensus_bands) >= 2 and len(consensus_bands) > len(bands):
+                bands = consensus_bands
+                used_consensus = True
 
         if len(bands) < 2:
             continue
 
-        multi_band_rows = 0
-        for line_idx in run:
-            hit_bands = {
-                b_idx
-                for sx1, sx2 in line_segments[line_idx]
-                for b_idx, (bx1, bx2) in enumerate(bands)
-                if min(sx2, bx2) - max(sx1, bx1) > 0
-            }
-            if len(hit_bands) >= 2:
-                multi_band_rows += 1
+        row_intervals = (
+            [[(t.x1, t.x2) for t in lines[li]] for li in run]
+            if used_consensus
+            else [line_segments[li] for li in run]
+        )
+        multi_band_rows = _count_multi_band_rows(row_intervals, bands)
         if multi_band_rows / len(run) < 0.65:
             continue
 
-        x_start = max(0, int(bands[0][0] - 8))
-        x_end = min(page.width, int(bands[-1][1] + 8))
-        col_bounds = [x_start]
-        for idx in range(len(bands) - 1):
-            mid_x = max(col_bounds[-1] + 1, round(0.5 * (bands[idx][1] + bands[idx + 1][0])))
-            col_bounds.append(mid_x)
-        col_bounds.append(max(col_bounds[-1] + 1, x_end))
+        borderless_grids.append(_build_borderless_grid_from_run(page, lines, run, bands))
 
-        line_y_ranges = [(min(t.y1 for t in lines[li]), max(t.y2 for t in lines[li])) for li in run]
-        row_bounds = [max(0, int(line_y_ranges[0][0] - 6))]
-        for idx in range(len(line_y_ranges) - 1):
-            mid_y = round(0.5 * (line_y_ranges[idx][1] + line_y_ranges[idx + 1][0]))
-            # Guarantee strictly increasing bounds even when adjacent text lines slightly overlap.
-            row_bounds.append(max(row_bounds[-1] + 1, mid_y))
-        row_bounds.append(max(row_bounds[-1] + 1, min(page.height, int(line_y_ranges[-1][1] + 6))))
-
-        borderless_grids.append(
-            DetectedGrid(
-                x1=col_bounds[0],
-                y1=row_bounds[0],
-                x2=col_bounds[-1],
-                y2=row_bounds[-1],
-                row_bounds=tuple(row_bounds),
-                col_bounds=tuple(col_bounds),
-                is_borderless=True,
+    if not borderless_grids:
+        # Close-up / large-font photos (e.g. smartphone receipts with med_h ~ 45px) can have
+        # clean vertical column gutters narrower than `1.8 * median_h`. Retry with a tighter
+        # gap threshold strictly validated by near-zero-crossing vertical gutter consensus.
+        tight_gap_threshold = max(median_h * 0.75, page.width * 0.025)
+        tight_row_gap = max(median_h * 0.90, page.height * 0.025)
+        tight_segments = [_split_line_into_columns(ln, tight_gap_threshold) for ln in lines]
+        tight_runs = _collect_borderless_runs(lines, tight_segments, tight_row_gap)
+        for run in tight_runs:
+            bands = _find_consensus_column_bands(
+                [lines[li] for li in run],
+                primary_gutter_w=max(median_h * 0.70, page.width * 0.025),
+                secondary_gutter_w=max(median_h * 0.32, 12.0),
+                max_cross_ratio=0.10,
+                min_side_ratio=0.75,
             )
-        )
+            if len(bands) < 2:
+                continue
+            row_intervals = [[(t.x1, t.x2) for t in lines[li]] for li in run]
+            if _count_multi_band_rows(row_intervals, bands) / len(run) < 0.75:
+                continue
+            borderless_grids.append(_build_borderless_grid_from_run(page, lines, run, bands))
 
     return borderless_grids
 
@@ -1052,6 +1240,7 @@ def map_tokens_to_table(
     rtl: bool = False,
     track_cell_confidences: bool = False,
     filter_borderless_prose: bool = True,
+    prose_rejected_out: list[int] | None = None,
 ) -> ExtractedTable | None:
     """Populate a DetectedGrid's cells from full-page OCR tokens."""
     cell_tokens: list[list[list[OcrToken]]] = [
@@ -1148,6 +1337,11 @@ def map_tokens_to_table(
         and filter_borderless_prose
         and _is_false_positive_borderless_prose(grid, rows, page.width)
     ):
+        if prose_rejected_out is not None:
+            if prose_rejected_out:
+                prose_rejected_out[0] += 1
+            else:
+                prose_rejected_out.append(1)
         return None
 
     col_spans = compute_column_x_spans(cell_bboxes)

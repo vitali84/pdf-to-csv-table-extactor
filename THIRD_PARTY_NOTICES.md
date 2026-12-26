@@ -60,6 +60,15 @@
 
 ---
 
+## 6. Repository-Only Test Fixtures (`tests/fixtures/real_world_scans/`)
+
+Test fixtures under `tests/fixtures/real_world_scans/` are used solely for automated regression testing in the source repository and are **not** included in published PyPI wheels or source distributions. Full provenance, SHA-256 hashes, and source URLs are listed in [`tests/fixtures/real_world_scans/SOURCES.md`](./tests/fixtures/real_world_scans/SOURCES.md).
+
+- **Public Domain / CC0 1.0 Documents (11 files):** Wikimedia Commons and Internet Archive public-domain / CC0 1.0 scans and photos.
+- **CC BY-SA 3.0 Fixture (1 file):** `tests/fixtures/real_world_scans/inet_cam_swiss_receipt.jpg` is adapted (resized/compacted to 1200×1600 JPEG) from Wikimedia Commons [`File:ReceiptSwiss.jpg`](https://commons.wikimedia.org/wiki/File:ReceiptSwiss.jpg) by **Audrius Meskauskas (Audriusa)**, licensed under [Creative Commons Attribution-ShareAlike 3.0 Unported (CC BY-SA 3.0)](https://creativecommons.org/licenses/by-sa/3.0/). The adapted fixture file `inet_cam_swiss_receipt.jpg` remains licensed under CC BY-SA 3.0 (not MIT).
+
+---
+
 ## Full Text of the Apache License, Version 2.0
 
 ```text
