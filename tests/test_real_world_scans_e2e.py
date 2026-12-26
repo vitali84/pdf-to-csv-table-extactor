@@ -11,10 +11,17 @@ from PIL import Image
 
 from pdf_table_extractor import ExtractionConfig, extract_tables
 from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
+from pdf_table_extractor.languages import _is_script_model_installed
 
 TESTS_DIR = Path(__file__).resolve().parent
 REAL_SCANS_DIR = TESTS_DIR / "fixtures" / "real_world_scans"
 MANIFEST_PATH = REAL_SCANS_DIR / "manifest.json"
+
+
+def _is_expected_lang_available(expected_lang: str | None) -> bool:
+    if expected_lang in (None, "en"):
+        return True
+    return _is_script_model_installed(expected_lang)
 
 
 @pytest.fixture(scope="module")
@@ -79,7 +86,7 @@ def test_real_world_positive_scans_extract_expected_tables(
     ):
         assert res.zero_table_fallback_pages == 1
     assert len(res.groups) >= int(spec["min_tables"])
-    if "expected_lang" in spec:
+    if "expected_lang" in spec and _is_expected_lang_available(str(spec["expected_lang"])):
         assert res.detected_ocr_lang == spec["expected_lang"]
 
     max_rows = max((len(g.csv_rows()) for g in res.groups), default=0)
@@ -168,7 +175,9 @@ def test_real_world_jpeg_and_scanned_pdf_use_same_flow_parity(
     assert res_pdf.layout_pages == res_jpg.layout_pages == 1
     assert res_pdf.ocr_invoked_pages == res_jpg.ocr_invoked_pages == 1
     assert res_pdf.zero_table_fallback_pages == res_jpg.zero_table_fallback_pages == 1
-    assert res_pdf.detected_ocr_lang == res_jpg.detected_ocr_lang == spec["expected_lang"]
+    assert res_pdf.detected_ocr_lang == res_jpg.detected_ocr_lang
+    if _is_expected_lang_available(str(spec["expected_lang"])):
+        assert res_pdf.detected_ocr_lang == spec["expected_lang"]
     assert len(res_pdf.groups) >= int(spec["min_tables"])
 
     max_rows = max((len(g.csv_rows()) for g in res_pdf.groups), default=0)
