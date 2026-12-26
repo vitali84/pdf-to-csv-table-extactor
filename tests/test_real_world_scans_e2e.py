@@ -63,6 +63,9 @@ def test_real_world_positive_scans_extract_expected_tables(
     """
     entries = {str(e["file"]): e for e in _load_manifest()}
     spec = entries[fixture_name]
+    expected_lang = spec.get("expected_lang")
+    if isinstance(expected_lang, str) and not _is_expected_lang_available(expected_lang):
+        pytest.skip(f"OCR script model {expected_lang!r} not installed locally")
 
     res = extract_tables(
         REAL_SCANS_DIR / fixture_name,
@@ -86,7 +89,7 @@ def test_real_world_positive_scans_extract_expected_tables(
     ):
         assert res.zero_table_fallback_pages == 1
     assert len(res.groups) >= int(spec["min_tables"])
-    if "expected_lang" in spec and _is_expected_lang_available(str(spec["expected_lang"])):
+    if "expected_lang" in spec:
         assert res.detected_ocr_lang == spec["expected_lang"]
 
     max_rows = max((len(g.csv_rows()) for g in res.groups), default=0)
@@ -120,6 +123,9 @@ def test_real_world_negative_scans_yield_zero_tables(
     """
     entries = {str(e["file"]): e for e in _load_manifest()}
     spec = entries[fixture_name]
+    expected_lang = spec.get("expected_lang")
+    if isinstance(expected_lang, str) and not _is_expected_lang_available(expected_lang):
+        pytest.skip(f"OCR script model {expected_lang!r} not installed locally")
 
     res = extract_tables(
         REAL_SCANS_DIR / fixture_name,
@@ -156,6 +162,9 @@ def test_real_world_jpeg_and_scanned_pdf_use_same_flow_parity(
     """
     entries = {str(e["file"]): e for e in _load_manifest()}
     spec = entries[fixture_name]
+    expected_lang = spec.get("expected_lang")
+    if isinstance(expected_lang, str) and not _is_expected_lang_available(expected_lang):
+        pytest.skip(f"OCR script model {expected_lang!r} not installed locally")
 
     src_jpg = REAL_SCANS_DIR / fixture_name
     wrapped_pdf = tmp_path / f"{src_jpg.stem}_scan.pdf"
@@ -175,9 +184,7 @@ def test_real_world_jpeg_and_scanned_pdf_use_same_flow_parity(
     assert res_pdf.layout_pages == res_jpg.layout_pages == 1
     assert res_pdf.ocr_invoked_pages == res_jpg.ocr_invoked_pages == 1
     assert res_pdf.zero_table_fallback_pages == res_jpg.zero_table_fallback_pages == 1
-    assert res_pdf.detected_ocr_lang == res_jpg.detected_ocr_lang
-    if _is_expected_lang_available(str(spec["expected_lang"])):
-        assert res_pdf.detected_ocr_lang == spec["expected_lang"]
+    assert res_pdf.detected_ocr_lang == res_jpg.detected_ocr_lang == spec["expected_lang"]
     assert len(res_pdf.groups) >= int(spec["min_tables"])
 
     max_rows = max((len(g.csv_rows()) for g in res_pdf.groups), default=0)
