@@ -11,7 +11,7 @@ Digital pages read word boxes directly from the PDF text layer via `pypdfium2` w
 
 A free browser frontend built on this package runs at [tablecsv.com](https://tablecsv.com), with technical notes on the implementation at [tablecsv.com/blog](https://tablecsv.com/blog).
 
-Need a single native binary with zero Python/OpenCV runtime, 26%–55% lower peak RAM, and faster cold CLI startup? See the standalone Rust library & CLI implementation on [GitHub](https://github.com/vitali84/pdf-to-csv-table-extractor-rust), [crates.io](https://crates.io/crates/pdf-to-csv-table-extractor), and [docs.rs](https://docs.rs/pdf-to-csv-table-extractor).
+A standalone Rust library and single-binary CLI implementation (no Python or OpenCV runtime, 26%–55% lower peak RAM, faster cold CLI startup) is available on [GitHub](https://github.com/vitali84/pdf-to-csv-table-extractor-rust), [crates.io](https://crates.io/crates/pdf-to-csv-table-extractor), [docs.rs](https://docs.rs/pdf-to-csv-table-extractor), and the [Rust guide](https://vitali84.github.io/pdf-to-csv-table-extractor-rust/).
 
 ## Install
 
@@ -413,7 +413,7 @@ Run via `benchmarks/benchmark.py --text-source ocr` (single-worker stage breakdo
 | `background_checks.pdf` | 1 | 56 / 56 | 2.89 s | 1.44 s | 2.01× | 2,764 ms | 1,322 ms | 2.09× |
 | `warn_report.pdf` | 16 | 643 / 643 | 17.54 s | 9.81 s | 1.79× | 15,474 ms | 7,824 ms | 1.98× |
 
-For side-by-side CPU wall-time and peak-RSS benchmarks against the standalone Rust implementation (`pdf-to-csv-table-extractor` on [crates.io](https://crates.io/crates/pdf-to-csv-table-extractor)), see [Rust vs. Python Implementation Comparison](https://github.com/vitali84/pdf-to-csv-table-extractor-rust#4-rust-vs-python-implementation-comparison-same-hardware-cpu).
+Side-by-side CPU wall-time and peak-RSS comparisons against the standalone Rust implementation ([crates.io](https://crates.io/crates/pdf-to-csv-table-extractor)) are published in the [Rust vs. Python benchmarks](https://vitali84.github.io/pdf-to-csv-table-extractor-rust/benchmarks.html#rust-vs-python).
 
 Run locally:
 

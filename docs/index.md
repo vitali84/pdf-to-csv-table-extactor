@@ -83,6 +83,6 @@ flowchart TD
 
 A browser frontend built on this package is at [tablecsv.com](https://tablecsv.com).
 
-For a standalone single-binary Rust library & CLI with zero Python/OpenCV runtime and lower peak RAM, see [`pdf-to-csv-table-extractor` (Rust)](https://github.com/vitali84/pdf-to-csv-table-extractor-rust) on [crates.io](https://crates.io/crates/pdf-to-csv-table-extractor) and [docs.rs](https://docs.rs/pdf-to-csv-table-extractor).
+A standalone single-binary Rust library and CLI (zero Python or OpenCV runtime, lower peak RAM) is published on [GitHub](https://github.com/vitali84/pdf-to-csv-table-extractor-rust), [crates.io](https://crates.io/crates/pdf-to-csv-table-extractor), [docs.rs](https://docs.rs/pdf-to-csv-table-extractor), and the [Rust guide](https://vitali84.github.io/pdf-to-csv-table-extractor-rust/).
 
 Next: [CLI Usage](cli.md), [Python API](api.md), and [Languages & GPU](languages-gpu.md).
