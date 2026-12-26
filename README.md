@@ -11,6 +11,8 @@ Digital pages read word boxes directly from the PDF text layer via `pypdfium2` w
 
 A free browser frontend built on this package runs at [tablecsv.com](https://tablecsv.com), with technical notes on the implementation at [tablecsv.com/blog](https://tablecsv.com/blog).
 
+Need a single native binary with zero Python/OpenCV runtime, 26%–55% lower peak RAM, and faster cold CLI startup? See the standalone Rust library & CLI implementation on [GitHub](https://github.com/vitali84/pdf-to-csv-table-extractor-rust), [crates.io](https://crates.io/crates/pdf-to-csv-table-extractor), and [docs.rs](https://docs.rs/pdf-to-csv-table-extractor).
+
 ## Install
 
 Requires Python 3.11–3.14 on Linux, macOS, or Windows.
@@ -410,6 +412,8 @@ Run via `benchmarks/benchmark.py --text-source ocr` (single-worker stage breakdo
 | `twotables_1.pdf` | 1 | 5 / 5 | 1.06 s | 0.45 s | 2.35× | 958 ms | 372 ms | 2.57× |
 | `background_checks.pdf` | 1 | 56 / 56 | 2.89 s | 1.44 s | 2.01× | 2,764 ms | 1,322 ms | 2.09× |
 | `warn_report.pdf` | 16 | 643 / 643 | 17.54 s | 9.81 s | 1.79× | 15,474 ms | 7,824 ms | 1.98× |
+
+For side-by-side CPU wall-time and peak-RSS benchmarks against the standalone Rust implementation (`pdf-to-csv-table-extractor` on [crates.io](https://crates.io/crates/pdf-to-csv-table-extractor)), see [Rust vs. Python Implementation Comparison](https://github.com/vitali84/pdf-to-csv-table-extractor-rust#4-rust-vs-python-implementation-comparison-same-hardware-cpu).
 
 Run locally:
 
