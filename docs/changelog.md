@@ -2,6 +2,19 @@
 
 Full release history: [CHANGELOG.md on GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/CHANGELOG.md).
 
+## 1.1.8 — 2026-12-27
+
+- Added a low-v6 median confidence floor (`_AUTO_CAND_LOW_V6_MIN_MEDIAN = 0.55` when `>= 4` probe crops score `< 0.70`) and gated early short-circuits on `qualifies == True` in `_auto_detect_and_recognize()`, preventing sparse foreign-script hallucinations on severely degraded/upside-down pages from prematurely locking `AutoLangState` or short-circuiting later valid script candidates (`opencv_backend.py`).
+- Guarded `_extract_scanned_with_layout()` with `probe_ran_fallback` so zero-table borderless fallback is not re-run on a superseded `doc_ori` orientation after `_finish_after_probe_rotation()` already ran fallback and returned zero tables, and aligned upright `0°` processed/rotated page tracking and diagnostics when upright fallback invokes OCR (`opencv_backend.py`).
+- Added unit regression tests covering sparse-hallucination rejection, short-circuit blocking, mixed bilingual lock preservation, and post-probe zero-table fallback deduplication (`tests/test_backends.py`).
+
+## 1.1.7 — 2026-12-26
+
+- Unified scanned-PDF and standalone-image Category-4 pipelines with three-pass zero-table borderless fallback (`_find_zero_table_fallback_rois()`, `_extract_zero_table_borderless_fallback()`, and `_has_substantial_unlabeled_ink()`) for receipts, invoices, mobile app cards, and sparse-layout aged scans while keeping charts, flowcharts, and 2-column wrapped prose at zero tables (`opencv_backend.py`).
+- Added `_find_consensus_column_bands()` with descending gutter-width greedy split pruning and tight-gutter close-up photo retry in `detect_borderless_tables()` (`cv_tables.py`).
+- Added zero-PII extraction diagnostics (`ocr_invoked_pages`, `ocr_token_count`, `zero_table_fallback_pages`, `borderless_prose_rejected`, `layout_label_counts`) to `ExtractionResult`, `to_dict()`, and `build_manifest()` (`models.py`, `exporter.py`, `pipeline.py`, `opencv_backend.py`, `cv_tables.py`).
+- Added 19 real-world and mobile JPEG E2E fixtures (`tests/test_mobile_jpeg_e2e.py`, `tests/test_real_world_scans_e2e.py`) with JPEG-vs-scanned-PDF parity tests and optional `ko` script-pack skip guards.
+
 ## 1.1.6 — 2026-12-25
 
 - Added per-ROI native → OCR fallback under `text_source="auto"` when an `egret-medium`-confirmed `Table` ROI fails native extraction (including per-grid fallback inside multi-grid bordered ROIs), guarded by unexplained-ink masking and ROI height so clean digital banners, callouts, and `"Page N"` separator pages incur zero extra OCR/layout overhead (`opencv_backend.py`).

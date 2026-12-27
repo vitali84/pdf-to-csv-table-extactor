@@ -3947,3 +3947,272 @@ def test_post_probe_non_zero_empty_fallthrough_isolates_auto_lang_state_and_mani
     # Manifest parity when ocr_lang_uncertain is True.
     res.ocr_lang_uncertain = True
     assert build_manifest(res)["ocr_lang_uncertain"] is True
+
+
+def test_auto_lang_rejects_sparse_candidate_hallucination_on_degraded_crops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sparse non-Latin hallucinations on severely degraded low-v6 crops must not lock or
+    short-circuit AutoLangState, while mixed bilingual pages with <=3 low-v6 crops still lock.
+    """
+    import numpy as np
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+    from pdf_table_extractor.backends.opencv_backend import AutoLangState, OpenCVBackend
+    from pdf_table_extractor.languages import resolve_rapidocr_config
+
+    backend = OpenCVBackend()
+    acc = _cpu_acc()
+    v6_cfg = resolve_rapidocr_config("en")
+    he_cfg = resolve_rapidocr_config("he")
+    ar_cfg = resolve_rapidocr_config("ar")
+    cfg = ExtractionConfig(device="cpu", ocr_lang="auto")
+    crops10 = [np.full((32, 160, 3), 255, dtype=np.uint8) for _ in range(10)]
+
+    # 1. 10 degraded low-v6 crops where Hebrew only matches 3 noisy crops (median=0.75)
+    #    while returning empty/low-conf noise on the other 7 crops (low-v6 median ~0.36 < 0.55).
+    state = AutoLangState()
+    monkeypatch.setattr(ob, "list_installed_auto_probe_candidates", lambda **_kw: (["he"], []))
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda _crops, *_a, **_kw: (
+            ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"][: len(_crops)],
+            [0.30, 0.32, 0.34, 0.35, 0.38, 0.40, 0.42, 0.44, 0.46, 0.48][: len(_crops)],
+        ),
+    )
+    monkeypatch.setattr(
+        backend,
+        "_probe_candidate_rec",
+        lambda *_a, **_kw: (
+            0.75,
+            10,
+            he_cfg,
+            "ן ן סי לייו ן ן",
+            ["ן ן סי", "v", "", "", "לייו", "o", "", "7", "", "ן ן"],
+            [0.52, 0.71, 0.0, 0.0, 0.75, 0.35, 0.0, 0.37, 0.45, 0.75],
+            None,
+            [0, 4, 9],
+        ),
+    )
+    backend._auto_detect_and_recognize(crops10, cfg, acc, v6_cfg, None, state)
+    assert state.locked is False
+    assert state.uncertain is True
+    assert state.detected_code is None
+
+    # Clean Arabic page 2 can still probe and lock 'ar' cleanly.
+    monkeypatch.setattr(ob, "list_installed_auto_probe_candidates", lambda **_kw: (["ar"], []))
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda _crops, *_a, **_kw: (
+            ["??", "??", "??", "100", "200"][: len(_crops)],
+            [0.30, 0.32, 0.35, 0.96, 0.97][: len(_crops)],
+        ),
+    )
+    monkeypatch.setattr(
+        backend,
+        "_probe_candidate_rec",
+        lambda *_a, **_kw: (
+            0.97,
+            18,
+            ar_cfg,
+            "الإجمالي الكمية الفئة",
+            ["الإجمالي", "الكمية", "الفئة", "100", "200"],
+            [0.97, 0.98, 0.96, 0.99, 0.99],
+            None,
+            [0, 1, 2],
+        ),
+    )
+    backend._auto_detect_and_recognize(crops10[:5], cfg, acc, v6_cfg, None, state)
+    assert state.locked is True
+    assert state.uncertain is False
+    assert state.detected_code == "ar"
+
+    # 2. Mixed bilingual table (3 low-v6 Hebrew headers + 7 numeric crops) still locks 'he'.
+    mixed_state = AutoLangState()
+    monkeypatch.setattr(ob, "list_installed_auto_probe_candidates", lambda **_kw: (["he"], []))
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda _crops, *_a, **_kw: (
+            ["??", "??", "??", "100", "200", "300", "400", "500", "600", "700"][: len(_crops)],
+            [0.35, 0.40, 0.42, 0.96, 0.97, 0.98, 0.95, 0.96, 0.97, 0.98][: len(_crops)],
+        ),
+    )
+    monkeypatch.setattr(
+        backend,
+        "_probe_candidate_rec",
+        lambda *_a, **_kw: (
+            0.95,
+            11,
+            he_cfg,
+            "סהכ מחיר כמות",
+            ["סהכ", "מחיר", "כמות", "100", "200", "300", "400", "500", "600", "700"],
+            [0.95, 0.94, 0.96, 0.98, 0.98, 0.98, 0.98, 0.98, 0.98, 0.98],
+            None,
+            [0, 1, 2],
+        ),
+    )
+    backend._auto_detect_and_recognize(crops10, cfg, acc, v6_cfg, None, mixed_state)
+    assert mixed_state.locked is True
+    assert mixed_state.uncertain is False
+    assert mixed_state.detected_code == "he"
+
+    # 3. High-conf sparse hallucination on an earlier candidate ('he' with score=0.92, chars=16
+    #    on 3 lucky crops but empty on 7 low-v6 crops) must NOT short-circuit before 'ar' probes.
+    sc_state = AutoLangState()
+    probed_order: list[str] = []
+    monkeypatch.setattr(
+        ob, "list_installed_auto_probe_candidates", lambda **_kw: (["he", "ar"], [])
+    )
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda _crops, *_a, **_kw: (
+            ["??"] * len(_crops),
+            [0.35] * len(_crops),
+        ),
+    )
+
+    def _probe_sc(_crops: object, cand_code: str, *_a: object, **_kw: object) -> tuple[object, ...]:
+        probed_order.append(cand_code)
+        if cand_code == "he":
+            return (
+                0.92,
+                16,
+                he_cfg,
+                "שלום עולם בדיקה",
+                ["שלום עולם", "", "", "", "בדיקה", "", "", "", "", "שלום"],
+                [0.92, 0.0, 0.0, 0.0, 0.91, 0.0, 0.0, 0.0, 0.0, 0.93],
+                None,
+                [0, 4, 9],
+            )
+        return (
+            0.96,
+            40,
+            ar_cfg,
+            "الإجمالي الكمية الفئة",
+            ["الإجمالي"] * 10,
+            [0.96] * 10,
+            None,
+            list(range(10)),
+        )
+
+    monkeypatch.setattr(backend, "_probe_candidate_rec", _probe_sc)
+    backend._auto_detect_and_recognize(crops10, cfg, acc, v6_cfg, None, sc_state)
+    assert probed_order == ["he", "ar"]
+    assert sc_state.locked is True
+    assert sc_state.uncertain is False
+    assert sc_state.detected_code == "ar"
+
+
+def test_probe_can_fallback_zero_tables_does_not_rerun_superseded_orientation_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When moderate-confidence doc_ori (90°) triggers probe_can_fallback (180°) yielding 0 tables
+    and upright 0° also yields 0 tables, zero-table fallback must NOT re-run on the superseded 90°
+    orientation or double-count OCR diagnostics.
+    """
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
+    from pdf_table_extractor.layout import LayoutRegion, OrientationPrediction, PageLayoutResult
+    from pdf_table_extractor.models import OcrToken, PageImage
+    from pdf_table_extractor.pdf_loader import OpenedInputPages
+    from pdf_table_extractor.pipeline import extract_tables
+
+    backend = OpenCVBackend()
+    img = Image.new("RGB", (600, 800), (255, 255, 255))
+    px = img.load()
+    assert px is not None
+    for y in range(100, 320, 4):
+        for x in range(80, 520, 4):
+            px[x, y] = (20, 20, 20)
+    ocr_angles: list[int] = []
+
+    monkeypatch.setattr(
+        backend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(
+            predict=lambda *_p: OrientationPrediction(270, 90, 0.72)
+        ),
+    )
+    monkeypatch.setattr(
+        backend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda rgb, **_kw: PageLayoutResult(
+                (
+                    LayoutRegion(
+                        "code",
+                        0.85,
+                        40.0,
+                        40.0,
+                        float(rgb.shape[1] - 40),
+                        float(rgb.shape[0] - 40),
+                    ),
+                ),
+                (),
+                (),
+                (),
+            )
+        ),
+    )
+
+    def _fake_extract_regions(
+        work_page: PageImage,
+        *_args: object,
+        orientation_probe: dict[str, object] | None = None,
+        **_kwargs: object,
+    ) -> tuple[list[object], bool, int | None]:
+        if work_page.rotation_angle == 90 and orientation_probe is not None:
+            return [], True, 90
+        return [], False, None
+
+    def _fake_dispatch_ocr(
+        work_page: PageImage, *_args: object, **_kwargs: object
+    ) -> list[OcrToken]:
+        ocr_angles.append(work_page.rotation_angle)
+        backend._record_ocr_invoked()
+        backend._record_page_diag_delta("ocr_token_count", 3)
+        return [
+            OcrToken("A", 100.0, 100.0, 140.0, 120.0, 0.99),
+            OcrToken("B", 200.0, 100.0, 240.0, 120.0, 0.99),
+            OcrToken("C", 300.0, 100.0, 340.0, 120.0, 0.99),
+        ]
+
+    monkeypatch.setattr(backend, "_extract_layout_regions_and_grids", _fake_extract_regions)
+    monkeypatch.setattr(backend, "_dispatch_selective_ocr", _fake_dispatch_ocr)
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages",
+        lambda *_a, **_kw: OpenedInputPages(
+            total_pages=1,
+            selected_count=1,
+            estimated_ocr_pages=1,
+            source_path=Path("probe_zero_fb.pdf"),
+            warnings=[],
+            pages=iter([PageImage(1, 0, img, 600, 800, "image")]),
+        ),
+    )
+    res = extract_tables(
+        "probe_zero_fb.pdf",
+        ExtractionConfig(
+            device="cpu",
+            layout="auto",
+            borderless_tables=True,
+            auto_rotate=True,
+            deskew=False,
+            workers=1,
+        ),
+        backend=backend,
+    )
+    assert res.groups == []
+    assert ocr_angles == [180, 0]
+    assert res.rotated_pages == {}
+    assert res.ocr_invoked_pages == 1
+    assert res.ocr_token_count == 3
+    assert res.zero_table_fallback_pages == 1
+    assert res.layout_label_counts == {"code": 1}

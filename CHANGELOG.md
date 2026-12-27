@@ -2,6 +2,13 @@
 
 Notable changes to `pdf-to-csv-table-extractor`.
 
+## [1.1.8] - 2026-12-27
+
+### Fixed
+- **Auto-language hallucination guard on degraded / upside-down foreign-script pages (`opencv_backend.py`):** When `PP-OCRv6` struggles on `>= 4` probe crops (`< 0.70`), candidate script packs in `_auto_detect_and_recognize()` must now also achieve a median confidence `>= 0.55` (`_AUTO_CAND_LOW_V6_MIN_MEDIAN`) across *all* of those low-v6 crops (counting empty outputs as `0.0`), and both early short-circuit branches now require `qualifies == True`. Fixes an edge case where a recognizer (e.g., Hebrew) could emit empty/noise output on most low-v6 crops of an upside-down blurred foreign-script page (`~0.41` overall median) while hallucinating `>= 0.72` strokes on 2–3 lucky crops and prematurely locking `AutoLangState` before clean subsequent pages were read.
+- **Stale-orientation zero-table fallback & diagnostics guard (`opencv_backend.py`):** Tracked `probe_ran_fallback` in `_extract_scanned_with_layout()` so `_extract_zero_table_borderless_fallback()` is no longer re-run on the superseded `doc_ori` rotation after `_finish_after_probe_rotation()` already ran fallback on a probe-rotated angle and yielded zero tables — preventing mismatched table coordinates/angles and double-counted OCR diagnostics. Also updates `orig_ocr` from `orig_diag_snapshot[1]` and aligns upright `0°` processed/rotated page records when the upright fallback invokes OCR.
+- **Regression tests (`tests/test_backends.py`):** Added `test_auto_lang_rejects_sparse_candidate_hallucination_on_degraded_crops` (including short-circuit blocking and mixed bilingual preservation) and `test_probe_can_fallback_zero_tables_does_not_rerun_superseded_orientation_fallback`.
+
 ## [1.1.7] - 2026-12-26
 
 ### Fixed & Improved

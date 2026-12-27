@@ -24,7 +24,7 @@ Pass `--lang auto` (or `ExtractionConfig(ocr_lang="auto")`) when the document la
 1. The first pass runs `PP-OCRv6`, covering English, Latin languages, Chinese, and Japanese.
 2. If recognition confidence is low, it probes only the non-v6 script packs already installed locally (never downloading models during extraction).
 3. Pass `ocr_lang_hint="he"` (or `"ru"`, `"ar"`, etc.) in Python to test a likely script first and short-circuit early.
-4. On multi-page scans starting with a cover page, blank page, or numeric-only table, locking waits until the first text-bearing table page, then reuses the winner on the rest of the document.
+4. On multi-page scans starting with a cover page, blank page, numeric-only table, or severely degraded/upside-down page (where candidate packs fail to clear credible confidence across the low-v6 crops), locking waits until the first clean text-bearing table page, then reuses the winner on the rest of the document.
 
 ### Managing Layout Models & Language Packs
 

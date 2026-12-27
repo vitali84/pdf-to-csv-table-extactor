@@ -694,6 +694,7 @@ _AUTO_HE_SHORT_CIRCUIT_CHARS = 15
 _AUTO_HE_SHORT_CIRCUIT_MARGIN = 0.30
 _AUTO_WINNER_MIN_CONF = 0.72
 _AUTO_WINNER_MIN_MARGIN = 0.06
+_AUTO_CAND_LOW_V6_MIN_MEDIAN = 0.55
 _AUTO_FALLBACK_LOCK_MIN_CONF = 0.78
 _AUTO_FALLBACK_LOCK_MAX_LOW_RATIO = 0.40
 _AUTO_MAX_DEFERRED_PROBE_PAGES = 3
@@ -3216,6 +3217,9 @@ class OpenCVBackend:
         cand_probe_crops = [probe_crops[i] for i in cand_indices]
         v6_cand_scores = [v6_all_scores[i] for i in cand_indices]
         v6_cand_baseline = statistics.median(v6_cand_scores) if v6_cand_scores else 0.0
+        low_v6_indices = [
+            idx for idx, sc in enumerate(v6_cand_scores) if sc < _AUTO_LOW_CONF_THRESHOLD
+        ]
 
         best_code: str | None = None
         best_score = 0.0
@@ -3252,8 +3256,25 @@ class OpenCVBackend:
             )
             cand_baseline = _matched_v6_baseline(nat_idx)
             margin = score - cand_baseline
+            # Guard against sparse hallucinations on severely degraded / upside-down foreign-script
+            # pages where a candidate emits empty/low-conf noise on most low-v6 crops but lucky
+            # strokes on 2-3 crops push `median(native_scores)` past `_AUTO_WINNER_MIN_CONF`.
+            low_v6_cand_credible = True
+            if len(low_v6_indices) >= 4:
+                low_v6_cand_scores = [
+                    float(c_scores[idx])
+                    if c_txts[idx].strip() and math.isfinite(float(c_scores[idx]))
+                    else 0.0
+                    for idx in low_v6_indices
+                    if idx < len(c_txts) and idx < len(c_scores)
+                ]
+                if len(low_v6_cand_scores) >= 4:
+                    low_v6_cand_credible = (
+                        statistics.median(low_v6_cand_scores) >= _AUTO_CAND_LOW_V6_MIN_MEDIAN
+                    )
             qualifies = (
-                n_chars >= _AUTO_MIN_NATIVE_CHARS
+                low_v6_cand_credible
+                and n_chars >= _AUTO_MIN_NATIVE_CHARS
                 and score >= _AUTO_WINNER_MIN_CONF
                 and margin >= _AUTO_WINNER_MIN_MARGIN
             )
@@ -3269,7 +3290,8 @@ class OpenCVBackend:
                 best_scores = c_scores
                 best_loaded_rec = loaded_rec
             if (
-                score >= _AUTO_SHORT_CIRCUIT_CONF
+                qualifies
+                and score >= _AUTO_SHORT_CIRCUIT_CONF
                 and n_chars >= 6
                 and margin >= _AUTO_SHORT_CIRCUIT_MARGIN
             ):
@@ -3278,7 +3300,8 @@ class OpenCVBackend:
             # bilingual invoices; short-circuit ONLY for core `he` with strong char count & margin,
             # NEVER for `extra_cands` (preserves Telugu vs Kannada disambiguation).
             return bool(
-                is_core
+                qualifies
+                and is_core
                 and cand_code == "he"
                 and score >= _AUTO_HE_SHORT_CIRCUIT_CONF
                 and n_chars >= _AUTO_HE_SHORT_CIRCUIT_CHARS
@@ -5218,6 +5241,7 @@ class OpenCVBackend:
             effective_auto=rot_auto,
             orientation_probe=probe,
         )
+        probe_ran_fallback = False
         if rot_cw is not None:
             probe_can_fallback = (
                 rotated_initially and (work_page.rotation_angle + rot_cw) % 360 != 0
@@ -5241,6 +5265,7 @@ class OpenCVBackend:
             if probe_tables or not probe_can_fallback:
                 _commit_tentative_auto_state(effective_auto, probe_auto)
                 return probe_tables, probe_used_native
+            probe_ran_fallback = True
             tentative_auto = probe_auto
             extracted = []
         if extracted:
@@ -5284,7 +5309,12 @@ class OpenCVBackend:
                     return orig_extracted, False
 
             orig_diag_snapshot = self._snapshot_page_diagnostics()
-            if allow_ocr and config.borderless_tables and not layout_res.tables:
+            if (
+                not probe_ran_fallback
+                and allow_ocr
+                and config.borderless_tables
+                and not layout_res.tables
+            ):
                 self._restore_page_diagnostics(rot_diag_snapshot)
                 rot_fallback = self._extract_zero_table_borderless_fallback(
                     work_page,
@@ -5318,16 +5348,19 @@ class OpenCVBackend:
                     is_rtl=is_rtl,
                     effective_auto=effective_auto,
                 )
+                orig_diag_snapshot = self._snapshot_page_diagnostics()
+                orig_ocr = orig_ocr or orig_diag_snapshot[1]
                 if orig_fallback:
                     self._record_processed_page(orig_page)
                     self._record_rotated_page(orig_page)
                     return orig_fallback, False
-                orig_diag_snapshot = self._snapshot_page_diagnostics()
 
             if not orig_ocr:
                 self._restore_page_diagnostics(rot_diag_snapshot)
                 _commit_tentative_auto_state(effective_auto, tentative_auto)
             else:
+                self._record_processed_page(orig_page)
+                self._record_rotated_page(orig_page)
                 self._restore_page_diagnostics(orig_diag_snapshot)
             return extracted, False
 
