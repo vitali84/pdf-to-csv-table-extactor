@@ -1269,3 +1269,485 @@ def test_consensus_column_bands_preserves_wide_primary_gutter_over_optional_pref
     # Split must occur in the wide primary gutter (x=250..430), keeping "USD" with the price side.
     assert bands[0][1] <= 260.0
     assert bands[1][0] >= 420.0
+
+
+def test_detect_bordered_tables_preserves_dense_60plus_row_and_col_grids() -> None:
+    """High #7: Capped row_tol/col_tol and centroid clustering must preserve dense 60+ row
+    and 60+ column bordered tables instead of single-linkage collapsing to 2 rows/cols.
+    """
+    import numpy as np
+
+    from pdf_table_extractor.cv_tables import _cluster_1d_positions
+
+    # 1. Unit check on _cluster_1d_positions: periodic 7px-wide peak bands spaced 18px apart
+    #    must stay separate even with tolerance=12 (edge gap is 11px <= 12, centroid gap is 18px).
+    peaks = np.concatenate([np.arange(k * 18, k * 18 + 7) for k in range(20)])
+    clustered = _cluster_1d_positions(peaks, tolerance=12)
+    assert len(clustered) == 20
+
+    # 2. Crisp 300-DPI A4 page with a 60-row x 5-col bordered table (row_h=48px, th=2880px).
+    w, h = 2480, 3508
+    img = Image.new("RGB", (w, h), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    xs = [200 + i * 400 for i in range(6)]
+    ys = [200 + i * 48 for i in range(61)]
+    for y in ys:
+        draw.line([(xs[0], y), (xs[-1], y)], fill=(0, 0, 0), width=2)
+    for x in xs:
+        draw.line([(x, ys[0]), (x, ys[-1])], fill=(0, 0, 0), width=2)
+    page = PageImage(1, 0, img, w, h, "render")
+    grids = detect_bordered_tables(page)
+    assert len(grids) == 1
+    assert (grids[0].num_rows, grids[0].num_cols) == (60, 5)
+
+    # 3. Dense 4-row x 60-col wide bordered table (col_w=45px, tw=2700px) must not collapse cols.
+    w2, h2 = 3000, 600
+    img2 = Image.new("RGB", (w2, h2), (255, 255, 255))
+    draw2 = ImageDraw.Draw(img2)
+    xs2 = [150 + i * 45 for i in range(61)]
+    ys2 = [100 + i * 90 for i in range(5)]
+    for y in ys2:
+        draw2.line([(xs2[0], y), (xs2[-1], y)], fill=(0, 0, 0), width=2)
+    for x in xs2:
+        draw2.line([(x, ys2[0]), (x, ys2[-1])], fill=(0, 0, 0), width=2)
+    page2 = PageImage(2, 0, img2, w2, h2, "render")
+    grids2 = detect_bordered_tables(page2)
+    assert len(grids2) == 1
+    assert (grids2[0].num_rows, grids2[0].num_cols) == (4, 60)
+
+
+def test_detect_bordered_tables_sub_deskew_tilt_recovers_vlines_without_false_merges() -> None:
+    """High #8: Tall bordered tables with sub-deskew ~0.35-0.40 deg tilt must still detect all
+    vertical dividers and must not emit false horizontal merges at top/bottom rows, while
+    preserving genuine horizontal merges.
+    """
+    import numpy as np
+
+    from pdf_table_extractor.preprocess import estimate_skew_angle
+
+    # 1. Crisp 15-row x 4-col tall bordered table (1800x2000 on 2400x3000) tilted 0.35 deg.
+    w, h = 2400, 3000
+    base = Image.new("RGB", (w, h), (255, 255, 255))
+    draw = ImageDraw.Draw(base)
+    xs = [300, 750, 1200, 1650, 2100]
+    ys = [500 + round(i * (2000 / 15)) for i in range(16)]
+    for y in ys:
+        draw.line([(xs[0], y), (xs[-1], y)], fill=(0, 0, 0), width=3)
+    for x in xs:
+        draw.line([(x, ys[0]), (x, ys[-1])], fill=(0, 0, 0), width=3)
+
+    for tilt_deg in (0.35, 0.40):
+        tilted = base.rotate(tilt_deg, resample=Image.Resampling.BICUBIC, fillcolor=(255, 255, 255))
+        if tilt_deg == 0.35:
+            # Verify tilt sits below or right around deskew threshold.
+            assert abs(estimate_skew_angle(np.asarray(tilted.convert("L")))) < 0.5
+        page = PageImage(1, 0, tilted, w, h, "render")
+        grids = detect_bordered_tables(page)
+        assert len(grids) == 1
+        assert (grids[0].num_rows, grids[0].num_cols) == (15, 4)
+        assert grids[0].horizontal_merges == ()
+
+    # 2. Same tilted tall table WITH a real horizontal merge on row 0 across cols 1..3.
+    merged_base = Image.new("RGB", (w, h), (255, 255, 255))
+    draw_m = ImageDraw.Draw(merged_base)
+    for y in ys:
+        draw_m.line([(xs[0], y), (xs[-1], y)], fill=(0, 0, 0), width=3)
+    for x in (xs[0], xs[1], xs[3], xs[4]):
+        draw_m.line([(x, ys[0]), (x, ys[-1])], fill=(0, 0, 0), width=3)
+    # Missing divider between col 1 and col 2 on row 0 only.
+    draw_m.line([(xs[2], ys[1]), (xs[2], ys[-1])], fill=(0, 0, 0), width=3)
+
+    merged_tilted = merged_base.rotate(
+        0.35, resample=Image.Resampling.BICUBIC, fillcolor=(255, 255, 255)
+    )
+    merged_grids = detect_bordered_tables(PageImage(2, 0, merged_tilted, w, h, "render"))
+    assert len(merged_grids) == 1
+    assert (merged_grids[0].num_rows, merged_grids[0].num_cols) == (15, 4)
+    assert merged_grids[0].horizontal_merges == ((0, 1, 3),)
+
+
+def test_solid_block_filter_preserves_dark_zebra_tables_and_rejects_dark_photo_panels() -> None:
+    """Medium #14: Crisp dark-shaded / zebra-striped bordered tables with regular multi-row,
+    multi-column grids must be detected, while dark photo panels remain rejected.
+    """
+    # 1. Dark-navy (#1E3A5F) zebra-striped 6x4 bordered table (solid_ratio ~0.50, on_solid >0.9).
+    w, h = 1400, 1000
+    zebra = Image.new("RGB", (w, h), (255, 255, 255))
+    draw = ImageDraw.Draw(zebra)
+    xs = [100, 400, 700, 1000, 1300]
+    ys = [100 + i * 70 for i in range(7)]
+    for r in range(6):
+        if r % 2 == 0:
+            draw.rectangle([xs[0], ys[r], xs[-1], ys[r + 1]], fill=(30, 58, 95))
+    for y in ys:
+        draw.line([(xs[0], y), (xs[-1], y)], fill=(0, 0, 0), width=2)
+    for x in xs:
+        draw.line([(x, ys[0]), (x, ys[-1])], fill=(0, 0, 0), width=2)
+    for r in range(6):
+        for c in range(4):
+            fg = (255, 255, 255) if r % 2 == 0 else (0, 0, 0)
+            draw.text((xs[c] + 15, ys[r] + 20), f"Row{r}Col{c}", fill=fg)
+
+    zebra_grids = detect_bordered_tables(PageImage(1, 0, zebra, w, h, "render"))
+    assert len(zebra_grids) == 1
+    assert (zebra_grids[0].num_rows, zebra_grids[0].num_cols) == (6, 4)
+
+    # 2. All-dark inverted-theme 6x4 table with crisp light borders.
+    dark_tbl = Image.new("RGB", (w, h), (255, 255, 255))
+    draw_d = ImageDraw.Draw(dark_tbl)
+    draw_d.rectangle([xs[0], ys[0], xs[-1], ys[-1]], fill=(30, 58, 95))
+    for y in ys:
+        draw_d.line([(xs[0], y), (xs[-1], y)], fill=(230, 230, 230), width=2)
+    for x in xs:
+        draw_d.line([(x, ys[0]), (x, ys[-1])], fill=(230, 230, 230), width=2)
+    dark_grids = detect_bordered_tables(PageImage(2, 0, dark_tbl, w, h, "render"))
+    assert len(dark_grids) == 1
+    assert (dark_grids[0].num_rows, dark_grids[0].num_cols) == (6, 4)
+
+    # 3. High-contrast dark graphic panel with irregular heights & missing intersections -> [].
+    photo_panel = Image.new("RGB", (w, h), (255, 255, 255))
+    draw_p = ImageDraw.Draw(photo_panel)
+    draw_p.rectangle([200, 150, 700, 650], fill=(35, 35, 35))
+    # Irregular bright windows inside dark photo (creates incomplete joints + 4x row height skew)
+    draw_p.rectangle([210, 160, 440, 210], fill=(235, 235, 235))
+    draw_p.rectangle([460, 160, 690, 210], fill=(235, 235, 235))
+    draw_p.rectangle([210, 240, 440, 640], fill=(70, 70, 70))
+    draw_p.rectangle([460, 240, 690, 640], fill=(80, 80, 80))
+    assert detect_bordered_tables(PageImage(3, 0, photo_panel, w, h, "render")) == []
+
+
+def test_consensus_fallback_in_roi_scoped_and_3band_borderless_tables() -> None:
+    """Medium #15: build_roi_scoped_table_grid must recover columns via consensus gutters when
+    spanning rows collapse `_merge_x_bands` to 1-2 bands, and detect_borderless_tables must
+    refine 3-band collapses on 4+ column tables.
+    """
+    page = PageImage(1, 0, Image.new("RGB", (1200, 1000), "white"), 1200, 1000, "render")
+    # 4 clean columns: [100..260], [360..500], [600..740], [840..980]
+    row_h = 22
+    base_rows = [
+        (120, [("ItemA", 100, 250), ("10", 370, 460), ("5.00", 610, 720), ("50.00", 850, 960)]),
+        (165, [("ItemB", 100, 250), ("20", 370, 460), ("4.00", 610, 720), ("80.00", 850, 960)]),
+        (210, [("ItemC", 100, 250), ("15", 370, 460), ("6.00", 610, 720), ("90.00", 850, 960)]),
+        (255, [("ItemD", 100, 250), ("5", 370, 460), ("8.00", 610, 720), ("40.00", 850, 960)]),
+        (300, [("ItemE", 100, 250), ("8", 370, 460), ("3.00", 610, 720), ("24.00", 850, 960)]),
+    ]
+    base_tokens = [
+        OcrToken(txt, x1, y, x2, y + row_h, 1.0) for y, cols in base_rows for txt, x1, x2 in cols
+    ]
+
+    # 1. ROI table + 1 spanning subtotal across cols 1-3 + col 4 -> must stay 4 cols (not 2!).
+    sub_row = [
+        OcrToken("Subtotal across columns 1 to 3", 100, 345, 740, 345 + row_h, 1.0),
+        OcrToken("284.00", 850, 345, 960, 345 + row_h, 1.0),
+    ]
+    g_sub = build_roi_scoped_table_grid(base_tokens + sub_row, 80, 100, 1020, 400)
+    assert g_sub is not None
+    assert g_sub.num_cols == 4
+    assert g_sub.num_rows == 6
+
+    # 2. ROI table + BOTH spanning header across cols 2-4 AND spanning subtotal across cols 1-3
+    #    (pure-union collapses to 1 band) -> must still recover all 4 cols (not None!).
+    hdr_row = [
+        OcrToken("Code", 100, 75, 250, 75 + row_h, 1.0),
+        OcrToken("Quantity / Unit Price / Extended Total", 370, 75, 960, 75 + row_h, 1.0),
+    ]
+    g_both = build_roi_scoped_table_grid(hdr_row + base_tokens + sub_row, 80, 60, 1020, 400)
+    assert g_both is not None
+    assert g_both.num_cols == 4
+    assert g_both.num_rows == 7
+
+    # 3. detect_borderless_tables: 4-col table where 1 spanning row bridges ONLY cols 1-2
+    #    (pure-union merges into 3 bands: [col0+col1], [col2], [col3]) -> recovers all 4 cols!
+    bridge_12 = [
+        OcrToken("Combined Label & Qty", 100, 345, 460, 345 + row_h, 1.0),
+        OcrToken("0.00", 610, 345, 720, 345 + row_h, 1.0),
+        OcrToken("284.00", 850, 345, 960, 345 + row_h, 1.0),
+    ]
+    bl_grids = detect_borderless_tables(page, base_tokens + bridge_12, [])
+    assert len(bl_grids) == 1
+    assert bl_grids[0].num_cols == 4
+    assert bl_grids[0].num_rows == 6
+
+
+def test_borderless_prose_filter_full_width_invoice_and_exemption_boundaries() -> None:
+    """Medium #16 & M25: Full-width (w_norm >= 0.60) 2-3 col and 4-col financial/invoice tables
+    with a non-margin numeric/currency column (>= 8% width, >= 3 cells, >= 65% numeric/currency)
+    are preserved, while narrow line-number margins and prose newsletters/sidebars stay rejected.
+    """
+    from pdf_table_extractor.cv_tables import _is_false_positive_borderless_prose
+
+    page_w, page_h = 1000, 1200
+    page = PageImage(1, 0, Image.new("RGB", (page_w, page_h), "white"), page_w, page_h, "render")
+
+    # 1. Full-width (w_norm = 0.75 >= 0.60) 3-col financial invoice with lowercase descriptions.
+    wide_inv3_grid = DetectedGrid(
+        x1=100,
+        y1=100,
+        x2=850,
+        y2=350,
+        row_bounds=(100, 150, 200, 250, 300, 350),
+        col_bounds=(100, 560, 680, 850),
+        is_borderless=True,
+    )
+    wide_inv3_rows = [
+        ["Description", "Qty", "Amount"],
+        ["monthly cloud hosting and storage service", "2", "$120.00"],
+        ["annual domain renewal and dns routing", "1", "$45.50"],
+        ["priority enterprise support tier addon", "3", "$310.00"],
+        ["dedicated backup snapshot retention fee", "4", "$89.99"],
+    ]
+    assert _is_false_positive_borderless_prose(wide_inv3_grid, wide_inv3_rows, page_w) is False
+
+    # End-to-end through map_tokens_to_table as well.
+    toks_inv3: list[OcrToken] = []
+    for r, row in enumerate(wide_inv3_rows):
+        y1 = float(wide_inv3_grid.row_bounds[r] + 10)
+        for c, txt in enumerate(row):
+            toks_inv3.append(
+                OcrToken(
+                    txt,
+                    float(wide_inv3_grid.col_bounds[c] + 10),
+                    y1,
+                    float(wide_inv3_grid.col_bounds[c + 1] - 10),
+                    y1 + 18.0,
+                    0.99,
+                )
+            )
+    tbl3 = map_tokens_to_table(
+        wide_inv3_grid, toks_inv3, page, table_index=1, backend_name="opencv"
+    )
+    assert tbl3 is not None
+    assert tbl3.rows == wide_inv3_rows
+
+    # 2. Full-width (w_norm = 0.75) 2-col borderless invoice table -> EXEMPTED.
+    wide_inv2_grid = DetectedGrid(
+        x1=100,
+        y1=100,
+        x2=850,
+        y2=300,
+        row_bounds=(100, 150, 200, 250, 300),
+        col_bounds=(100, 680, 850),
+        is_borderless=True,
+    )
+    wide_inv2_rows = [
+        ["monthly cloud hosting and storage service", "$120.00"],
+        ["annual domain renewal and dns routing", "$45.50"],
+        ["priority enterprise support tier addon", "$310.00"],
+        ["dedicated backup snapshot retention fee", "$89.99"],
+    ]
+    assert _is_false_positive_borderless_prose(wide_inv2_grid, wide_inv2_rows, page_w) is False
+
+    # 3. Full-width 4-col financial table where other cols have median len > 12 (fails Exemption 1)
+    #    still preserved via numeric/currency column Exemption 2.
+    wide_inv4_grid = DetectedGrid(
+        x1=100,
+        y1=100,
+        x2=900,
+        y2=300,
+        row_bounds=(100, 150, 200, 250, 300),
+        col_bounds=(100, 420, 580, 740, 900),
+        is_borderless=True,
+    )
+    wide_inv4_rows = [
+        [
+            "monthly cloud hosting and storage service",
+            "ACCT-2026-0001",
+            "12,345.67 USD",
+            "$12,345.67",
+        ],
+        ["annual domain renewal and dns routing", "ACCT-2026-0002", "1,250.00 USD", "$1,250.00"],
+        ["priority enterprise support tier addon", "ACCT-2026-0003", "3,450.25 USD", "$3,450.25"],
+        ["dedicated backup snapshot retention fee", "ACCT-2026-0004", "890.50 USD", "$890.50"],
+    ]
+    assert _is_false_positive_borderless_prose(wide_inv4_grid, wide_inv4_rows, page_w) is False
+
+    # 4. Wide 2-col prose with a narrow line-number margin (col_w_frac = 0.05 < 0.08) -> REJECTED.
+    margin_grid = DetectedGrid(
+        x1=100,
+        y1=100,
+        x2=900,
+        y2=300,
+        row_bounds=(100, 150, 200, 250, 300),
+        col_bounds=(100, 140, 900),  # col 0 width = 40 / 800 = 0.05 < 0.08
+        is_borderless=True,
+    )
+    margin_rows = [
+        ["1", "the quarterly report discusses how volatility affected"],
+        ["2", "operating margins across several industrial sectors"],
+        ["3", "during the second half of the fiscal year while"],
+        ["4", "management expects steady growth across all regions"],
+    ]
+    assert _is_false_positive_borderless_prose(margin_grid, margin_rows, page_w) is True
+
+    # 5. Wide 3-col prose newsletter + text/numbered headline sidebar -> REJECTED.
+    wide_news_grid = DetectedGrid(
+        x1=100,
+        y1=100,
+        x2=850,
+        y2=350,
+        row_bounds=(100, 150, 200, 250, 300, 350),
+        col_bounds=(100, 420, 620, 850),
+        is_borderless=True,
+    )
+    wide_news_rows = [
+        ["The quarterly report discusses how", "Editorial Notes", "SPOTLIGHT"],
+        ["market volatility affected regional", "written by staff", "3 New Resource"],
+        ["operating margins across several", "for spring issue", "Enhances Tools"],
+        ["industrial sectors during the", "published online", "4 NIAAA Expands"],
+        ["second half of the fiscal year.", "archived copies", "Factsheet News"],
+    ]
+    assert _is_false_positive_borderless_prose(wide_news_grid, wide_news_rows, page_w) is True
+
+    # 6. Narrow (< 0.60) invoice block with numeric col -> EXEMPTED; narrow non-numeric -> REJECTED.
+    narrow_grid = DetectedGrid(
+        x1=420,
+        y1=100,
+        x2=910,
+        y2=300,
+        row_bounds=(100, 150, 200, 250, 300),
+        col_bounds=(420, 740, 910),
+        is_borderless=True,
+    )
+    assert (
+        _is_false_positive_borderless_prose(
+            narrow_grid,
+            [
+                ["netto rabatt abzug", "3393.40"],
+                ["warenumsatz steuer", "136.--"],
+                ["spesen verpackung", "45.--"],
+                ["restbetrag netto", "3074.40"],
+            ],
+            page_w,
+        )
+        is False
+    )
+    assert (
+        _is_false_positive_borderless_prose(
+            narrow_grid,
+            [
+                ["supports the work", "Spotlight"],
+                ["development and", "Newsletter"],
+                ["commercialization of", "Highlights"],
+                ["research programs", "Resources"],
+            ],
+            page_w,
+        )
+        is True
+    )
+
+
+def test_join_cell_tokens_preserves_embedded_ltr_phrases_in_rtl_lines() -> None:
+    """Medium #17: RTL lines must reverse run order and RTL tokens while keeping embedded
+    multi-token LTR/numeric phrases left-to-right.
+    """
+    from pdf_table_extractor.cv_tables import _join_cell_tokens
+
+    def _line(words: list[str]) -> list[OcrToken]:
+        # Place tokens left-to-right in visual x order on a single line.
+        return [
+            OcrToken(w, 10.0 + i * 80.0, 10.0, 70.0 + i * 80.0, 30.0, 0.99)
+            for i, w in enumerate(words)
+        ]
+
+    # Visual L->R ["New", "York", "إلى", "رحلة"] -> logical "رحلة إلى New York".
+    ar_ny = _line(["New", "York", "إلى", "رحلة"])
+    assert _join_cell_tokens(ar_ny, rtl=False) == "رحلة إلى New York"
+    assert _join_cell_tokens(ar_ny, rtl=True) == "رحلة إلى New York"
+
+    # Visual L->R ["ACME", "Global", "Corp", "شركة"] (rtl=True) -> "شركة ACME Global Corp".
+    ar_acme = _line(["ACME", "Global", "Corp", "شركة"])
+    assert _join_cell_tokens(ar_acme, rtl=True) == "شركة ACME Global Corp"
+
+    # Numeric + currency run inside RTL line.
+    ar_amt = _line(["100", "USD", "المبلغ"])
+    assert _join_cell_tokens(ar_amt, rtl=True) == "المبلغ 100 USD"
+
+    # Embedded LTR phrase surrounded by RTL on both sides.
+    ar_mid = _line(["غدا", "New", "York", "إلى", "رحلة"])
+    assert _join_cell_tokens(ar_mid, rtl=True) == "رحلة إلى New York غدا"
+
+    # Neutral punctuation inside LTR phrase vs between RTL and LTR runs.
+    ar_hyphen = _line(["New", "-", "York", "إلى", "رحلة"])
+    assert _join_cell_tokens(ar_hyphen, rtl=True) == "رحلة إلى New - York"
+    ar_colon = _line(["New", "York", ":", "رحلة"])
+    assert _join_cell_tokens(ar_colon, rtl=True) == "رحلة : New York"
+    ar_dollar = _line(["$", "100", "المبلغ"])
+    assert _join_cell_tokens(ar_dollar, rtl=True) == "المبلغ $ 100"
+
+    # Pure RTL line still reverses completely; pure LTR stays LTR even when rtl=True.
+    assert _join_cell_tokens(_line(["الثاني", "الأول"]), rtl=True) == "الأول الثاني"
+    assert _join_cell_tokens(_line(["ACME", "Global", "Corp"]), rtl=True) == "ACME Global Corp"
+
+
+def test_detect_bordered_tables_keeps_nested_tables_inside_coarse_outer_frames() -> None:
+    """Medium #18: Coarse 1-row/2-col or single-cell outer border frames must not suppress
+    genuine finer nested bordered tables inside them, while a real table still suppresses
+    a tiny inner boxed cell.
+    """
+    # 1. 1400x1400 1-row x 2-col outer form border enclosing an 8-row x 4-col bordered table.
+    w, h = 1500, 1500
+    img = Image.new("RGB", (w, h), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    # Outer 1x2 frame at (50, 50) .. (1450, 1450) with center vertical split at x=750
+    draw.rectangle([50, 50, 1450, 1450], outline=(0, 0, 0), width=3)
+    draw.line([(750, 50), (750, 1450)], fill=(0, 0, 0), width=3)
+    # Inner 8x4 bordered table inside right panel: x=[780..1420], y=[200..1000]
+    ixs = [780, 940, 1100, 1260, 1420]
+    iys = [200 + i * 100 for i in range(9)]
+    for y in iys:
+        draw.line([(ixs[0], y), (ixs[-1], y)], fill=(0, 0, 0), width=2)
+    for x in ixs:
+        draw.line([(x, iys[0]), (x, iys[-1])], fill=(0, 0, 0), width=2)
+
+    grids = detect_bordered_tables(PageImage(1, 0, img, w, h, "render"))
+    assert len(grids) == 1
+    assert (grids[0].num_rows, grids[0].num_cols) == (8, 4)
+    assert grids[0].x1 >= 770
+
+    # 2. 1x2 outer frame enclosing TWO inner bordered tables (one per panel) -> both kept!
+    lxs = [80, 280, 480, 680]
+    lys = [300 + i * 90 for i in range(6)]
+    for y in lys:
+        draw.line([(lxs[0], y), (lxs[-1], y)], fill=(0, 0, 0), width=2)
+    for x in lxs:
+        draw.line([(x, lys[0]), (x, lys[-1])], fill=(0, 0, 0), width=2)
+
+    grids_two = detect_bordered_tables(PageImage(2, 0, img, w, h, "render"))
+    assert len(grids_two) == 2
+    assert sorted((g.num_rows, g.num_cols) for g in grids_two) == [(5, 3), (8, 4)]
+
+    # 3. Coarse 2x2 outer form frame enclosing a finer 6x4 table cleanly inside one cell.
+    img_2x2 = Image.new("RGB", (w, h), (255, 255, 255))
+    d2 = ImageDraw.Draw(img_2x2)
+    d2.rectangle([50, 50, 1450, 1450], outline=(0, 0, 0), width=3)
+    d2.line([(750, 50), (750, 1450)], fill=(0, 0, 0), width=3)
+    d2.line([(50, 750), (1450, 750)], fill=(0, 0, 0), width=3)
+    nxs = [780, 940, 1100, 1260, 1420]
+    nys = [800 + i * 90 for i in range(7)]
+    for y in nys:
+        d2.line([(nxs[0], y), (nxs[-1], y)], fill=(0, 0, 0), width=2)
+    for x in nxs:
+        d2.line([(x, nys[0]), (x, nys[-1])], fill=(0, 0, 0), width=2)
+    grids_2x2 = detect_bordered_tables(PageImage(3, 0, img_2x2, w, h, "render"))
+    assert len(grids_2x2) == 1
+    assert (grids_2x2[0].num_rows, grids_2x2[0].num_cols) == (6, 4)
+
+    # 4. Guardrail: genuine 6x4 table enclosing a tiny 2x2 boxed cell still keeps only the 6x4.
+    img_guard = Image.new("RGB", (1200, 1000), (255, 255, 255))
+    dg = ImageDraw.Draw(img_guard)
+    gxs = [100, 350, 600, 850, 1100]
+    gys = [100 + i * 130 for i in range(7)]
+    for y in gys:
+        dg.line([(gxs[0], y), (gxs[-1], y)], fill=(0, 0, 0), width=3)
+    for x in gxs:
+        dg.line([(x, gys[0]), (x, gys[-1])], fill=(0, 0, 0), width=3)
+    # Tiny 2x2 sub-box inside cell (1, 1)
+    sxs = [380, 470, 560]
+    sys_ = [250, 295, 340]
+    for y in sys_:
+        dg.line([(sxs[0], y), (sxs[-1], y)], fill=(0, 0, 0), width=2)
+    for x in sxs:
+        dg.line([(x, sys_[0]), (x, sys_[-1])], fill=(0, 0, 0), width=2)
+    grids_guard = detect_bordered_tables(PageImage(4, 0, img_guard, 1200, 1000, "render"))
+    assert len(grids_guard) == 1
+    assert (grids_guard[0].num_rows, grids_guard[0].num_cols) == (6, 4)

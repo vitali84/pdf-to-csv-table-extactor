@@ -25,6 +25,7 @@ _KERNEL_SOLID_BLOCK = np.ones((15, 15), dtype=np.uint8)
 _KERNEL_H_CLOSE = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 1))
 _KERNEL_V_CLOSE = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 9))
 _KERNEL_H_PROJ_BAND = np.ones((5, 1), dtype=np.uint8)
+_KERNEL_V_PROJ_BAND = np.ones((1, 5), dtype=np.uint8)
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,17 +52,36 @@ class DetectedGrid:
 
 
 def _cluster_1d_positions(indices: np.ndarray, tolerance: int) -> list[int]:
-    """Merge runs of adjacent pixel indices into centered line coordinates."""
+    """Merge runs of adjacent pixel indices into centered line coordinates.
+
+    Groups contiguous peak pixel runs into run centroids first, then merges run centroids
+    within `tolerance` of the active cluster's mean position so edge-to-edge single-linkage
+    chaining cannot collapse dense multi-row or multi-column tables.
+    """
     if len(indices) == 0:
         return []
-    clusters: list[list[int]] = [[int(indices[0])]]
+    runs: list[list[int]] = [[int(indices[0])]]
     for val in indices[1:]:
         iv = int(val)
-        if iv - clusters[-1][-1] <= tolerance:
-            clusters[-1].append(iv)
+        if iv - runs[-1][-1] <= 2:
+            runs[-1].append(iv)
         else:
-            clusters.append([iv])
-    return [round(sum(c) / len(c)) for c in clusters]
+            runs.append([iv])
+    merged: list[list[int]] = [runs[0]]
+    cluster_sum = sum(runs[0])
+    cluster_len = len(runs[0])
+    for run in runs[1:]:
+        run_center = sum(run) / len(run)
+        cluster_center = cluster_sum / cluster_len
+        if run_center - cluster_center <= tolerance:
+            merged[-1].extend(run)
+            cluster_sum += sum(run)
+            cluster_len += len(run)
+        else:
+            merged.append(run)
+            cluster_sum = sum(run)
+            cluster_len = len(run)
+    return [round(sum(c) / len(c)) for c in merged]
 
 
 def _ensure_bounds(lines: list[int], start: int, end: int, tolerance: int) -> list[int]:
@@ -151,6 +171,10 @@ def _detect_horizontal_merges(
         return ()
 
     roi_h, roi_w = v_roi.shape[:2]
+    # Scale horizontal probe half-width moderately with ROI height so slightly tilted
+    # (~0.35-0.40 deg) tall vertical dividers remain inside the strip at top/bottom rows,
+    # while bounding by adjacent column widths so narrow columns never bleed into neighbors.
+    base_half_w = min(10, max(4, int(roi_h * 0.004)))
     for r in range(num_rows):
         y1, y2 = y_rel[r], y_rel[r + 1]
         row_h = y2 - y1
@@ -166,8 +190,10 @@ def _detect_horizontal_merges(
         c_start = 0
         for c in range(1, num_cols):
             x_div = x_rel[c]
-            sx1 = max(0, x_div - 4)
-            sx2 = min(roi_w, x_div + 5)
+            adj_min_w = min(x_div - x_rel[c - 1], x_rel[c + 1] - x_div)
+            half_w = min(base_half_w, max(1, adj_min_w // 3))
+            sx1 = max(0, x_div - half_w)
+            sx2 = min(roi_w, x_div + half_w + 1)
             strip = v_roi[sy1:sy2, sx1:sx2]
             # Count how many y-rows in this strip have a vertical border pixel.
             rows_with_v = int(np.count_nonzero(np.any(strip > 0, axis=1)))
@@ -180,6 +206,55 @@ def _detect_horizontal_merges(
             merges.append((r, c_start, num_cols))
 
     return tuple(merges)
+
+
+def _is_regular_shaded_table_grid(
+    joints_roi: np.ndarray,
+    solid_roi: np.ndarray,
+    solid_ratio: float,
+    y_rel: list[int],
+    x_rel: list[int],
+) -> bool:
+    """Return True when a high-solid-fill ROI is a genuine regular shaded/zebra bordered table."""
+    num_rows = len(y_rel) - 1
+    num_cols = len(x_rel) - 1
+    if num_rows < 3 or num_cols < 2:
+        return False
+
+    th, tw = joints_roi.shape[:2]
+    row_hs = [y_rel[i + 1] - y_rel[i] for i in range(num_rows)]
+    min_rh = min(row_hs)
+    max_rh = max(row_hs)
+    if min_rh < 16 or (float(max_rh) / float(min_rh)) > 2.75:
+        return False
+
+    expected_joints = (num_rows + 1) * (num_cols + 1)
+    grid_hits = 0
+    for y in y_rel:
+        y0 = max(0, y - 6)
+        y1 = min(th, y + 7)
+        for x in x_rel:
+            x0 = max(0, x - 6)
+            x1 = min(tw, x + 7)
+            if np.any(joints_roi[y0:y1, x0:x1] > 0):
+                grid_hits += 1
+    joint_completeness = float(grid_hits) / float(expected_joints)
+    if joint_completeness < 0.85:
+        return False
+
+    if solid_ratio < 0.80:
+        # Zebra-striped or dark header/subtotal table: confirm at least one light/unshaded row.
+        for r in range(num_rows):
+            iy1 = min(y_rel[r + 1], y_rel[r] + 4)
+            iy2 = max(y_rel[r], y_rel[r + 1] - 4)
+            if iy2 > iy1:
+                row_solid = float(np.count_nonzero(solid_roi[iy1:iy2, :])) / float((iy2 - iy1) * tw)
+                if row_solid <= 0.20:
+                    return True
+        return False
+
+    # Fully dark-themed bordered table (light rules on dark cells): require stronger grid proof.
+    return num_rows >= 4 and num_cols >= 3 and joint_completeness >= 0.90
 
 
 def _extract_grid_in_roi(
@@ -207,8 +282,41 @@ def _extract_grid_in_roi(
     h_roi = cv2.bitwise_and(h_mask[ty : ty + th, tx : tx + tw], comp_roi)
     v_roi = cv2.bitwise_and(v_mask[ty : ty + th, tx : tx + tw], comp_roi)
 
+    # Projection coverage >= 35% detects dividers even when tables include merged cells.
+    # Symmetric +/-2px projection bands keep slightly skewed (~0.35-0.40 deg) horizontal and
+    # vertical rules cleanly above the 35% threshold without shifting rule centroids.
+    h_proj_mask = cv2.dilate(h_roi, _KERNEL_H_PROJ_BAND, iterations=1)
+    v_proj_mask = cv2.dilate(v_roi, _KERNEL_V_PROJ_BAND, iterations=1)
+    row_proj = np.count_nonzero(h_proj_mask, axis=1)
+    col_proj = np.count_nonzero(v_proj_mask, axis=0)
+
+    row_peaks = np.where(row_proj >= max(20, int(tw * 0.35)))[0]
+    col_peaks = np.where(col_proj >= max(16, int(th * 0.35)))[0]
+
+    # Cap clustering tolerance to physical rule-thickness bounds so dense 60+ row/col tables
+    # never collapse into merged super-rows or super-columns. Allow a slightly wider outer-edge
+    # tolerance proportional to the orthogonal span so slightly tilted (~0.40 deg) outer borders
+    # do not spawn phantom ~10px edge slivers via `_ensure_bounds`.
+    row_tol = min(12, max(6, int(th * 0.005)))
+    col_tol = min(12, max(6, int(tw * 0.005)))
+    row_edge_tol = max(row_tol, min(18, int(tw * 0.006) + 4))
+    col_edge_tol = max(col_tol, min(18, int(th * 0.006) + 4))
+
+    y_rel = _ensure_bounds(_cluster_1d_positions(row_peaks, row_tol), 0, th - 1, row_edge_tol)
+    x_rel = _ensure_bounds(_cluster_1d_positions(col_peaks, col_tol), 0, tw - 1, col_edge_tol)
+
+    # Filter out razor-thin spurious edge cells (< 10 px) relative to the last kept divider.
+    y_rel = _filter_close_coords(y_rel, min_gap=10)
+    x_rel = _filter_close_coords(x_rel, min_gap=10)
+
+    num_rows = len(y_rel) - 1
+    num_cols = len(x_rel) - 1
+    if num_rows < 1 or num_cols < 2:
+        return None
+
     # Reject high-contrast embedded photographs / graphics whose "grid lines" are merely
-    # adaptive edges wrapping thick solid dark blocks (e.g. equipment frames or dark panels).
+    # adaptive edges wrapping thick solid dark blocks, while preserving crisp dark-shaded
+    # or zebra-striped bordered tables with regular multi-row/multi-column grid structure.
     if solid_mask is not None and tw >= 120 and th >= 100:
         solid_roi = solid_mask[ty : ty + th, tx : tx + tw]
         solid_ratio = float(np.count_nonzero(solid_roi)) / float(tw * th)
@@ -220,33 +328,10 @@ def _extract_grid_in_roi(
                 on_solid = float(np.count_nonzero(cv2.bitwise_and(line_union, solid_dil))) / float(
                     line_px
                 )
-                if on_solid >= 0.70:
+                if on_solid >= 0.70 and not _is_regular_shaded_table_grid(
+                    joints_roi, solid_roi, solid_ratio, y_rel, x_rel
+                ):
                     return None
-
-    # Projection coverage >= 35% detects dividers even when tables include merged cells.
-    # A symmetric +/-2px vertical band keeps slightly skewed (~0.4 deg) full-width horizontal
-    # rules cleanly above the 35% scanline threshold without shifting rule centroids.
-    h_proj_mask = cv2.dilate(h_roi, _KERNEL_H_PROJ_BAND, iterations=1)
-    row_proj = np.count_nonzero(h_proj_mask, axis=1)
-    col_proj = np.count_nonzero(v_roi, axis=0)
-
-    row_peaks = np.where(row_proj >= max(20, int(tw * 0.35)))[0]
-    col_peaks = np.where(col_proj >= max(16, int(th * 0.35)))[0]
-
-    row_tol = max(6, int(th * 0.015))
-    col_tol = max(6, int(tw * 0.015))
-
-    y_rel = _ensure_bounds(_cluster_1d_positions(row_peaks, row_tol), 0, th - 1, row_tol)
-    x_rel = _ensure_bounds(_cluster_1d_positions(col_peaks, col_tol), 0, tw - 1, col_tol)
-
-    # Filter out razor-thin spurious edge cells (< 10 px) relative to the last kept divider.
-    y_rel = _filter_close_coords(y_rel, min_gap=10)
-    x_rel = _filter_close_coords(x_rel, min_gap=10)
-
-    num_rows = len(y_rel) - 1
-    num_cols = len(x_rel) - 1
-    if num_rows < 1 or num_cols < 2:
-        return None
 
     # Reject dense graph-paper / engineering plot grids whose cells are far too small for text.
     page_h, page_w = h_mask.shape[:2]
@@ -338,24 +423,63 @@ def detect_bordered_tables(
         if grid is not None:
             grids.append(grid)
 
-    # Remove grids completely contained inside another already-detected grid.
-    filtered: list[DetectedGrid] = []
-    for cand in sorted(grids, key=lambda g: (g.x2 - g.x1) * (g.y2 - g.y1), reverse=True):
-        contained = False
-        for existing in filtered:
-            if (
-                cand.x1 >= existing.x1 - 5
-                and cand.y1 >= existing.y1 - 5
-                and cand.x2 <= existing.x2 + 5
-                and cand.y2 <= existing.y2 + 5
-            ):
-                contained = True
+    # Drop coarse outer border frames (e.g. 1-row page/form borders or single-cell containers)
+    # that enclose genuine finer nested bordered tables, then deduplicate remaining contained grids.
+    superseded_outer: set[int] = set()
+    for i, outer in enumerate(grids):
+        outer_area = (outer.x2 - outer.x1) * (outer.y2 - outer.y1)
+        for j, inner in enumerate(grids):
+            if i == j:
+                continue
+            inner_area = (inner.x2 - inner.x1) * (inner.y2 - inner.y1)
+            if inner_area >= outer_area:
+                continue
+            if _grid_contains(outer, inner) and _is_coarse_outer_frame(outer, inner):
+                superseded_outer.add(i)
                 break
-        if not contained:
-            filtered.append(cand)
+
+    remaining_grids = [g for idx, g in enumerate(grids) if idx not in superseded_outer]
+    filtered: list[DetectedGrid] = []
+    for cand in sorted(remaining_grids, key=lambda g: (g.x2 - g.x1) * (g.y2 - g.y1), reverse=True):
+        if any(_grid_contains(existing, cand) for existing in filtered):
+            continue
+        filtered.append(cand)
 
     filtered.sort(key=lambda g: (g.y1, g.x1))
     return filtered
+
+
+def _grid_contains(outer: DetectedGrid, inner: DetectedGrid, margin: int = 5) -> bool:
+    """Return True when `inner` lies completely inside `outer` within `margin` pixels."""
+    return (
+        inner.x1 >= outer.x1 - margin
+        and inner.y1 >= outer.y1 - margin
+        and inner.x2 <= outer.x2 + margin
+        and inner.y2 <= outer.y2 + margin
+    )
+
+
+def _grid_inside_single_cell(outer: DetectedGrid, inner: DetectedGrid, margin: int = 5) -> bool:
+    """Return True when `inner` sits cleanly inside a single cell of `outer`."""
+    for r in range(outer.num_rows):
+        ry1, ry2 = outer.row_bounds[r], outer.row_bounds[r + 1]
+        if inner.y1 >= ry1 - margin and inner.y2 <= ry2 + margin:
+            for c in range(outer.num_cols):
+                cx1, cx2 = outer.col_bounds[c], outer.col_bounds[c + 1]
+                if inner.x1 >= cx1 - margin and inner.x2 <= cx2 + margin:
+                    return True
+    return False
+
+
+def _is_coarse_outer_frame(outer: DetectedGrid, inner: DetectedGrid) -> bool:
+    """Return True when `outer` is a coarse border frame enclosing a genuine nested table."""
+    if inner.num_rows < 2:
+        return False
+    outer_cells = outer.num_rows * outer.num_cols
+    inner_cells = inner.num_rows * inner.num_cols
+    if outer.num_rows == 1 and inner_cells > outer_cells:
+        return True
+    return _grid_inside_single_cell(outer, inner) and inner_cells >= max(6, outer_cells * 2)
 
 
 def _token_inside_grid(token: OcrToken, grid: DetectedGrid, margin: float = 4.0) -> bool:
@@ -688,11 +812,11 @@ def detect_borderless_tables(
         used_consensus = False
 
         # When `_merge_x_bands` collapses to 1 band (spanning row bridged all columns) or merges
-        # multiple sub-columns into an overly wide band (e.g. summary row bridging Col 1–2 on a
-        # 4-column receipt while Col 4 stayed separate), check token-level vertical gutters.
+        # multiple sub-columns into an overly wide band (e.g. summary row bridging adjacent cols
+        # while outer cols stayed separate), check token-level vertical gutters.
         run_span = max(1.0, max(s[1] for s in all_segs) - min(s[0] for s in all_segs))
-        has_wide_band = any((bx2 - bx1) >= 0.45 * run_span for bx1, bx2 in bands)
-        if len(bands) < 2 or (len(bands) <= 2 and has_wide_band and len(run) >= 5):
+        has_wide_band = any((bx2 - bx1) >= 0.35 * run_span for bx1, bx2 in bands)
+        if len(bands) < 2 or (has_wide_band and len(run) >= 5):
             consensus_bands = _find_consensus_column_bands(
                 [lines[li] for li in run],
                 primary_gutter_w=max(median_h * 0.70, page.width * 0.03),
@@ -766,22 +890,49 @@ def build_roi_scoped_table_grid(
 
     def _find_bands(
         gap_mult: float, width_ratio: float, merge_mult: float
-    ) -> list[tuple[float, float]]:
+    ) -> tuple[list[tuple[float, float]], list[list[OcrToken]], list[tuple[float, float]]]:
         gap_thr = max(med_h * gap_mult, roi_w * width_ratio)
+        multi_lines: list[list[OcrToken]] = []
         multi_segs: list[tuple[float, float]] = []
         for ln in lines:
             segs = _split_line_into_columns(ln, gap_thr)
             if len(segs) >= 2:
+                multi_lines.append(ln)
                 multi_segs.extend(segs)
         if not multi_segs:
-            return []
-        return _merge_x_bands(multi_segs, med_h * merge_mult)
+            return [], [], []
+        return _merge_x_bands(multi_segs, med_h * merge_mult), multi_lines, multi_segs
 
-    bands = _find_bands(1.6, 0.03, 0.4)
+    used_tight = False
+    bands, multi_lines, multi_segs = _find_bands(1.6, 0.03, 0.4)
     if len(bands) < 2 and tight_native_gaps:
         # PDFium `loose=True` font-metric boxes are ~1.6-2.1x taller than tight ink boxes; retry
         # with an EM-height-compensated gap threshold so compact digital tables don't collapse.
-        bands = _find_bands(0.95, 0.025, 0.25)
+        tight_bands, tight_lines, tight_segs = _find_bands(0.95, 0.025, 0.25)
+        if len(tight_bands) >= 2 or len(tight_lines) > len(multi_lines):
+            bands, multi_lines, multi_segs = tight_bands, tight_lines, tight_segs
+            used_tight = True
+
+    if len(multi_lines) >= 3:
+        span = max(1.0, max(s[1] for s in multi_segs) - min(s[0] for s in multi_segs))
+        has_wide_band = any((bx2 - bx1) >= 0.35 * span for bx1, bx2 in bands)
+        if len(bands) < 2 or (has_wide_band and len(multi_lines) >= 4):
+            primary_gw = (
+                max(med_h * 0.50, roi_w * 0.025) if used_tight else max(med_h * 0.70, roi_w * 0.03)
+            )
+            secondary_gw = (
+                max(med_h * 0.30, roi_w * 0.015) if used_tight else max(med_h * 0.45, roi_w * 0.02)
+            )
+            consensus_bands = _find_consensus_column_bands(
+                multi_lines,
+                primary_gutter_w=primary_gw,
+                secondary_gutter_w=secondary_gw,
+                max_cross_ratio=0.34,
+                min_side_ratio=0.45,
+            )
+            if len(consensus_bands) >= 2 and len(consensus_bands) > len(bands):
+                bands = consensus_bands
+
     if len(bands) < 2:
         return None
 
@@ -915,6 +1066,66 @@ def _line_bidi_counts(line: Sequence[OcrToken]) -> tuple[int, int]:
     return rtl_chars, ltr_chars
 
 
+def _token_bidi_kind(text: str) -> str:
+    """Classify a token as strong RTL ('R'), LTR/numeric ('L'), or neutral punctuation ('N')."""
+    rtl_chars = 0
+    ltr_chars = 0
+    num_chars = 0
+    for ch in text:
+        bidi = unicodedata.bidirectional(ch)
+        if bidi in ("R", "AL"):
+            rtl_chars += 1
+        elif bidi == "L":
+            ltr_chars += 1
+        elif bidi in ("EN", "AN") or ch.isdigit():
+            num_chars += 1
+    if rtl_chars > 0 and rtl_chars >= ltr_chars:
+        return "R"
+    if ltr_chars > 0 or num_chars > 0:
+        return "L"
+    return "N"
+
+
+def _order_rtl_line_tokens(line: Sequence[OcrToken]) -> list[OcrToken]:
+    """Convert visual left-to-right tokens on an RTL line into logical reading order.
+
+    Reverses the order of directional runs and reverses RTL tokens within RTL runs while
+    preserving left-to-right token order inside embedded multi-token LTR/numeric phrases.
+    """
+    n = len(line)
+    if n <= 1:
+        return list(line)
+    raw_kinds = [_token_bidi_kind(t.text) for t in line]
+    kinds: list[str] = []
+    for idx, kind in enumerate(raw_kinds):
+        if kind != "N":
+            kinds.append(kind)
+            continue
+        left_l = idx > 0 and raw_kinds[idx - 1] == "L"
+        right_l = idx + 1 < n and raw_kinds[idx + 1] == "L"
+        # Keep neutral punctuation inside an LTR/numeric phrase (or leading an LTR run at
+        # the left edge, e.g. "$ 100") with the LTR run; otherwise attach to RTL direction.
+        if (left_l and right_l) or (idx == 0 and right_l):
+            kinds.append("L")
+        else:
+            kinds.append("R")
+
+    runs: list[tuple[str, list[OcrToken]]] = []
+    for tok, kind in zip(line, kinds, strict=True):
+        if runs and runs[-1][0] == kind:
+            runs[-1][1].append(tok)
+        else:
+            runs.append((kind, [tok]))
+
+    ordered: list[OcrToken] = []
+    for kind, run_toks in reversed(runs):
+        if kind == "R":
+            ordered.extend(reversed(run_toks))
+        else:
+            ordered.extend(run_toks)
+    return ordered
+
+
 def _join_cell_tokens(tokens: list[OcrToken], *, rtl: bool = False) -> str:
     """Sort tokens inside a cell into reading order and join into clean cell text."""
     if not tokens:
@@ -927,9 +1138,9 @@ def _join_cell_tokens(tokens: list[OcrToken], *, rtl: bool = False) -> str:
         else:
             rtl_chars, ltr_chars = _line_bidi_counts(ln)
             # Keep pure-LTR lines (e.g. English names/codes in an Arabic invoice) left-to-right
-            # even when `rtl=True`, while reversing lines that contain RTL characters.
+            # even when `rtl=True`, while reordering lines that contain RTL characters.
             use_rtl = (rtl_chars > 0 and rtl_chars >= ltr_chars) or (rtl and rtl_chars > 0)
-        ordered = reversed(ln) if use_rtl else ln
+        ordered: Sequence[OcrToken] = _order_rtl_line_tokens(ln) if use_rtl else ln
         parts.append(" ".join(t.text for t in ordered))
     # OCR tokens already stripped leading/trailing ASCII `|` in `_run_page_ocr`; keep `|` intact
     # here so legitimate pipes from native PDF text tokens survive into the extracted cell.
@@ -1160,6 +1371,8 @@ def _is_false_positive_borderless_prose(
     while explicitly exempting:
     - Wide structured spec/code tables (n_cols >= 4 with >= 3 compact other columns, median <= 12)
     - Narrower financial/invoice blocks (w_norm < 0.60 with a numeric/currency other column)
+    - Full-width financial/invoice tables (w_norm >= 0.60 with a non-margin other column
+      of width >= 8% and >= 3 cells where >= 65% classify as numeric/currency)
     """
     if not grid.is_borderless:
         return False
@@ -1175,6 +1388,7 @@ def _is_false_positive_borderless_prose(
     prose_col_counts: dict[int, int] = {}
     col_cell_lens: dict[int, list[int]] = {}
     col_numeric_counts: dict[int, tuple[int, int]] = {}
+    col_typed_numeric_counts: dict[int, tuple[int, int]] = {}
 
     for row in rows:
         for c in range(min(n_cols, len(row))):
@@ -1187,6 +1401,10 @@ def _is_false_positive_borderless_prose(
             prev_num, prev_tot = col_numeric_counts.get(c, (0, 0))
             is_num_cell = (n_dig >= 2 and n_alp <= 5) or (n_dig >= 1 and n_alp <= 2)
             col_numeric_counts[c] = (prev_num + (1 if is_num_cell else 0), prev_tot + 1)
+
+            prev_tnum, prev_ttot = col_typed_numeric_counts.get(c, (0, 0))
+            is_typed_num = classify_cell(cell_txt) in ("numeric", "currency")
+            col_typed_numeric_counts[c] = (prev_tnum + (1 if is_typed_num else 0), prev_ttot + 1)
 
             words = cell_txt.split()
             if (
@@ -1215,13 +1433,24 @@ def _is_false_positive_borderless_prose(
             )
             if short_other_cols >= 3:
                 continue
-        # Exemption 2: 2-3 column financial/invoice blocks with a numeric/currency column.
+        # Exemption 2: financial/invoice blocks with a numeric/currency column.
         if w_norm < 0.60:
             has_numeric_other = any(
                 oc != c and tot >= 2 and (float(num) / float(tot)) >= 0.50
                 for oc, (num, tot) in col_numeric_counts.items()
             )
             if has_numeric_other:
+                continue
+        else:
+            has_wide_numeric_other = any(
+                oc != c
+                and oc + 1 < len(grid.col_bounds)
+                and (float(grid.col_bounds[oc + 1] - grid.col_bounds[oc]) / grid_w) >= 0.08
+                and tot >= 3
+                and (float(num) / float(tot)) >= 0.65
+                for oc, (num, tot) in col_typed_numeric_counts.items()
+            )
+            if has_wide_numeric_other:
                 continue
         return True
 

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import numpy as np
-from PIL import Image
+import pytest
+from PIL import Image, ImageDraw
 
+from pdf_table_extractor import pdf_loader
 from pdf_table_extractor.models import PageImage
 from pdf_table_extractor.preprocess import (
     clean_cell_text,
@@ -309,3 +311,225 @@ def test_normalize_ocr_homoglyphs_nfd_combining_marks_and_greek_uk_i() -> None:
     assert (
         normalize_ocr_homoglyphs("\u0399\u0457\u0436\u0430") == "\u0406\u0457\u0436\u0430"
     )  # Ιїжа -> Ї/Іїжа
+
+
+def test_deskew_image_caps_rotated_canvas_against_pixel_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """High #2: deskew_image must cap rotated canvas expansion against DEFAULT_MAX_PAGE_PIXELS
+    and skip rotation when input itself exceeds the budget.
+    """
+    # Build a high-aspect-ratio 2400x400 image with a 10-degree tilted table so unconstrained
+    # canvas expansion grows from 0.96 MP to ~2.00 MP (> 2x).
+    base = Image.new("RGB", (2400, 400), (255, 255, 255))
+    draw = ImageDraw.Draw(base)
+    for y in (110, 170, 230, 290):
+        draw.line([(300, y), (2100, y)], fill=(0, 0, 0), width=3)
+    for x in (300, 900, 1500, 2100):
+        draw.line([(x, 110), (x, 290)], fill=(0, 0, 0), width=3)
+    tilted = base.rotate(10.0, resample=Image.Resampling.BICUBIC, fillcolor=(255, 255, 255))
+    in_pixels = tilted.width * tilted.height
+
+    # 1. With DEFAULT_MAX_PAGE_PIXELS tight enough to allow input but forbid canvas expansion,
+    #    deskew_image must cap canvas size to original (w, h) while still deskewing cleanly.
+    monkeypatch.setattr(pdf_loader, "DEFAULT_MAX_PAGE_PIXELS", in_pixels + 1000)
+    capped_img, angle = deskew_image(tilted)
+    assert 6.0 <= abs(angle) <= 13.0
+    assert capped_img.size == tilted.size
+    assert capped_img.width * capped_img.height <= in_pixels + 1000
+    residual = estimate_skew_angle(np.asarray(capped_img.convert("L")))
+    assert abs(residual) < 1.0
+
+    # 2. Explicit max_pixels smaller than input pixel count skips rotation cleanly without OOM.
+    skipped_img, skipped_angle = deskew_image(tilted, max_pixels=in_pixels // 2)
+    assert skipped_angle == 0.0
+    assert skipped_img is tilted
+
+
+def test_deskew_image_grayscale_fast_path_avoids_rgb_conversion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """High #2: mode 'L' scans compute gray directly without RGB conversion when angle == 0.0,
+    and rotate directly in mode 'L' when skewed.
+    """
+    straight_rgb = render_table_page_image(
+        [
+            {
+                "y_start": 300,
+                "col_widths": [300, 300, 300],
+                "rows": [["A", "B", "C"], ["1", "2", "3"]],
+            }
+        ],
+        skew_degrees=0.0,
+    )
+    straight_l = straight_rgb.convert("L")
+
+    orig_convert = Image.Image.convert
+    convert_calls: list[str | None] = []
+
+    def _spy_convert(
+        self: Image.Image, mode: str | None = None, *args: object, **kwargs: object
+    ) -> Image.Image:
+        convert_calls.append(mode)
+        return orig_convert(self, mode, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Image.Image, "convert", _spy_convert)
+    out_straight, angle_straight = deskew_image(straight_l)
+    assert angle_straight == 0.0
+    assert out_straight is straight_l
+    assert convert_calls == []
+
+    # Skewed mode 'L' image rotates directly in mode 'L' without RGB conversion.
+    tilted_l = straight_l.rotate(4.0, resample=Image.Resampling.BICUBIC, fillcolor=255)
+    out_tilted, angle_tilted = deskew_image(tilted_l)
+    assert 2.0 <= abs(angle_tilted) <= 6.0
+    assert out_tilted.mode == "L"
+    assert convert_calls == []
+    # Corners filled with white (255) rather than black (0).
+    assert out_tilted.getpixel((0, 0)) == 255
+    residual = estimate_skew_angle(np.asarray(out_tilted, dtype=np.uint8))
+    assert abs(residual) < 0.8
+
+
+def test_preprocess_page_denoise_refreshes_ensure_full_rgb() -> None:
+    """Low #12: preprocess_page(..., denoise=True) must not preserve stale un-denoised RGB
+    in `ensure_full_rgb` when angle == 0.0, and must clear it when deskewed.
+    """
+    rng = np.random.default_rng(42)
+    noisy_arr = np.clip(
+        220 + rng.integers(-25, 26, size=(200, 200, 3), dtype=np.int16), 0, 255
+    ).astype(np.uint8)
+    raw_full_rgb = Image.fromarray(noisy_arr, mode="RGB")
+    calls = 0
+
+    def _ensure() -> Image.Image:
+        nonlocal calls
+        calls += 1
+        return raw_full_rgb
+
+    gray_thumb = raw_full_rgb.convert("L")
+    page = PageImage(
+        page_number=1,
+        image_index=0,
+        image=gray_thumb,
+        width=200,
+        height=200,
+        source_mode="render",
+        gray=np.asarray(gray_thumb, dtype=np.uint8),
+        ensure_full_rgb=_ensure,
+    )
+    out = preprocess_page(page, deskew=True, denoise=True)
+    assert out.skew_angle == 0.0
+    assert out.gray is None
+    assert out.ensure_full_rgb is not None
+    assert calls == 0  # remains lazy until actually invoked
+
+    upgraded = out.ensure_full_rgb()
+    assert calls == 1
+    expected = denoise_image(raw_full_rgb)
+    assert np.array_equal(np.asarray(upgraded), np.asarray(expected))
+    assert not np.array_equal(np.asarray(upgraded), np.asarray(raw_full_rgb))
+
+    # When angle != 0.0, ensure_full_rgb must be cleared (None).
+    tilted_rgb = render_table_page_image(
+        [
+            {
+                "y_start": 300,
+                "col_widths": [300, 300, 300],
+                "rows": [["Date", "Item", "Price"], ["2026-01-01", "Pen", "$2.00"]],
+            }
+        ],
+        skew_degrees=4.0,
+    )
+    tilted_page = PageImage(
+        page_number=2,
+        image_index=0,
+        image=tilted_rgb,
+        width=tilted_rgb.width,
+        height=tilted_rgb.height,
+        source_mode="render",
+        ensure_full_rgb=lambda: tilted_rgb,
+    )
+    out_tilted = preprocess_page(tilted_page, deskew=True, denoise=True)
+    assert abs(out_tilted.skew_angle) >= 2.0
+    assert out_tilted.ensure_full_rgb is None
+
+
+def test_preprocess_guards_empty_non_uint8_and_rgba_inputs() -> None:
+    """Low #12: direct 0x0, non-uint8 (float32/float64/uint16/bool), and RGBA inputs must not
+    raise cv2.error, mis-scale float [0,1] or uint16 arrays, or drop transparent alpha to black.
+    """
+    # 1. Empty / degenerate PIL images never raise cv2.error.
+    for size in ((0, 0), (0, 50), (50, 0)):
+        empty_img = Image.new("RGB", size)
+        out_d, ang = deskew_image(empty_img)
+        assert ang == 0.0
+        assert out_d.size == size
+        out_n = denoise_image(empty_img)
+        assert out_n.size == size
+
+    # 2. Empty, 1D, invalid-channel, NaN, and non-uint8 arrays in estimate_skew_angle.
+    assert estimate_skew_angle(np.empty((0, 0), dtype=np.uint8)) == 0.0
+    assert estimate_skew_angle(np.zeros((100,), dtype=np.uint8)) == 0.0
+    assert estimate_skew_angle(np.zeros((100, 100, 2), dtype=np.uint8)) == 0.0
+    assert estimate_skew_angle(np.full((120, 120), np.nan, dtype=np.float64)) == 0.0
+    assert estimate_skew_angle(np.ones((120, 120), dtype=np.bool_)) == 0.0
+
+    # Tilted table encoded as float32 in [0, 1] and uint16 in [0, 65535] must estimate the
+    # same tilt angle as uint8 (proving no /255 or truncation mis-scaling).
+    tilted_rgb = render_table_page_image(
+        [
+            {
+                "y_start": 350,
+                "col_widths": [320, 420, 320],
+                "rows": [
+                    ["Date", "Description", "Amount"],
+                    ["2026-01-01", "Coffee", "$4.50"],
+                    ["2026-01-02", "Lunch", "$14.00"],
+                ],
+            }
+        ],
+        skew_degrees=4.0,
+    )
+    u8_gray = np.asarray(tilted_rgb.convert("L"), dtype=np.uint8)
+    expected_angle = estimate_skew_angle(u8_gray)
+    assert 2.0 <= abs(expected_angle) <= 6.0
+
+    f32_unit = u8_gray.astype(np.float32) / 255.0
+    assert abs(estimate_skew_angle(f32_unit) - expected_angle) < 0.25
+
+    u16_full = u8_gray.astype(np.uint16) * 257
+    assert abs(estimate_skew_angle(u16_full) - expected_angle) < 0.25
+
+    rgba_arr = np.dstack(
+        [
+            np.asarray(tilted_rgb, dtype=np.uint8),
+            np.full(u8_gray.shape, 255, dtype=np.uint8),
+        ]
+    )
+    assert abs(estimate_skew_angle(rgba_arr) - expected_angle) < 0.25
+
+    # 3. Transparent RGBA / LA / PA images composite onto white instead of dropping alpha to black.
+    rgba_transparent = Image.new("RGBA", (120, 120), (0, 0, 0, 0))
+    denoised_rgba = denoise_image(rgba_transparent)
+    assert denoised_rgba.mode == "RGB"
+    assert denoised_rgba.getpixel((60, 60)) == (255, 255, 255)
+
+    la_transparent = Image.new("LA", (120, 120), (0, 0))
+    denoised_la = denoise_image(la_transparent)
+    assert denoised_la.mode == "RGB"
+    assert denoised_la.getpixel((60, 60)) == (255, 255, 255)
+
+    # Skewed RGBA table with transparent background (0, 0, 0, 0) composites onto white and deskews.
+    rgba_tilted = Image.new("RGBA", (1200, 900), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(rgba_tilted)
+    for y in (250, 320, 390, 460, 530):
+        draw.line([(150, y), (1050, y)], fill=(0, 0, 0, 255), width=3)
+    for x in (150, 450, 750, 1050):
+        draw.line([(x, 250), (x, 530)], fill=(0, 0, 0, 255), width=3)
+    rgba_tilted = rgba_tilted.rotate(4.0, resample=Image.Resampling.BICUBIC, fillcolor=(0, 0, 0, 0))
+    deskewed_rgba, rgba_ang = deskew_image(rgba_tilted)
+    assert 2.0 <= abs(rgba_ang) <= 6.0
+    assert deskewed_rgba.mode == "RGB"
+    # Transparent background regions must be white, NOT black.
+    assert deskewed_rgba.getpixel((10, 10)) == (255, 255, 255)

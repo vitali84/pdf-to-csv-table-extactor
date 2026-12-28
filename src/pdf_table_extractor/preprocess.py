@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+from collections.abc import Callable
 
 import cv2
 import numpy as np
@@ -133,13 +134,88 @@ _TO_GREEK_UK_BE: dict[str, str] = {
 }
 
 
+def _default_max_deskew_pixels() -> int:
+    """Return the default per-page pixel budget without creating an import cycle."""
+    from pdf_table_extractor.pdf_loader import DEFAULT_MAX_PAGE_PIXELS
+
+    return DEFAULT_MAX_PAGE_PIXELS
+
+
+def _coerce_uint8_gray(arr: np.ndarray) -> np.ndarray | None:
+    """Coerce an image array to a 2D uint8 grayscale array, or None if empty/unsupported."""
+    data = np.asarray(arr)
+    if data.ndim < 2 or data.ndim > 3 or data.size == 0:
+        return None
+    if data.shape[0] <= 0 or data.shape[1] <= 0:
+        return None
+    if data.ndim == 3 and data.shape[2] not in (1, 3, 4):
+        return None
+
+    if data.dtype == np.uint8:
+        u8 = data
+    elif data.dtype == np.bool_:
+        u8 = data.astype(np.uint8) * 255
+    elif np.issubdtype(data.dtype, np.floating):
+        clean = np.nan_to_num(data, nan=255.0, posinf=255.0, neginf=0.0)
+        min_v = float(np.min(clean))
+        max_v = float(np.max(clean))
+        if min_v >= 0.0 and max_v <= 1.0:
+            u8 = np.rint(clean * 255.0).clip(0, 255).astype(np.uint8)
+        else:
+            u8 = np.rint(clean).clip(0, 255).astype(np.uint8)
+    elif np.issubdtype(data.dtype, np.integer):
+        min_i = int(np.min(data))
+        max_i = int(np.max(data))
+        if min_i >= 0 and 255 < max_i <= 65535:
+            u8 = (data >> 8).astype(np.uint8)
+        else:
+            u8 = np.clip(data, 0, 255).astype(np.uint8)
+    else:
+        return None
+
+    if u8.ndim == 2:
+        return u8
+    if u8.shape[2] == 1:
+        return u8[:, :, 0]
+    if u8.shape[2] == 3:
+        return cv2.cvtColor(u8, cv2.COLOR_RGB2GRAY)
+    # 4-channel RGBA: composite onto white background before grayscale conversion.
+    alpha = u8[:, :, 3:4].astype(np.float32) * (1.0 / 255.0)
+    rgb = np.asarray(
+        np.rint(u8[:, :, :3].astype(np.float32) * alpha + 255.0 * (1.0 - alpha)),
+        dtype=np.uint8,
+    )
+    return np.asarray(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), dtype=np.uint8)
+
+
+def _to_opaque_rgb(image: Image.Image) -> Image.Image:
+    """Convert any PIL image to opaque RGB, compositing transparency onto white."""
+    if image.mode == "RGB":
+        return image
+    if image.mode in ("RGBA", "LA", "PA", "RGBa") or (
+        image.mode == "P" and "transparency" in image.info
+    ):
+        rgba = image if image.mode == "RGBA" else image.convert("RGBA")
+        background = Image.new("RGB", rgba.size, (255, 255, 255))
+        background.paste(rgba, mask=rgba.getchannel("A"))
+        return background
+    if image.mode.startswith("I;16") or image.mode in ("I", "F"):
+        gray = _coerce_uint8_gray(np.asarray(image))
+        if gray is not None:
+            return Image.fromarray(gray, mode="L").convert("RGB")
+    return image.convert("RGB")
+
+
 def estimate_skew_angle(gray: np.ndarray, *, max_angle: float = 15.0) -> float:
     """Estimate small clockwise/counter-clockwise scan tilt angle in degrees.
 
     Returns 0.0 when the page is already straight (|angle| < 0.3 degrees) or
     no reliable line structure is detected.
     """
-    h, w = gray.shape[:2]
+    gray_u8 = _coerce_uint8_gray(gray)
+    if gray_u8 is None:
+        return 0.0
+    h, w = gray_u8.shape[:2]
     if h < 50 or w < 50:
         return 0.0
 
@@ -149,12 +225,12 @@ def estimate_skew_angle(gray: np.ndarray, *, max_angle: float = 15.0) -> float:
     if max_dim > 1000:
         scale = 1000.0 / max_dim
         work = cv2.resize(
-            gray,
+            gray_u8,
             (max(1, int(w * scale)), max(1, int(h * scale))),
             interpolation=cv2.INTER_AREA,
         )
     else:
-        work = gray
+        work = gray_u8
 
     blurred = cv2.GaussianBlur(work, (3, 3), 0)
     edges = cv2.Canny(blurred, 50, 150, apertureSize=3)
@@ -205,42 +281,77 @@ def estimate_skew_angle(gray: np.ndarray, *, max_angle: float = 15.0) -> float:
     return estimated
 
 
-def deskew_image(image: Image.Image, *, max_angle: float = 15.0) -> tuple[Image.Image, float]:
+def deskew_image(
+    image: Image.Image,
+    *,
+    max_angle: float = 15.0,
+    max_pixels: int | None = None,
+) -> tuple[Image.Image, float]:
     """Rotate a slightly skewed scan back to horizontal with white border fill."""
-    rgb_img = image if image.mode == "RGB" else image.convert("RGB")
-    rgb = np.asarray(rgb_img)
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    w, h = image.size
+    if w <= 0 or h <= 0:
+        return image, 0.0
+
+    gray: np.ndarray
+    src_arr: np.ndarray
+    if image.mode == "L":
+        gray = np.asarray(image, dtype=np.uint8)
+        src_arr = gray
+        border_val: tuple[float, ...] = (255.0,)
+        out_mode = "L"
+    else:
+        rgb_img = _to_opaque_rgb(image)
+        rgb = np.asarray(rgb_img, dtype=np.uint8)
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        src_arr = rgb
+        border_val = (255.0, 255.0, 255.0)
+        out_mode = "RGB"
+
     angle = estimate_skew_angle(gray, max_angle=max_angle)
     if angle == 0.0:
         return image, 0.0
 
-    h, w = rgb.shape[:2]
+    pixel_budget = _default_max_deskew_pixels() if max_pixels is None else max_pixels
+    if pixel_budget > 0 and w * h > pixel_budget:
+        return image, 0.0
+
     center = (w / 2.0, h / 2.0)
     # Positive `angle` from atan2(dy, dx) means lines slope downward left-to-right,
     # so OpenCV getRotationMatrix2D(+angle) rotates counter-clockwise to level them.
     rot_mat = cv2.getRotationMatrix2D(center, angle, 1.0)
     cos_val = abs(rot_mat[0, 0])
     sin_val = abs(rot_mat[0, 1])
-    new_w = round(h * sin_val + w * cos_val)
-    new_h = round(h * cos_val + w * sin_val)
-    rot_mat[0, 2] += (new_w / 2.0) - center[0]
-    rot_mat[1, 2] += (new_h / 2.0) - center[1]
+    new_w = max(1, round(h * sin_val + w * cos_val))
+    new_h = max(1, round(h * cos_val + w * sin_val))
+    if pixel_budget > 0 and new_w * new_h > pixel_budget:
+        # Cap canvas expansion to original (w, h) so high-aspect-ratio scans cannot OOM.
+        new_w, new_h = w, h
+    else:
+        rot_mat[0, 2] += (new_w / 2.0) - center[0]
+        rot_mat[1, 2] += (new_h / 2.0) - center[1]
 
     rotated = cv2.warpAffine(
-        rgb,
+        src_arr,
         rot_mat,
         (new_w, new_h),
         flags=cv2.INTER_CUBIC,
         borderMode=cv2.BORDER_CONSTANT,
-        borderValue=(255, 255, 255),
+        borderValue=border_val,
     )
-    return Image.fromarray(rotated), angle
+    return Image.fromarray(rotated, mode=out_mode), angle
 
 
 def denoise_image(image: Image.Image) -> Image.Image:
     """Apply edge-preserving denoising suitable for noisy scans."""
-    rgb_img = image if image.mode == "RGB" else image.convert("RGB")
-    rgb = np.asarray(rgb_img)
+    w, h = image.size
+    if w <= 0 or h <= 0:
+        return image
+    if image.mode == "L":
+        gray = np.asarray(image, dtype=np.uint8)
+        cleaned = cv2.bilateralFilter(gray, d=5, sigmaColor=35, sigmaSpace=35)
+        return Image.fromarray(cleaned, mode="L")
+    rgb_img = _to_opaque_rgb(image)
+    rgb = np.asarray(rgb_img, dtype=np.uint8)
     cleaned = cv2.bilateralFilter(rgb, d=5, sigmaColor=35, sigmaSpace=35)
     return Image.fromarray(cleaned)
 
@@ -266,6 +377,18 @@ def preprocess_page(
         img = denoise_image(img)
     keep_native = page.has_native_text and angle == 0.0
     keep_gray = angle == 0.0 and not denoise
+    ensure_full_rgb: Callable[[], Image.Image] | None
+    if angle != 0.0 or page.ensure_full_rgb is None:
+        ensure_full_rgb = None
+    elif denoise:
+        orig_ensure_full_rgb = page.ensure_full_rgb
+
+        def _ensure_denoised_full_rgb() -> Image.Image:
+            return denoise_image(orig_ensure_full_rgb())
+
+        ensure_full_rgb = _ensure_denoised_full_rgb
+    else:
+        ensure_full_rgb = page.ensure_full_rgb
     return PageImage(
         page_number=page.page_number,
         image_index=page.image_index,
@@ -280,7 +403,7 @@ def preprocess_page(
         has_raster_scan=page.has_raster_scan,
         gray=page.gray if keep_gray else None,
         render_dpi=page.render_dpi,
-        ensure_full_rgb=page.ensure_full_rgb if angle == 0.0 else None,
+        ensure_full_rgb=ensure_full_rgb,
     )
 
 
