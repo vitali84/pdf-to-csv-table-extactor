@@ -51,6 +51,7 @@ from pdf_table_extractor.hardware import (
     detect_available_cpus as _hw_detect_available_cpus,
 )
 from pdf_table_extractor.languages import (
+    AUTO_PROBE_CORE_SCRIPTS,
     ResolvedRapidOCRLanguage,
     canonical_detected_lang_code,
     count_script_chars,
@@ -88,7 +89,7 @@ _DEFAULT_REC_IMG_SHAPE: tuple[int, int, int] = (3, 48, 160)
 _MAX_REC_ORT_THREADS = 8
 _MAX_CACHED_WORKERS = 8
 _MAX_CACHED_DET_MODELS = 2
-_MAX_CACHED_REC_MODELS = 6
+_MAX_CACHED_REC_MODELS = 12
 _TABLE_ROI_CROP_AREA_RATIO = 0.65
 _TABLE_ROI_PAD_PX = 12
 _TABLE_ROI_MIN_SHORT_SIDE_TO_SCALE = 736
@@ -762,16 +763,30 @@ _AUTO_FAST_PATH_MIN_CONF = 0.88
 _AUTO_NUMERIC_PAGE_MIN_CONF = 0.90
 _AUTO_SHORT_CIRCUIT_CONF = 0.90
 _AUTO_SHORT_CIRCUIT_MARGIN = 0.08
-_AUTO_HE_SHORT_CIRCUIT_CONF = 0.80
-_AUTO_HE_SHORT_CIRCUIT_CHARS = 15
-_AUTO_HE_SHORT_CIRCUIT_MARGIN = 0.30
+_AUTO_CORE_SHORT_CIRCUIT_CONF = 0.80
+_AUTO_CORE_SHORT_CIRCUIT_CHARS = 15
+_AUTO_CORE_SHORT_CIRCUIT_MARGIN = 0.30
+_AUTO_CORE_SKIP_EXTRA_MIN_CHARS = 10
+_AUTO_CORE_SKIP_EXTRA_MIN_MARGIN = 0.20
+_AUTO_PROBE_CORE_SCRIPT_SET: frozenset[str] = frozenset(AUTO_PROBE_CORE_SCRIPTS)
+_AUTO_HE_SHORT_CIRCUIT_CONF = _AUTO_CORE_SHORT_CIRCUIT_CONF
+_AUTO_HE_SHORT_CIRCUIT_CHARS = _AUTO_CORE_SHORT_CIRCUIT_CHARS
+_AUTO_HE_SHORT_CIRCUIT_MARGIN = _AUTO_CORE_SHORT_CIRCUIT_MARGIN
 _AUTO_WINNER_MIN_CONF = 0.72
 _AUTO_WINNER_MIN_MARGIN = 0.06
+_AUTO_DEGRADED_WINNER_MIN_CONF = 0.64
+_AUTO_DEGRADED_WINNER_MIN_CHARS = 12
+_AUTO_DEGRADED_WINNER_MIN_MARGIN = 0.22
 _AUTO_CAND_LOW_V6_MIN_MEDIAN = 0.55
 _AUTO_FALLBACK_LOCK_MIN_CONF = 0.78
 _AUTO_FALLBACK_LOCK_MAX_LOW_RATIO = 0.40
 _AUTO_MAX_DEFERRED_PROBE_PAGES = 3
 _ORI_ROTATE_HIGH_CONF_THRESHOLD = 0.85
+_ORIENT_CORE_SHORTCIRCUIT_CONF = 0.78
+_ORIENT_CORE_SHORTCIRCUIT_CHARS = 10
+_ORIENT_CORE_SHORTCIRCUIT_MARGIN = 0.18
+_ORIENT_SKIP_EXTRA_CONF = 0.70
+_ORIENT_SKIP_EXTRA_MARGIN = 0.15
 _AUTO_MIN_NATIVE_CHARS = 4
 _AUTO_MIN_NATIVE_RATIO = 0.35
 _MAX_WHITE_REC_WIDTH = 2048
@@ -831,19 +846,57 @@ class AutoLangState:
     locked: bool = False
     uncertain: bool = False
     failed_probe_pages: int = 0
+    probe_hint_script: str | None = None
+    parent: AutoLangState | None = field(default=None, repr=False, compare=False)
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
+
+def _get_probe_hint_script(auto_state: AutoLangState | None) -> str | None:
+    """Return any orientation-discovered script ordering hint from `auto_state` or its root."""
+    if auto_state is None:
+        return None
+    if auto_state.probe_hint_script:
+        return auto_state.probe_hint_script
+    if auto_state.parent is not None:
+        return auto_state.parent.probe_hint_script
+    return None
+
+
+def _record_probe_hint_script(auto_state: AutoLangState | None, script_code: str | None) -> None:
+    """Remember a non-v6 script that won orientation scoring to prioritize it first next."""
+    if auto_state is None or not script_code:
+        return
+    auto_state.probe_hint_script = script_code
+    if auto_state.parent is not None:
+        auto_state.parent.probe_hint_script = script_code
+
+
+def _prioritize_probe_script(
+    core_cands: list[str], extra_cands: list[str], script: str | None
+) -> tuple[list[str], list[str]]:
+    """Promote `script` to `core_cands[0]` if it is present in either candidate list."""
+    if not script:
+        return core_cands, extra_cands
+    if script in core_cands:
+        return [script, *[c for c in core_cands if c != script]], extra_cands
+    if script in extra_cands:
+        return [script, *core_cands], [c for c in extra_cands if c != script]
+    return core_cands, extra_cands
 
 
 def _clone_tentative_auto_state(auto_state: AutoLangState | None) -> AutoLangState | None:
     """Clone an unlocked `AutoLangState` for speculative passes (e.g. `doc_ori` rotated pass)."""
     if auto_state is None:
         return None
-    with auto_state.lock:
-        if auto_state.locked:
-            return auto_state
+    root = auto_state.parent if auto_state.parent is not None else auto_state
+    with root.lock:
+        if root.locked:
+            return root
         return AutoLangState(
             failed_probe_pages=auto_state.failed_probe_pages,
             uncertain=auto_state.uncertain,
+            probe_hint_script=root.probe_hint_script or auto_state.probe_hint_script,
+            parent=root,
         )
 
 
@@ -854,6 +907,8 @@ def _commit_tentative_auto_state(
     if target is None or scratch is None or target is scratch:
         return
     with target.lock:
+        if scratch.probe_hint_script and not target.probe_hint_script:
+            target.probe_hint_script = scratch.probe_hint_script
         if target.locked:
             return
         target.failed_probe_pages = max(target.failed_probe_pages, scratch.failed_probe_pages)
@@ -3142,6 +3197,8 @@ class OpenCVBackend:
         *,
         native_text_hint: str = "",
         header_crop_indices: Sequence[int] = (),
+        orientation_probe: dict[str, Any] | None = None,
+        orientation_180_crops: tuple[Sequence[np.ndarray], Sequence[np.ndarray]] | None = None,
     ) -> tuple[list[str], list[float]]:
         """Detect OCR script once on the first text-bearing OCR page and recognize all crops.
 
@@ -3221,6 +3278,8 @@ class OpenCVBackend:
         probe_crops = list(crops) if probing_all else [crops[idx] for idx in probe_indices]
         if probing_all:
             probe_indices = list(range(len(crops)))
+        if not probe_crops:
+            return [], []
 
         # Step 1: Run default PP-OCRv6 (covers EN + 48 Latin + ZH + ZH_TW + JA in one model).
         v6_txts, v6_scores = self._recognize_crops_with_lang(
@@ -3282,6 +3341,30 @@ class OpenCVBackend:
         ):
             return _finish_with_v6(lock=False)
 
+        # Case A2: Too few crops/glyph-width to reliably classify a document script (e.g. a lone
+        # cover-page logo or footer stamp on a mostly-digital hybrid PDF where `ocr_token_count=1`).
+        # Skip expensive non-v6 probing and defer locking WITHOUT setting `uncertain=True`.
+        if len(probe_crops) <= 1:
+            return _finish_with_v6(lock=False)
+        if len(v6_alpha_scores) < 2 and len(probe_crops) == 2:
+            low_dims = [
+                (
+                    probe_crops[i].shape[1] if probe_crops[i].ndim >= 2 else 0,
+                    probe_crops[i].shape[0] if probe_crops[i].ndim >= 2 else 0,
+                )
+                for i, sc in enumerate(v6_all_scores)
+                if sc < _AUTO_LOW_CONF_THRESHOLD
+            ]
+            if len(low_dims) == 1 and max(v6_all_scores) >= _AUTO_NUMERIC_PAGE_MIN_CONF:
+                lw, lh = low_dims[0]
+                if lw < 36 or lw < int(1.5 * max(lh, 8)):
+                    return _finish_with_v6(lock=False)
+            elif low_dims:
+                est_low_chars = sum(lw / float(max(lh, 8)) for lw, lh in low_dims)
+                v6_non_ws_chars = sum(len(t.strip()) for t in v6_txts)
+                if est_low_chars < 3.0 and v6_non_ws_chars < _AUTO_MIN_NATIVE_CHARS:
+                    return _finish_with_v6(lock=False)
+
         # Case B: Clear PP-OCRv6 fast path (EN / Latin / ZH / JA) -> 0 ms extra overhead!
         # Requiring low unrecognized-crop ratio prevents bilingual invoices (e.g. "USB-C" + Hebrew
         # or Korean) from falsely locking English while dropping non-Latin cells.
@@ -3316,7 +3399,59 @@ class OpenCVBackend:
 
         # Case C: Probe installed non-v6 script models on the crops where v6 scored lowest
         # (focuses candidate Rec on unrecognized non-Latin text instead of numeric columns!).
+        # When orientation is unconfirmed (`orientation_probe` + `orientation_180_crops`), check
+        # already-loaded PP-OCRv6 on 180°-rotated crops FIRST so upside-down EN/Latin/CJK scans
+        # short-circuit in 1 pass without loading non-v6 models, and interleave 180° checks per
+        # candidate so upside-down non-Latin scans (e.g. Arabic) stop as soon as their script wins.
+        raw_h_crops: Sequence[np.ndarray] | None = None
+        crops_180: Sequence[np.ndarray] | None = None
+        v6_weighted_upright = _weighted_rec_score(
+            v6_txts, v6_scores, expected_count=len(probe_crops)
+        )
+        v6_non_empty_upright = sum(1 for t in v6_txts if t.strip())
+        if (
+            orientation_probe is not None
+            and orientation_180_crops is not None
+            and (v6_weighted_upright < _ORIENT_HIGH_CONF_SHORTCIRCUIT or v6_non_empty_upright < 3)
+        ):
+            raw_h_crops, crops_180 = orientation_180_crops
+
+        sa_v6_on_h: float | None = None
+
+        def _get_sa_v6_on_h() -> float:
+            nonlocal sa_v6_on_h
+            if sa_v6_on_h is None:
+                if raw_h_crops:
+                    h_txts, h_scores = self._recognize_crops_with_lang(
+                        raw_h_crops, config, accelerator, default_resolved, det_ocr=default_ocr
+                    )
+                    sa_v6_on_h = _weighted_rec_score(
+                        h_txts, h_scores, expected_count=len(raw_h_crops)
+                    )
+                else:
+                    sa_v6_on_h = _weighted_rec_score(
+                        v6_txts, v6_scores, expected_count=len(probe_crops)
+                    )
+            return sa_v6_on_h
+
+        best_180_score = 0.0
+        best_180_code: str | None = None
+        if crops_180 and orientation_probe is not None:
+            v6_180_txts, v6_180_scores = self._recognize_crops_with_lang(
+                crops_180, config, accelerator, default_resolved, det_ocr=default_ocr
+            )
+            sb_v6 = _weighted_rec_score(v6_180_txts, v6_180_scores, expected_count=len(crops_180))
+            best_180_score = sb_v6
+            if (
+                sb_v6 >= _ORIENT_180_MIN_SCORE
+                and sb_v6 > _get_sa_v6_on_h() + _ORIENT_180_MIN_MARGIN
+            ):
+                orientation_probe["rotate_cw"] = 180
+                return [], []
+
         if not core_cands and not extra_cands:
+            if crops_180 and orientation_probe is not None:
+                orientation_probe["_checked_180"] = True
             return _finish_v6_with_deferral()
 
         ranked_for_cand = sorted(
@@ -3346,6 +3481,8 @@ class OpenCVBackend:
         best_scores: list[float] = []
         best_loaded_rec: Any = None
         short_circuited = False
+        detected_180_early = False
+        best_upright_cand_weighted = 0.0
 
         def _matched_v6_baseline(native_indices: Sequence[int]) -> float:
             if not native_indices:
@@ -3353,33 +3490,31 @@ class OpenCVBackend:
             matched = [v6_cand_scores[i] for i in native_indices if 0 <= i < len(v6_cand_scores)]
             return statistics.median(matched) if matched else v6_cand_baseline
 
-        # Promote a low-ratio native-text script hint to core_cands[0] so genuine bilingual scans
-        # probe it first without hard-locking English/European/CJK pages on stray symbols.
-        if native_priority_script is not None:
-            if native_priority_script in core_cands:
-                core_cands = [
-                    native_priority_script,
-                    *[c for c in core_cands if c != native_priority_script],
-                ]
-            elif native_priority_script in extra_cands:
-                extra_cands = [c for c in extra_cands if c != native_priority_script]
-                core_cands = [native_priority_script, *core_cands]
-
-        # If PP-OCRv6 already emitted >= 3 Greek characters, promote "el" to core_cands[0]
-        # so Greek scans short-circuit immediately instead of probing wrong scripts first.
+        # Promote any orientation-discovered script hint first, then native-text priority script,
+        # then Greek if PP-OCRv6 already emitted >= 3 Greek characters (highest precedence last).
+        core_cands, extra_cands = _prioritize_probe_script(
+            core_cands, extra_cands, _get_probe_hint_script(auto_state)
+        )
+        core_cands, extra_cands = _prioritize_probe_script(
+            core_cands, extra_cands, native_priority_script
+        )
         if v6_greek_chars >= 3:
-            if "el" in core_cands:
-                core_cands = ["el", *[c for c in core_cands if c != "el"]]
-            elif "el" in extra_cands:
-                extra_cands = [c for c in extra_cands if c != "el"]
-                core_cands = ["el", *core_cands]
+            core_cands, extra_cands = _prioritize_probe_script(core_cands, extra_cands, "el")
 
-        def _consider_candidate(cand_code: str, *, is_core: bool) -> bool:
+        def _consider_candidate(cand_code: str) -> bool:
             nonlocal best_code, best_score, best_margin, best_baseline
             nonlocal best_chars, best_cfg, best_text, best_txts, best_scores, best_loaded_rec
+            nonlocal best_180_score, best_180_code, detected_180_early, best_upright_cand_weighted
+            is_core_script = cand_code in _AUTO_PROBE_CORE_SCRIPT_SET
             score, n_chars, cand_cfg, sample_txt, c_txts, c_scores, loaded_rec, nat_idx = (
                 self._probe_candidate_rec(cand_probe_crops, cand_code, config, accelerator)
             )
+            if crops_180 and orientation_probe is not None:
+                sa_cand = _weighted_rec_score(
+                    c_txts, c_scores, expected_count=len(cand_probe_crops)
+                )
+                if sa_cand > best_upright_cand_weighted:
+                    best_upright_cand_weighted = sa_cand
             cand_baseline = _matched_v6_baseline(nat_idx)
             margin = score - cand_baseline
             # Guard against sparse hallucinations on severely degraded / upside-down foreign-script
@@ -3398,12 +3533,17 @@ class OpenCVBackend:
                     low_v6_cand_credible = (
                         statistics.median(low_v6_cand_scores) >= _AUTO_CAND_LOW_V6_MIN_MEDIAN
                     )
-            qualifies = (
-                low_v6_cand_credible
-                and n_chars >= _AUTO_MIN_NATIVE_CHARS
+            clean_qualifies = (
+                n_chars >= _AUTO_MIN_NATIVE_CHARS
                 and score >= _AUTO_WINNER_MIN_CONF
                 and margin >= _AUTO_WINNER_MIN_MARGIN
             )
+            degraded_qualifies = (
+                n_chars >= _AUTO_DEGRADED_WINNER_MIN_CHARS
+                and score >= _AUTO_DEGRADED_WINNER_MIN_CONF
+                and margin >= _AUTO_DEGRADED_WINNER_MIN_MARGIN
+            )
+            qualifies = low_v6_cand_credible and (clean_qualifies or degraded_qualifies)
             if qualifies and (score, margin) > (best_score, best_margin):
                 best_code = cand_code
                 best_score = score
@@ -3422,37 +3562,86 @@ class OpenCVBackend:
                 and margin >= _AUTO_SHORT_CIRCUIT_MARGIN
             ):
                 return True
-            # Hebrew SVTRv2 INT8 scores lower (~0.80-0.88) than PP-OCR mobile models even on clean
-            # bilingual invoices; short-circuit ONLY for core `he` with strong char count & margin,
-            # NEVER for `extra_cands` (preserves Telugu vs Kannada disambiguation).
-            return bool(
+            # Disjoint core scripts (cyrillic/ar/ko/hi/th/el/he) with strong native char count
+            # and wide margin over v6 can short-circuit immediately without probing remaining
+            # scripts; NEVER apply `< 0.90` short-circuit to extra scripts (even when promoted
+            # into `core_cands[0]` via hint — preserves Telugu vs Kannada disambiguation).
+            if (
                 qualifies
-                and is_core
-                and cand_code == "he"
-                and score >= _AUTO_HE_SHORT_CIRCUIT_CONF
-                and n_chars >= _AUTO_HE_SHORT_CIRCUIT_CHARS
-                and margin >= _AUTO_HE_SHORT_CIRCUIT_MARGIN
-            )
+                and is_core_script
+                and score >= _AUTO_CORE_SHORT_CIRCUIT_CONF
+                and n_chars >= _AUTO_CORE_SHORT_CIRCUIT_CHARS
+                and margin >= _AUTO_CORE_SHORT_CIRCUIT_MARGIN
+            ):
+                return True
+            # If orientation is unconfirmed and no upright script has qualified yet, immediately
+            # test the same already-cached `cand_code` model on 180°-rotated horizontal crops so
+            # upside-down non-Latin scans trigger 180° rotation without probing all remaining packs.
+            if not qualifies and best_code is None and crops_180 and orientation_probe is not None:
+                (
+                    _sc180,
+                    n_chars_180,
+                    _cfg180,
+                    _txt180,
+                    c180_txts,
+                    c180_scores,
+                    _loaded180,
+                    _nat180,
+                ) = self._probe_candidate_rec(crops_180, cand_code, config, accelerator)
+                wb_180 = _weighted_rec_score(c180_txts, c180_scores, expected_count=len(crops_180))
+                if wb_180 > best_180_score:
+                    best_180_score = wb_180
+                    best_180_code = cand_code
+                strong_180 = wb_180 >= 0.88 or (
+                    is_core_script
+                    and wb_180 >= _ORIENT_CORE_SHORTCIRCUIT_CONF
+                    and n_chars_180 >= _ORIENT_CORE_SHORTCIRCUIT_CHARS
+                )
+                if strong_180 and wb_180 >= _ORIENT_180_MIN_SCORE:
+                    sa_base = max(_get_sa_v6_on_h(), best_upright_cand_weighted)
+                    if wb_180 > sa_base + _ORIENT_180_MIN_MARGIN:
+                        orientation_probe["rotate_cw"] = 180
+                        _record_probe_hint_script(auto_state, cand_code)
+                        detected_180_early = True
+                        return True
+            return False
 
         for cand_code in core_cands:
             self._check_cancelled()
-            if _consider_candidate(cand_code, is_core=True):
+            if _consider_candidate(cand_code):
                 short_circuited = True
                 break
 
-        if not short_circuited:
+        if detected_180_early:
+            return [], []
+
+        core_clearly_won = (
+            best_code in _AUTO_PROBE_CORE_SCRIPT_SET
+            and best_score >= _AUTO_WINNER_MIN_CONF
+            and best_chars >= _AUTO_CORE_SKIP_EXTRA_MIN_CHARS
+            and best_margin >= _AUTO_CORE_SKIP_EXTRA_MIN_MARGIN
+        )
+        if not short_circuited and not core_clearly_won:
             for cand_code in extra_cands:
                 self._check_cancelled()
-                if _consider_candidate(cand_code, is_core=False):
+                if _consider_candidate(cand_code):
                     break
 
-        if (
-            best_code is not None
-            and best_cfg is not None
-            and best_chars >= _AUTO_MIN_NATIVE_CHARS
-            and best_score >= _AUTO_WINNER_MIN_CONF
-            and best_score >= best_baseline + _AUTO_WINNER_MIN_MARGIN
-        ):
+        if detected_180_early:
+            return [], []
+
+        if best_code is None and crops_180 and orientation_probe is not None:
+            sa_post_base = max(_get_sa_v6_on_h(), best_upright_cand_weighted)
+            if (
+                best_180_score >= _ORIENT_180_MIN_SCORE
+                and best_180_score > sa_post_base + _ORIENT_180_MIN_MARGIN
+            ):
+                orientation_probe["rotate_cw"] = 180
+                _record_probe_hint_script(auto_state, best_180_code)
+                return [], []
+            orientation_probe["_checked_180"] = True
+
+        if best_code is not None and best_cfg is not None:
             auto_state.resolved = best_cfg
             auto_state.detected_code = canonical_detected_lang_code(
                 best_code,
@@ -3462,6 +3651,7 @@ class OpenCVBackend:
             )
             auto_state.locked = True
             auto_state.uncertain = False
+            _record_probe_hint_script(auto_state, best_code)
 
             if best_cfg.rec_pad_mode == "white" and isinstance(
                 best_loaded_rec, _WhitePaddedCtcRecognizer
@@ -3593,8 +3783,10 @@ class OpenCVBackend:
         if not crops:
             return 0.0, None
         txts, scores = self._recognize_crops_with_lang(crops, config, accelerator, resolved)
-        best_score = _weighted_rec_score(txts, scores, expected_count=len(crops))
+        base_score = _weighted_rec_score(txts, scores, expected_count=len(crops))
+        best_score = base_score
         best_lang: ResolvedRapidOCRLanguage | None = resolved
+        best_code: str | None = None
         if (
             best_score < _ORIENT_HIGH_CONF_SHORTCIRCUIT
             and allow_auto_probe
@@ -3607,11 +3799,18 @@ class OpenCVBackend:
             core_cands, extra_cands = list_installed_auto_probe_candidates(
                 lang_dir=config.lang_dir, hint=config.ocr_lang_hint, engine=probe_engine
             )
-            for cand_code in (*core_cands, *extra_cands):
+            core_cands, extra_cands = _prioritize_probe_script(
+                core_cands, extra_cands, _get_probe_hint_script(auto_state)
+            )
+            short_circuited = False
+
+            def _try_orient_cand(cand_code: str) -> bool:
+                nonlocal best_score, best_lang, best_code
                 self._check_cancelled()
+                is_core_script = cand_code in _AUTO_PROBE_CORE_SCRIPT_SET
                 (
                     _avg_conf,
-                    _script_chars,
+                    script_chars,
                     cand_cfg,
                     _cand_text,
                     cand_txts,
@@ -3625,9 +3824,148 @@ class OpenCVBackend:
                 if cand_weighted > best_score:
                     best_score = cand_weighted
                     best_lang = cand_cfg
-                    if best_score >= 0.90:
+                    best_code = cand_code
+                if best_score >= 0.90:
+                    return True
+                return bool(
+                    is_core_script
+                    and cand_weighted >= _ORIENT_CORE_SHORTCIRCUIT_CONF
+                    and script_chars >= _ORIENT_CORE_SHORTCIRCUIT_CHARS
+                    and (cand_weighted - base_score) >= _ORIENT_CORE_SHORTCIRCUIT_MARGIN
+                )
+
+            for cand_code in core_cands:
+                if _try_orient_cand(cand_code):
+                    short_circuited = True
+                    break
+
+            core_clear = (
+                best_code in _AUTO_PROBE_CORE_SCRIPT_SET
+                and best_score >= _ORIENT_SKIP_EXTRA_CONF
+                and (best_score - base_score) >= _ORIENT_SKIP_EXTRA_MARGIN
+            )
+            if not short_circuited and not core_clear:
+                for cand_code in extra_cands:
+                    if _try_orient_cand(cand_code):
                         break
+
+            if best_code is not None and best_score >= _ORIENT_SIDEWAYS_MIN_SCORE:
+                _record_probe_hint_script(auto_state, best_code)
         return best_score, best_lang
+
+    def _score_orientation_pair(
+        self,
+        crops_a: Sequence[np.ndarray],
+        crops_b: Sequence[np.ndarray],
+        config: ExtractionConfig,
+        accelerator: ResolvedAccelerator,
+        resolved: ResolvedRapidOCRLanguage,
+        auto_state: AutoLangState | None,
+        *,
+        allow_auto_probe: bool = True,
+        shortcircuit_a_only: bool = False,
+    ) -> tuple[float, float]:
+        """Score two opposite orientations with interleaved candidate probing to avoid 10x waste.
+
+        Evaluates `resolved` on both orientations first; if neither hits high confidence and
+        `allow_auto_probe` is active, each installed script is tested on both directions together
+        so a clear winner immediately short-circuits without probing remaining packs on the
+        discarded inverted orientation.
+        """
+        if not crops_a and not crops_b:
+            return 0.0, 0.0
+        txts_a, scores_a = (
+            self._recognize_crops_with_lang(crops_a, config, accelerator, resolved)
+            if crops_a
+            else ([], [])
+        )
+        best_a = _weighted_rec_score(txts_a, scores_a, expected_count=len(crops_a))
+        if shortcircuit_a_only and best_a >= _ORIENT_HIGH_CONF_SHORTCIRCUIT:
+            return best_a, 0.0
+        txts_b, scores_b = (
+            self._recognize_crops_with_lang(crops_b, config, accelerator, resolved)
+            if crops_b
+            else ([], [])
+        )
+        best_b = _weighted_rec_score(txts_b, scores_b, expected_count=len(crops_b))
+        if max(best_a, best_b) >= _ORIENT_HIGH_CONF_SHORTCIRCUIT:
+            return best_a, best_b
+
+        if (
+            allow_auto_probe
+            and is_auto_language(config.ocr_lang)
+            and (auto_state is None or not auto_state.locked)
+        ):
+            probe_engine: Literal["onnx", "torch"] = (
+                "torch" if _wants_torch_gpu(accelerator) else "onnx"
+            )
+            core_cands, extra_cands = list_installed_auto_probe_candidates(
+                lang_dir=config.lang_dir, hint=config.ocr_lang_hint, engine=probe_engine
+            )
+            core_cands, extra_cands = _prioritize_probe_script(
+                core_cands, extra_cands, _get_probe_hint_script(auto_state)
+            )
+            best_code_a: str | None = None
+            best_code_b: str | None = None
+            short_circuited = False
+
+            def _try_pair_cand(cand_code: str) -> bool:
+                nonlocal best_a, best_b, best_code_a, best_code_b
+                self._check_cancelled()
+                is_core_script = cand_code in _AUTO_PROBE_CORE_SCRIPT_SET
+                wa = 0.0
+                chars_a = 0
+                if crops_a:
+                    _, chars_a, _, _, c_ta, c_sa, _, _ = self._probe_candidate_rec(
+                        crops_a, cand_code, config, accelerator
+                    )
+                    wa = _weighted_rec_score(c_ta, c_sa, expected_count=len(crops_a))
+                    if wa > best_a:
+                        best_a = wa
+                        best_code_a = cand_code
+                self._check_cancelled()
+                wb = 0.0
+                chars_b = 0
+                if crops_b:
+                    _, chars_b, _, _, c_tb, c_sb, _, _ = self._probe_candidate_rec(
+                        crops_b, cand_code, config, accelerator
+                    )
+                    wb = _weighted_rec_score(c_tb, c_sb, expected_count=len(crops_b))
+                    if wb > best_b:
+                        best_b = wb
+                        best_code_b = cand_code
+                if max(best_a, best_b) >= 0.90 and abs(best_a - best_b) >= 0.10:
+                    return True
+                win_w, win_chars = (wa, chars_a) if wa >= wb else (wb, chars_b)
+                return bool(
+                    is_core_script
+                    and win_w >= _ORIENT_CORE_SHORTCIRCUIT_CONF
+                    and win_chars >= _ORIENT_CORE_SHORTCIRCUIT_CHARS
+                    and abs(best_a - best_b) >= _ORIENT_CORE_SHORTCIRCUIT_MARGIN
+                    and win_w >= max(best_a, best_b) - 1e-9
+                )
+
+            for cand_code in core_cands:
+                if _try_pair_cand(cand_code):
+                    short_circuited = True
+                    break
+
+            pair_winner_code = best_code_a if best_a >= best_b else best_code_b
+            core_clear = (
+                pair_winner_code in _AUTO_PROBE_CORE_SCRIPT_SET
+                and max(best_a, best_b) >= _ORIENT_SKIP_EXTRA_CONF
+                and abs(best_a - best_b) >= _ORIENT_SKIP_EXTRA_MARGIN
+            )
+            if not short_circuited and not core_clear:
+                for cand_code in extra_cands:
+                    if _try_pair_cand(cand_code):
+                        break
+
+            winner_code = best_code_a if best_a >= best_b else best_code_b
+            if winner_code is not None and max(best_a, best_b) >= _ORIENT_SIDEWAYS_MIN_SCORE:
+                _record_probe_hint_script(auto_state, winner_code)
+
+        return best_a, best_b
 
     def _maybe_detect_180_rotation(
         self,
@@ -3652,25 +3990,38 @@ class OpenCVBackend:
         raw_h = _crop_axis_boxes(bgr, horiz_boxes)
         if not raw_h:
             return False
-        sa, _ = self._score_orientation_crops(
-            raw_h,
-            config,
-            accelerator,
-            upright_lang or resolved,
-            upright_auto_state,
-            allow_auto_probe=allow_auto_probe_upright,
-        )
-        if shortcircuit_on_upright and sa >= _ORIENT_HIGH_CONF_SHORTCIRCUIT:
-            return False
         crops_180 = [cv2.rotate(c, cv2.ROTATE_180) for c in raw_h]
-        sb, _ = self._score_orientation_crops(
-            crops_180,
-            config,
-            accelerator,
-            resolved,
-            auto_state,
-            allow_auto_probe=allow_auto_probe_180,
-        )
+        eff_upright_lang = upright_lang or resolved
+        if allow_auto_probe_upright and allow_auto_probe_180 and eff_upright_lang == resolved:
+            sa, sb = self._score_orientation_pair(
+                raw_h,
+                crops_180,
+                config,
+                accelerator,
+                resolved,
+                auto_state or upright_auto_state,
+                allow_auto_probe=True,
+                shortcircuit_a_only=shortcircuit_on_upright,
+            )
+        else:
+            sa, _ = self._score_orientation_crops(
+                raw_h,
+                config,
+                accelerator,
+                eff_upright_lang,
+                upright_auto_state,
+                allow_auto_probe=allow_auto_probe_upright,
+            )
+            if shortcircuit_on_upright and sa >= _ORIENT_HIGH_CONF_SHORTCIRCUIT:
+                return False
+            sb, _ = self._score_orientation_crops(
+                crops_180,
+                config,
+                accelerator,
+                resolved,
+                auto_state,
+                allow_auto_probe=allow_auto_probe_180,
+            )
         if sb >= _ORIENT_180_MIN_SCORE and sb > sa + _ORIENT_180_MIN_MARGIN:
             orientation_probe["rotate_cw"] = 180
             return True
@@ -3703,20 +4054,13 @@ class OpenCVBackend:
             if (auto_state is not None and is_locked and auto_state.resolved)
             else resolved
         )
-        s90, _lang90 = self._score_orientation_crops(
+        s90, s270 = self._score_orientation_pair(
             crops_90,
-            config,
-            accelerator,
-            base_lang,
-            auto_state if is_locked else None,
-            allow_auto_probe=not is_locked,
-        )
-        s270, _lang270 = self._score_orientation_crops(
             crops_270,
             config,
             accelerator,
             base_lang,
-            auto_state if is_locked else None,
+            auto_state,
             allow_auto_probe=not is_locked,
         )
         if max(s90, s270) < _ORIENT_SIDEWAYS_MIN_SCORE:
@@ -4072,10 +4416,10 @@ class OpenCVBackend:
                         config,
                         accelerator,
                         active_lang if is_locked else resolved,
-                        auto_state if is_locked else None,
+                        auto_state,
                         orientation_probe,
                         upright_lang=active_lang,
-                        upright_auto_state=auto_state if is_locked else None,
+                        upright_auto_state=auto_state,
                         allow_auto_probe_upright=not is_locked,
                         allow_auto_probe_180=not is_locked,
                         shortcircuit_on_upright=True,
@@ -4092,7 +4436,15 @@ class OpenCVBackend:
             run_with_lang: ResolvedRapidOCRLanguage | None = None
             checked_180_in_lock = False
             if auto_state is not None and not auto_state.locked:
-                with auto_state.lock:
+                sync_state = auto_state.parent if auto_state.parent is not None else auto_state
+                with sync_state.lock:
+                    if auto_state.parent is not None and auto_state.parent.locked:
+                        auto_state.resolved = auto_state.parent.resolved
+                        auto_state.detected_code = auto_state.parent.detected_code
+                        auto_state.locked = True
+                        auto_state.uncertain = auto_state.parent.uncertain
+                        if auto_state.parent.probe_hint_script:
+                            auto_state.probe_hint_script = auto_state.parent.probe_hint_script
                     if not auto_state.locked:
                         native_hint = " ".join(t.text for t in (page.native_tokens or ()) if t.text)
                         header_indices = [
@@ -4111,16 +4463,33 @@ class OpenCVBackend:
                         # in `_auto_detect_and_recognize` so hybrid non-v6 pages skip loading EN.
                         default_rec_ocr = det_ocr if has_custom_get_ocr else None
                         # When orientation isn't confirmed yet, run auto-detect into a local probe
-                        # state under `auto_state.lock` and commit monotonically ONLY after
+                        # state under `sync_state.lock` and commit monotonically ONLY after
                         # confirming the page isn't upside down (never lock then unlock!).
                         target_state = (
                             AutoLangState(
                                 failed_probe_pages=auto_state.failed_probe_pages,
                                 uncertain=auto_state.uncertain,
+                                probe_hint_script=_get_probe_hint_script(auto_state),
                             )
                             if orientation_probe is not None
                             else auto_state
                         )
+                        auto_kwargs: dict[str, Any] = {
+                            "native_text_hint": native_hint,
+                            "header_crop_indices": header_indices,
+                        }
+                        if orientation_probe is not None and all_det_boxes:
+                            horiz_boxes_180, _ = _partition_box_orientations(all_det_boxes)
+                            if len(horiz_boxes_180) >= 3:
+                                raw_h_180 = _crop_axis_boxes(bgr, horiz_boxes_180)
+                                if raw_h_180 and _accepts_kwarg(
+                                    self._auto_detect_and_recognize, "orientation_180_crops"
+                                ):
+                                    auto_kwargs["orientation_probe"] = orientation_probe
+                                    auto_kwargs["orientation_180_crops"] = (
+                                        raw_h_180,
+                                        [cv2.rotate(c, cv2.ROTATE_180) for c in raw_h_180],
+                                    )
                         txts, scores = self._auto_detect_and_recognize(
                             crops,
                             config,
@@ -4128,15 +4497,24 @@ class OpenCVBackend:
                             resolved,
                             default_rec_ocr,
                             target_state,
-                            native_text_hint=native_hint,
-                            header_crop_indices=header_indices,
+                            **auto_kwargs,
                         )
                         if orientation_probe is not None:
+                            if target_state.probe_hint_script:
+                                _record_probe_hint_script(
+                                    auto_state, target_state.probe_hint_script
+                                )
+                            rot_180 = orientation_probe.get("rotate_cw")
+                            if isinstance(rot_180, int) and rot_180 in (90, 180, 270):
+                                orientation_probe.pop("_checked_180", None)
+                                return []
+                            already_checked_180 = bool(orientation_probe.pop("_checked_180", False))
                             checked_180_in_lock = True
                             s0_lock = _weighted_rec_score(txts, scores, expected_count=len(crops))
                             non_empty_lock = sum(1 for t in txts if str(t).strip())
                             if (
-                                all_det_boxes
+                                not already_checked_180
+                                and all_det_boxes
                                 and (s0_lock < _ORIENT_HIGH_CONF_SHORTCIRCUIT or non_empty_lock < 3)
                                 and self._maybe_detect_180_rotation(
                                     all_det_boxes,
@@ -4144,7 +4522,7 @@ class OpenCVBackend:
                                     config,
                                     accelerator,
                                     resolved,
-                                    None,
+                                    auto_state,
                                     orientation_probe,
                                     upright_lang=target_state.resolved or resolved,
                                     upright_auto_state=target_state,
@@ -5157,10 +5535,10 @@ class OpenCVBackend:
         # 3. Moderate-confidence `picture` or full-page CC-validated borderless table fallback.
         if not fallback_rois and not has_doc_chart_context:
             high_chart_pics = [p for p in effective_pics if p.score >= 0.78]
+            non_pic_regions = [r for r in layout_res.regions if r.label != "picture"]
+            full_reg = LayoutRegion("image", 1.0, 0.0, 0.0, float(page_w), float(page_h))
             if not high_chart_pics:
-                full_reg = LayoutRegion("image", 1.0, 0.0, 0.0, float(page_w), float(page_h))
                 has_full_frame_photo_picture = bool(layout_res.pictures) and not effective_pics
-                non_pic_regions = [r for r in layout_res.regions if r.label != "picture"]
                 has_non_picture_region = bool(non_pic_regions)
                 tall_text_count = sum(
                     1
@@ -5202,6 +5580,25 @@ class OpenCVBackend:
                         work_gray, full_reg, min_cols=2, require_compact_col=True
                     ):
                         fallback_rois.append(full_reg)
+            elif not non_pic_regions:
+                # Standalone image/page whose ONLY layout detection is `picture` (e.g. a small
+                # cropped table screenshot with zero surrounding document text/captions/headers):
+                # allow CC-validated borderless table recovery while tagging the ROI as `"image"`
+                # so downstream extraction requires strict `detect_borderless_tables` (never the
+                # looser `build_roi_scoped_table_grid`, guarding against cropped flowchart FPs).
+                for pic in sorted(effective_pics, key=lambda r: r.score, reverse=True):
+                    pic_area = max(0.0, pic.x2 - pic.x1) * max(0.0, pic.y2 - pic.y1)
+                    if pic_area >= 0.15 * page_area and _region_has_borderless_table_layout(
+                        work_gray, pic, min_cols=2, require_compact_col=True
+                    ):
+                        fallback_rois.append(
+                            LayoutRegion("image", pic.score, pic.x1, pic.y1, pic.x2, pic.y2)
+                        )
+                        break
+                if not fallback_rois and _region_has_borderless_table_layout(
+                    work_gray, full_reg, min_cols=2, require_compact_col=True
+                ):
+                    fallback_rois.append(full_reg)
 
         if not fallback_rois:
             return []

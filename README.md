@@ -268,7 +268,7 @@ pdf2csv-tables languages remove hy
 Notes:
 - Language packs cache under `~/.local/share/pdf-to-csv-table-extractor/languages` and layout models under `<lang_dir>/layout/` (`--lang-dir` or `PDF2CSV_LANG_DIR` overrides the base directory).
 - Offline & model override env vars: `PDF2CSV_OFFLINE=1` forbids automatic downloads of uncached layout/orientation models (raising an actionable error pointing to `pdf2csv-tables layout install`), `PDF2CSV_LAYOUT_MODEL` points to a custom layout `.onnx` model, and `PDF2CSV_ORI_MODEL` points to a custom orientation `.onnx` model.
-- `--lang auto` runs `PP-OCRv6` first (English, Latin, Chinese, Japanese) and probes only models already installed locally when confidence is low. On multi-page scans starting with cover or numeric-only pages, locking waits for the first text-bearing table page.
+- `--lang auto` runs `PP-OCRv6` first (English, Latin, Chinese, Japanese) and probes only models already installed locally when confidence is low. Explicit named Latin codes (`de`, `fr`, `hu`, `ro`, `pl`, `tr`, `cs`, etc.) also share `PP-OCRv6` directly (zero extra download beyond `en`), while explicit `--lang latin` remains backed by `latin_PP-OCRv5`. On multi-page scans starting with cover or numeric-only pages, locking waits for the first text-bearing table page.
 - Arabic, Persian, and Urdu (`ar`, `fa`, `ur`) require `pip install "pdf-to-csv-table-extractor[rtl]"` (for `python-bidi`). Hebrew (`he`, built-in SVTRv2 INT8 CTC model) outputs logical Unicode directly without `[rtl]`.
 - Third-party packages can expose packs via the `pdf_table_extractor.languages` entry-point group in `pyproject.toml`.
 

@@ -977,3 +977,43 @@ def test_scan_ru_extracts_clean_cyrillic_summa_header() -> None:
     assert tbl.schema.headers[3] == "\u0421\u0443\u043c\u043c\u0430"  # Сумма
     assert all("\u0400" <= ch <= "\u04ff" for ch in tbl.schema.headers[3])
     assert len(tbl.rows) == 3
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "cross_hint", "expected_lang"),
+    [
+        ("scan_ka.pdf", "te", "ka"),
+        ("scan_te.pdf", "ka", "te"),
+    ],
+    ids=["kannada-with-telugu-hint", "telugu-with-kannada-hint"],
+)
+def test_auto_detect_cross_hint_telugu_kannada_disambiguation_e2e(
+    fixture_name: str,
+    cross_hint: str,
+    expected_lang: str,
+) -> None:
+    """Real E2E: promoting `te` or `ka` via `ocr_lang_hint` must never short-circuit <0.90 or skip
+    `extra_cands`, preserving exact Telugu vs Kannada disambiguation.
+    """
+    pdf_path = Path(__file__).parent / "fixtures" / "scanned_languages" / fixture_name
+    if (
+        not pdf_path.is_file()
+        or not _is_script_model_installed("te")
+        or not _is_script_model_installed("ka")
+    ):
+        pytest.skip("Telugu/Kannada fixtures or models not installed locally")
+
+    res = extract_tables(
+        pdf_path,
+        ExtractionConfig(
+            device="cpu",
+            text_source="ocr",
+            ocr_lang="auto",
+            ocr_lang_hint=cross_hint,
+            workers=1,
+        ),
+    )
+    assert res.detected_ocr_lang == expected_lang
+    assert res.ocr_lang_uncertain is False
+    assert len(res.groups) == 1
+    assert len(res.groups[0].rows) == 3

@@ -2,6 +2,17 @@
 
 Notable changes to `pdf-to-csv-table-extractor`.
 
+## [1.1.10] - 2026-12-29
+
+### Fixed & Improved
+- **Named Latin language packs migrated to `PP-OCRv6_rec_small` (`languages.py`, `README.md`, `docs/languages-gpu.md`):** Routed all 25 named Latin language packs (`de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`, `sv`, `da`, `fi`, `no`, `cs`, `hu`, `ro`, `tr`, `vi`, `id`, `sw`, `tl`, `ms`, `uz`, `az`, `af`, `ca`, `hr`) to the built-in `PP-OCRv6_rec_small` (`LangRec.EN`) model with zero extra model downloads, improving diacritic accuracy and degraded-scan recall across Hungarian (`ő`/`ű`), Romanian (`ă`/`ț`), Polish (`ł`), Turkish (`ı`/`ş`), Nordic (`å`/`ä`/`ö`), and Azerbaijani (`ə`). Preserved the explicit `latin` pack and regional Latin aliases on `latin_PP-OCRv5` (`LangRec.LATIN`) for backward compatibility, and updated `canonical_detected_lang_code()` to recognize both `EN` and `LATIN` hint packs.
+- **Rotated multi-page `ocr_lang="auto"` speedups & strict Indic disambiguation (`backends/opencv_backend.py`):** Added interleaved orientation/script-candidate probing (`_score_orientation_pair`, `_prioritize_probe_script`, probe hint propagation across pages) and calibrated core-candidate short-circuiting with margin checks (`_ORIENT_CORE_SHORTCIRCUIT_MARGIN`, `_AUTO_CORE_SHORT_CIRCUIT_*`) to cut rotated multi-page `auto`-language latency dramatically while tightening `ta`/`te`/`ka` script disambiguation so Indic/Georgian candidates never confuse cross-script probes.
+- **Standalone sole-`picture` cropped table screenshot recovery (`backends/opencv_backend.py`):** Added a strictly-gated fallback for standalone images (`page.source_type == "image"`) whose only layout detection is `picture` (such as tightly cropped mobile/desktop table screenshots), running CC-validated borderless/bordered recovery while keeping embedded PDF figures, charts, flowcharts, and photos at zero false-positive tables.
+- **Sparse-crop auto-language deferral (`backends/opencv_backend.py`):** Deferred `AutoLangState` locking without setting false `ocr_lang_uncertain=True` when a page yields `<= 1` OCR crop (e.g., tiny cover logos or sparse hybrid stamps), skipping wasteful non-v6 script probing until a real content page is encountered.
+
+### Testing
+- **Expanded regression & E2E coverage (`tests/`):** Added unit and real-OCR E2E tests across `tests/test_languages.py`, `tests/test_backends.py`, `tests/test_auto_language_e2e.py`, and `tests/test_layout.py`, bringing the suite to `595` tests.
+
 ## [1.1.9] - 2026-12-28
 
 ### Security & Hardening

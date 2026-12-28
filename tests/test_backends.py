@@ -209,15 +209,25 @@ def test_build_rapidocr_params_torch_non_english_onnx_and_text_score(tmp_path: P
     low_conf = build_rapidocr_params(ExtractionConfig(ocr_lang="en", min_confidence=20), _cpu_acc())
     assert low_conf["Global.text_score"] == pytest.approx(0.2)
 
-    # 2. Non-English Latin/Cyrillic on PyTorch ROCm picks PP-OCRv4/mobile (valid Torch weights!)
-    #    and omits unused Cls.engine_type since Global.use_cls=False.
+    # 2. Migrated named Latin (`de`) on PyTorch ROCm picks PP-OCRv6/small (valid Torch weights!),
+    #    while explicit `latin` & Cyrillic (`ru`) pick PP-OCRv4/mobile, and all omit unused
+    #    Cls.engine_type since Global.use_cls=False.
     de_torch = build_rapidocr_params(ExtractionConfig(ocr_lang="de"), rocm_torch_acc)
     assert de_torch["Det.engine_type"] == EngineType.TORCH
     assert de_torch["Rec.engine_type"] == EngineType.TORCH
-    assert de_torch["Rec.ocr_version"] == OCRVersion.PPOCRV4
-    assert de_torch["Rec.model_type"] == ModelType.MOBILE
+    assert de_torch["Rec.ocr_version"] == OCRVersion.PPOCRV6
+    assert de_torch["Rec.model_type"] == ModelType.SMALL
     assert "Rec.model_path" not in de_torch
     assert "Cls.engine_type" not in de_torch
+
+    for v4_torch_lang in ("latin", "ru"):
+        v4_torch = build_rapidocr_params(ExtractionConfig(ocr_lang=v4_torch_lang), rocm_torch_acc)
+        assert v4_torch["Det.engine_type"] == EngineType.TORCH
+        assert v4_torch["Rec.engine_type"] == EngineType.TORCH
+        assert v4_torch["Rec.ocr_version"] == OCRVersion.PPOCRV4
+        assert v4_torch["Rec.model_type"] == ModelType.MOBILE
+        assert "Rec.model_path" not in v4_torch
+        assert "Cls.engine_type" not in v4_torch
 
     # 2b. High explicit --dpi scales Global.max_side_len up (capped at 4096).
     assert (
@@ -2214,7 +2224,7 @@ def test_rec_cache_deduplicates_ppocrv6_onnx_scripts_and_isolates_distinct_model
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Important #1: `en`, `ja`, `zh`, `zh_tw` share ONE cached `PP-OCRv6_rec_small.onnx`
-    session on ONNX while `ar`/`he`/`ru`/`th`/`el`/`de` get distinct keys, and Torch or
+    session on ONNX while `ar`/`he`/`ru`/`th`/`el`/`latin` get distinct keys, and Torch or
     `model_path=None` preserves `lang_rec`/`ocr_version`/`model_type` in the cache key.
     """
     from rapidocr import LangRec
@@ -2265,7 +2275,7 @@ def test_rec_cache_deduplicates_ppocrv6_onnx_scripts_and_isolates_distinct_model
         ("ru", LangRec.CYRILLIC, tmp_path / "cyrillic.onnx", None, "zero"),
         ("th", LangRec.TH, tmp_path / "th.onnx", None, "zero"),
         ("el", LangRec.EL, tmp_path / "el.onnx", None, "zero"),
-        ("de", LangRec.LATIN, tmp_path / "latin.onnx", None, "zero"),
+        ("latin", LangRec.LATIN, tmp_path / "latin.onnx", None, "zero"),
     ]
     distinct_keys = [v6_keys[0]]
     for _code, lrec, mpath, kpath, pmode in distinct_specs:
@@ -4515,11 +4525,13 @@ def test_real_orientation_probing_sideways_180_auto_probe_and_hybrid_fallback(
         is True
     )
     assert probe_270 == {"rotate_cw": 270}
-    # For 270° crops, "ar" scored 0.94 >= 0.90 and broke before probing "cyrillic";
-    # auto_state remains completely untainted.
-    assert probed_cands == ["ar", "cyrillic", "ar"]
+    # Interleaved paired probing tests "ar" on (90°, 270°) first -> 270° scores 0.94 >= 0.90
+    # and breaks immediately without ever probing "cyrillic"; auto_state stays unlocked while
+    # recording `probe_hint_script="ar"` to prioritize Arabic first on the next call.
+    assert probed_cands == ["ar", "ar"]
     assert auto_unlocked.locked is False
     assert auto_unlocked.detected_code is None
+    assert auto_unlocked.probe_hint_script == "ar"
 
     # 2c. Min-score rejection when both 90° and 270° are < _ORIENT_SIDEWAYS_MIN_SCORE (0.45).
     monkeypatch.setattr(
@@ -6188,3 +6200,574 @@ def test_zero_table_fallback_live_borderless_prose_rejected_diagnostic(
     assert res.groups == []
     assert res.zero_table_fallback_pages == 1
     assert res.borderless_prose_rejected >= 1
+
+
+def test_auto_lang_sparse_crop_skips_probe_without_uncertain_while_tiny_foreign_table_still_detects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Problem #1 regression: 1 stray logo/footer crop skips non-v6 probing and defers without
+    setting `uncertain=True`, while legitimate tiny 2-cell / 2x2 foreign-script tables still probe.
+    """
+    import numpy as np
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+    from pdf_table_extractor.backends.opencv_backend import AutoLangState, OpenCVBackend
+    from pdf_table_extractor.languages import resolve_rapidocr_config
+
+    backend = OpenCVBackend()
+    acc = _cpu_acc()
+    cfg = ExtractionConfig(device="cpu", ocr_lang="auto")
+    v6_cfg = resolve_rapidocr_config("en")
+    ru_cfg = resolve_rapidocr_config("ru")
+    he_cfg = resolve_rapidocr_config("he")
+    ar_cfg = resolve_rapidocr_config("ar")
+
+    probed: list[str] = []
+    monkeypatch.setattr(
+        ob, "list_installed_auto_probe_candidates", lambda **_kw: (["cyrillic", "ar", "he"], ["ka"])
+    )
+
+    def _probe_empty(
+        _c: Any, code: str, *_a: Any, **_kw: Any
+    ) -> tuple[float, int, Any, str, list[str], list[float], Any, list[int]]:
+        probed.append(code)
+        return (0.0, 0, ru_cfg, "", [""], [0.0], None, [])
+
+    monkeypatch.setattr(backend, "_probe_candidate_rec", _probe_empty)
+
+    # 1. Lone low-conf cover/footer logo crop (len == 1) -> 0 probes, unlocked, uncertain=False!
+    monkeypatch.setattr(backend, "_recognize_crops_with_lang", lambda *_a, **_kw: (["X"], [0.42]))
+    st_one = AutoLangState()
+    txts, scores = backend._auto_detect_and_recognize(
+        [np.full((32, 90, 3), 255, dtype=np.uint8)], cfg, acc, v6_cfg, None, st_one
+    )
+    assert txts == ["X"] and scores == [0.42]
+    assert probed == []
+    assert st_one.locked is False
+    assert st_one.uncertain is False
+    assert st_one.failed_probe_pages == 0
+
+    # 2. Empty crops list -> clean no-op without uncertain.
+    st_empty = AutoLangState()
+    assert backend._auto_detect_and_recognize([], cfg, acc, v6_cfg, None, st_empty) == ([], [])
+    assert st_empty.uncertain is False
+
+    # 3. 2 crops: 1 clean page number ("1") + 1 tiny square logo (24x24) -> 0 probes, not uncertain.
+    monkeypatch.setattr(
+        backend, "_recognize_crops_with_lang", lambda *_a, **_kw: (["1", "?"], [0.98, 0.30])
+    )
+    st_logo = AutoLangState()
+    backend._auto_detect_and_recognize(
+        [
+            np.full((24, 30, 3), 255, dtype=np.uint8),
+            np.full((24, 24, 3), 255, dtype=np.uint8),
+        ],
+        cfg,
+        acc,
+        v6_cfg,
+        None,
+        st_logo,
+    )
+    assert probed == []
+    assert st_logo.locked is False
+    assert st_logo.uncertain is False
+
+    # 4a. Tiny 2x2 Russian table (2 headers + 2 numbers -> 4 crops) MUST still probe & lock "ru".
+    probed.clear()
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda *_a, **_kw: (["??", "??", "10", "20"], [0.25, 0.30, 0.98, 0.99]),
+    )
+
+    def _probe_ru_2x2(
+        _c: Any, code: str, *_a: Any, **_kw: Any
+    ) -> tuple[float, int, Any, str, list[str], list[float], Any, list[int]]:
+        probed.append(code)
+        if code == "cyrillic":
+            return (
+                0.95,
+                9,
+                ru_cfg,
+                "Товар Цена",
+                ["Товар", "Цена", "10", "20"],
+                [0.96, 0.94, 0.98, 0.99],
+                None,
+                [0, 1],
+            )
+        return (0.0, 0, ru_cfg, "", [""] * 4, [0.0] * 4, None, [])
+
+    monkeypatch.setattr(backend, "_probe_candidate_rec", _probe_ru_2x2)
+    st_ru_2x2 = AutoLangState()
+    backend._auto_detect_and_recognize(
+        [np.full((28, 100, 3), 255, dtype=np.uint8) for _ in range(4)],
+        cfg,
+        acc,
+        v6_cfg,
+        None,
+        st_ru_2x2,
+    )
+    assert probed == ["cyrillic"]
+    assert st_ru_2x2.locked is True
+    assert st_ru_2x2.detected_code == "ru"
+    assert st_ru_2x2.uncertain is False
+
+    # 4b. Tiny 2-cell Hebrew header (only 2 wide crops) MUST still probe & lock "he".
+    probed.clear()
+    monkeypatch.setattr(
+        backend, "_recognize_crops_with_lang", lambda *_a, **_kw: (["", ""], [0.10, 0.12])
+    )
+
+    def _probe_he_2(
+        _c: Any, code: str, *_a: Any, **_kw: Any
+    ) -> tuple[float, int, Any, str, list[str], list[float], Any, list[int]]:
+        probed.append(code)
+        if code == "he":
+            return (
+                0.86,
+                11,
+                he_cfg,
+                "שם המוצר מחיר",
+                ["שם המוצר", "מחיר"],
+                [0.87, 0.85],
+                None,
+                [0, 1],
+            )
+        return (0.0, 0, ru_cfg, "", ["", ""], [0.0, 0.0], None, [])
+
+    monkeypatch.setattr(backend, "_probe_candidate_rec", _probe_he_2)
+    st_he_2 = AutoLangState()
+    backend._auto_detect_and_recognize(
+        [
+            np.full((28, 120, 3), 255, dtype=np.uint8),
+            np.full((28, 90, 3), 255, dtype=np.uint8),
+        ],
+        cfg,
+        acc,
+        v6_cfg,
+        None,
+        st_he_2,
+    )
+    assert "he" in probed
+    assert st_he_2.locked is True
+    assert st_he_2.detected_code == "he"
+    assert st_he_2.uncertain is False
+
+    # 4c. 2 crops: 1 numeric ("100") + 1 wide Arabic header ("اسم المنتج") MUST probe & lock "ar".
+    probed.clear()
+    monkeypatch.setattr(
+        backend, "_recognize_crops_with_lang", lambda *_a, **_kw: (["100", "??"], [0.98, 0.25])
+    )
+
+    def _probe_ar_2(
+        _c: Any, code: str, *_a: Any, **_kw: Any
+    ) -> tuple[float, int, Any, str, list[str], list[float], Any, list[int]]:
+        probed.append(code)
+        # cand_probe_crops is sorted lowest-v6-score first: index 0 is the Arabic header (v6=0.25).
+        if code == "ar":
+            return (0.95, 9, ar_cfg, "اسم المنتج", ["اسم المنتج", "100"], [0.95, 0.98], None, [0])
+        return (0.0, 0, ru_cfg, "", ["", ""], [0.0, 0.0], None, [])
+
+    monkeypatch.setattr(backend, "_probe_candidate_rec", _probe_ar_2)
+    st_ar_2 = AutoLangState()
+    backend._auto_detect_and_recognize(
+        [
+            np.full((28, 50, 3), 255, dtype=np.uint8),
+            np.full((28, 140, 3), 255, dtype=np.uint8),
+        ],
+        cfg,
+        acc,
+        v6_cfg,
+        None,
+        st_ar_2,
+    )
+    assert "ar" in probed
+    assert st_ar_2.locked is True
+    assert st_ar_2.detected_code == "ar"
+    assert st_ar_2.uncertain is False
+
+
+def test_auto_lang_rotated_180_interleaving_core_shortcircuit_and_degraded_winner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Problem #4 regression: interleaved 180° check stops immediately without probing all packs,
+    core scripts short-circuit & skip extra_cands, noisy non-v6 scans (0.64-0.71) lock cleanly
+    when credible, and cloned tentative AutoLangState inherits parent lock.
+    """
+    import numpy as np
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+    from pdf_table_extractor.backends.opencv_backend import (
+        AutoLangState,
+        OpenCVBackend,
+        _clone_tentative_auto_state,
+    )
+    from pdf_table_extractor.languages import resolve_rapidocr_config
+
+    backend = OpenCVBackend()
+    acc = _cpu_acc()
+    cfg = ExtractionConfig(device="cpu", ocr_lang="auto")
+    v6_cfg = resolve_rapidocr_config("en")
+    ar_cfg = resolve_rapidocr_config("ar")
+    crops6 = [np.full((32, 140, 3), 255, dtype=np.uint8) for _ in range(6)]
+    raw_h = [np.full((32, 140, 3), 200, dtype=np.uint8) for _ in range(4)]
+    rot_180 = [np.full((32, 140, 3), 100, dtype=np.uint8) for _ in range(4)]
+
+    monkeypatch.setattr(
+        ob,
+        "list_installed_auto_probe_candidates",
+        lambda **_kw: (["cyrillic", "ar", "ko", "he"], ["ta", "te", "ka"]),
+    )
+
+    # 1. Upside-down English detected by v6 on crops_180 with ZERO non-v6 probes!
+    probed: list[str] = []
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda c, *_a, **_kw: (
+            (["Product", "Category", "Qty", "Total"][: len(c)], [0.95] * len(c))
+            if int(c[0][0, 0, 0]) == 100
+            else (["?"] * len(c), [0.30] * len(c))
+        ),
+    )
+
+    def _probe_zero(
+        _c: Any, code: str, *_a: Any, **_kw: Any
+    ) -> tuple[float, int, Any, str, list[str], list[float], Any, list[int]]:
+        probed.append(code)
+        return (0.0, 0, ar_cfg, "", [""], [0.0], None, [])
+
+    monkeypatch.setattr(backend, "_probe_candidate_rec", _probe_zero)
+    ori_en: dict[str, Any] = {}
+    st_en = AutoLangState()
+    backend._auto_detect_and_recognize(
+        crops6,
+        cfg,
+        acc,
+        v6_cfg,
+        None,
+        st_en,
+        orientation_probe=ori_en,
+        orientation_180_crops=(raw_h, rot_180),
+    )
+    assert ori_en.get("rotate_cw") == 180
+    assert probed == []
+    assert st_en.locked is False
+
+    # 2. Upside-down Arabic stops on `ar` 180° (skips ko, he, ta, te, ka) & records probe hint.
+    probed.clear()
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda c, *_a, **_kw: (["?"] * len(c), [0.30] * len(c)),
+    )
+
+    def _probe_ar_180(
+        c: list[np.ndarray], code: str, *_a: Any, **_kw: Any
+    ) -> tuple[float, int, Any, str, list[str], list[float], Any, list[int]]:
+        probed.append(code)
+        if code == "ar" and int(c[0][0, 0, 0]) == 100:
+            return (
+                0.95,
+                24,
+                ar_cfg,
+                "اسم المنتج الفئة الكمية",
+                ["اسم المنتج", "الفئة", "الكمية", "السعر"][: len(c)],
+                [0.95] * len(c),
+                None,
+                list(range(len(c))),
+            )
+        return 0.0, 0, ar_cfg, "", [""] * len(c), [0.0] * len(c), None, []
+
+    monkeypatch.setattr(backend, "_probe_candidate_rec", _probe_ar_180)
+    ori_ar: dict[str, Any] = {}
+    st_ar180 = AutoLangState()
+    backend._auto_detect_and_recognize(
+        crops6,
+        cfg,
+        acc,
+        v6_cfg,
+        None,
+        st_ar180,
+        orientation_probe=ori_ar,
+        orientation_180_crops=(raw_h, rot_180),
+    )
+    assert ori_ar.get("rotate_cw") == 180
+    assert st_ar180.probe_hint_script == "ar"
+    assert probed == ["cyrillic", "cyrillic", "ar", "ar"]  # never probed ko/he/ta/te/ka!
+
+    # 3. Core short-circuit (>= 0.80, chars >= 15, margin >= 0.30) stops on `ar`, skipping rest.
+    probed.clear()
+
+    def _probe_core_sc(
+        c: list[np.ndarray], code: str, *_a: Any, **_kw: Any
+    ) -> tuple[float, int, Any, str, list[str], list[float], Any, list[int]]:
+        probed.append(code)
+        if code == "ar":
+            return (
+                0.83,
+                20,
+                ar_cfg,
+                "اسم المنتج الفئة الكمية",
+                ["اسم المنتج"] * len(c),
+                [0.83] * len(c),
+                None,
+                list(range(len(c))),
+            )
+        return (0.0, 0, ar_cfg, "", [""] * len(c), [0.0] * len(c), None, [])
+
+    monkeypatch.setattr(backend, "_probe_candidate_rec", _probe_core_sc)
+    st_core_sc = AutoLangState()
+    backend._auto_detect_and_recognize(crops6, cfg, acc, v6_cfg, None, st_core_sc)
+    assert probed == ["cyrillic", "ar"]
+    assert st_core_sc.locked is True
+    assert st_core_sc.detected_code == "ar"
+
+    # 4. Degraded noisy Arabic (score=0.67, chars=16, margin=+0.37, low-v6 median=0.67>=0.55) locks.
+    probed.clear()
+
+    def _probe_deg(
+        c: list[np.ndarray], code: str, *_a: Any, **_kw: Any
+    ) -> tuple[float, int, Any, str, list[str], list[float], Any, list[int]]:
+        probed.append(code)
+        if code == "ar":
+            return (
+                0.67,
+                16,
+                ar_cfg,
+                "اسم المنتج الفئة الكمية",
+                ["اسم المنتج"] * len(c),
+                [0.67] * len(c),
+                None,
+                list(range(len(c))),
+            )
+        return (0.0, 0, ar_cfg, "", [""] * len(c), [0.0] * len(c), None, [])
+
+    monkeypatch.setattr(backend, "_probe_candidate_rec", _probe_deg)
+    st_deg = AutoLangState()
+    backend._auto_detect_and_recognize(crops6, cfg, acc, v6_cfg, None, st_deg)
+    assert st_deg.locked is True
+    assert st_deg.detected_code == "ar"
+    assert st_deg.uncertain is False
+
+    # 5. Cloned tentative AutoLangState preserves root parent reference & probe hint.
+    root = AutoLangState(probe_hint_script="ar")
+    clone = _clone_tentative_auto_state(root)
+    assert clone is not None and clone.parent is root and clone.probe_hint_script == "ar"
+    root.locked = True
+    root.detected_code = "ar"
+    root.resolved = ar_cfg
+    assert _clone_tentative_auto_state(root) is root
+
+    # 6. Promoted extra scripts (te/ka moved into core_cands[0] via hint) MUST NOT trigger <0.90
+    #    core short-circuit or `core_clearly_won` skipping remaining extra_cands!
+    te_cfg = resolve_rapidocr_config("te")
+    ka_cfg = resolve_rapidocr_config("ka")
+
+    # 6a. Promoted `te` (0.85) on a Kannada page must still probe `ka` (0.96) in extra_cands.
+    probed.clear()
+    monkeypatch.setattr(
+        ob,
+        "list_installed_auto_probe_candidates",
+        lambda **_kw: (["te", "cyrillic"], ["ta", "ka"]),
+    )
+
+    def _probe_promoted_te(
+        c: list[np.ndarray], code: str, *_a: Any, **_kw: Any
+    ) -> tuple[float, int, Any, str, list[str], list[float], Any, list[int]]:
+        probed.append(code)
+        if code == "te":
+            return (
+                0.85,
+                24,
+                te_cfg,
+                "తెలుగు",
+                ["తెలుగు"] * len(c),
+                [0.85] * len(c),
+                None,
+                list(range(len(c))),
+            )
+        if code == "ka":
+            return (
+                0.96,
+                24,
+                ka_cfg,
+                "ಕನ್ನಡ",
+                ["ಕನ್ನಡ"] * len(c),
+                [0.96] * len(c),
+                None,
+                list(range(len(c))),
+            )
+        return (0.0, 0, ar_cfg, "", [""] * len(c), [0.0] * len(c), None, [])
+
+    monkeypatch.setattr(backend, "_probe_candidate_rec", _probe_promoted_te)
+    st_prom_te = AutoLangState()
+    backend._auto_detect_and_recognize(crops6, cfg, acc, v6_cfg, None, st_prom_te)
+    assert "ka" in probed
+    assert st_prom_te.locked is True
+    assert st_prom_te.detected_code == "ka"
+
+    # 6b. Promoted `ka` (0.79) on a Telugu page must NOT skip `extra_cands` (`te` at 0.99 wins).
+    probed.clear()
+    monkeypatch.setattr(
+        ob,
+        "list_installed_auto_probe_candidates",
+        lambda **_kw: (["ka", "cyrillic"], ["ta", "te"]),
+    )
+
+    def _probe_promoted_ka(
+        c: list[np.ndarray], code: str, *_a: Any, **_kw: Any
+    ) -> tuple[float, int, Any, str, list[str], list[float], Any, list[int]]:
+        probed.append(code)
+        if code == "ka":
+            return (
+                0.79,
+                22,
+                ka_cfg,
+                "ಕನ್ನಡ",
+                ["ಕನ್ನಡ"] * len(c),
+                [0.79] * len(c),
+                None,
+                list(range(len(c))),
+            )
+        if code == "te":
+            return (
+                0.99,
+                24,
+                te_cfg,
+                "తెలుగు",
+                ["తెలుగు"] * len(c),
+                [0.99] * len(c),
+                None,
+                list(range(len(c))),
+            )
+        return (0.0, 0, ar_cfg, "", [""] * len(c), [0.0] * len(c), None, [])
+
+    monkeypatch.setattr(backend, "_probe_candidate_rec", _probe_promoted_ka)
+    st_prom_ka = AutoLangState()
+    backend._auto_detect_and_recognize(crops6, cfg, acc, v6_cfg, None, st_prom_ka)
+    assert "te" in probed
+    assert st_prom_ka.locked is True
+    assert st_prom_ka.detected_code == "te"
+
+    # 7. Post-loop 180° fallback must compare against best upright candidate weighted score (not
+    #    just v6): upright non-qualifying candidate at sa_cand=0.72 + wb_180=0.76 (margin 0.04 <
+    #    0.10) MUST NOT falsely trigger rotate_cw=180!
+    probed.clear()
+    monkeypatch.setattr(ob, "list_installed_auto_probe_candidates", lambda **_kw: (["ar"], []))
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda c, *_a, **_kw: (["?"] * len(c), [0.15] * len(c)),
+    )
+
+    def _probe_post_loop_guard(
+        c: list[np.ndarray], code: str, *_a: Any, **_kw: Any
+    ) -> tuple[float, int, Any, str, list[str], list[float], Any, list[int]]:
+        probed.append(code)
+        if int(c[0][0, 0, 0]) == 100:
+            # 180° batch scores 0.76 (>= 0.75 min, < 0.78 core short-circuit -> reaches post-loop).
+            return (
+                0.76,
+                16,
+                ar_cfg,
+                "اسم المنتج",
+                ["اسم المنتج"] * len(c),
+                [0.76] * len(c),
+                None,
+                list(range(len(c))),
+            )
+        # Upright batch has weighted score 0.72, but fails `qualifies` (e.g. score=0.63 < 0.64).
+        return (
+            0.63,
+            16,
+            ar_cfg,
+            "اسم المنتج",
+            ["اسم المنتج"] * len(c),
+            [0.72] * len(c),
+            None,
+            list(range(len(c))),
+        )
+
+    monkeypatch.setattr(backend, "_probe_candidate_rec", _probe_post_loop_guard)
+    ori_guard: dict[str, Any] = {}
+    st_guard = AutoLangState()
+    backend._auto_detect_and_recognize(
+        crops6,
+        cfg,
+        acc,
+        v6_cfg,
+        None,
+        st_guard,
+        orientation_probe=ori_guard,
+        orientation_180_crops=(raw_h, rot_180),
+    )
+    assert "rotate_cw" not in ori_guard
+    assert ori_guard.get("_checked_180") is True
+
+    # 8. `_score_orientation_pair` core short-circuit MUST check `abs(best_a - best_b)` (not just
+    #    the single candidate's `win_w - lose_w`): when v6 scores `best_a=0.78, best_b=0.20`, a
+    #    core candidate scoring `(0.50, 0.80)` has only a `0.02` overall margin (`0.78` vs `0.80`)
+    #    and must NOT prematurely short-circuit before probing the true script (`ar` at `0.97`).
+    probed.clear()
+    monkeypatch.setattr(
+        ob,
+        "list_installed_auto_probe_candidates",
+        lambda **_kw: (["cyrillic", "ar"], []),
+    )
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda c, *_a, **_kw: (
+            (["Product", "Category", "Qty", "Total"][: len(c)], [0.78] * len(c))
+            if int(c[0][0, 0, 0]) == 200
+            else (["?"] * len(c), [0.20] * len(c))
+        ),
+    )
+
+    def _probe_opposite_orient_guard(
+        c: list[np.ndarray], code: str, *_a: Any, **_kw: Any
+    ) -> tuple[float, int, Any, str, list[str], list[float], Any, list[int]]:
+        probed.append(code)
+        is_b = int(c[0][0, 0, 0]) == 100
+        if code == "cyrillic":
+            sc = 0.80 if is_b else 0.50
+            return (
+                sc,
+                20,
+                v6_cfg,
+                "Наименование товара",
+                ["Наименование", "Категория", "Кол-во", "Итого"][: len(c)],
+                [sc] * len(c),
+                None,
+                list(range(len(c))),
+            )
+        if code == "ar":
+            sc = 0.97 if is_b else 0.20
+            return (
+                sc,
+                24,
+                ar_cfg,
+                "اسم المنتج الفئة الكمية",
+                ["اسم المنتج", "الفئة", "الكمية", "السعر"][: len(c)],
+                [sc] * len(c),
+                None,
+                list(range(len(c))),
+            )
+        return (0.0, 0, ar_cfg, "", [""] * len(c), [0.0] * len(c), None, [])
+
+    monkeypatch.setattr(backend, "_probe_candidate_rec", _probe_opposite_orient_guard)
+    st_pair = AutoLangState()
+    sa_pair, sb_pair = backend._score_orientation_pair(
+        raw_h,
+        rot_180,
+        cfg,
+        acc,
+        v6_cfg,
+        st_pair,
+        allow_auto_probe=True,
+    )
+    assert probed == ["cyrillic", "cyrillic", "ar", "ar"]
+    assert sa_pair == pytest.approx(0.78)
+    assert sb_pair == pytest.approx(0.97)
+    assert st_pair.probe_hint_script == "ar"

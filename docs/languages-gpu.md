@@ -6,7 +6,8 @@ OCR defaults to English (`en`). Built-in packs cover 51 languages across 15 Rapi
 
 | Script group | Built-in language codes | Notes |
 | :--- | :--- | :--- |
-| English & Global Latin | `en`, `latin`, `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`, `sv`, `da`, `fi`, `no`, `cs`, `hu`, `ro`, `tr`, `vi`, `id`, `ms`, `tl`, `sw`, `uz`, `az`, `af`, `ca`, `hr` | Handled by default `PP-OCRv6` in one pass |
+| English & Named Latin | `en`, `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`, `sv`, `da`, `fi`, `no`, `cs`, `hu`, `ro`, `tr`, `vi`, `id`, `ms`, `tl`, `sw`, `uz`, `az`, `af`, `ca`, `hr` | Routed directly to `PP-OCRv6` (`PP-OCRv6_rec_small`) in both `--lang auto` and explicit `--lang <code>` modes (no separate model download beyond `en`) |
+| Latin (legacy / regional aliases) | `latin` (aliases: `sk`, `sl`, `lt`, `lv`, `et`, `is`, …) | Dedicated RapidOCR `LATIN` (`latin_PP-OCRv5`) model retained for explicit `--lang latin` and regional aliases |
 | Chinese & Japanese | `zh`, `zh_tw`, `ja` | Handled by default `PP-OCRv6` in one pass |
 | Cyrillic & East Slavic | `cyrillic`, `ru`, `uk`, `bg`, `sr`, `be`, `eslav` | Dedicated Cyrillic/East Slavic recognition models |
 | Arabic script (RTL) | `ar`, `fa`, `ur` | Requires `pip install "pdf-to-csv-table-extractor[rtl]"` |

@@ -2,6 +2,14 @@
 
 Full release history: [CHANGELOG.md on GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/CHANGELOG.md).
 
+## 1.1.10 — 2026-12-29
+
+- Migrated all 25 named Latin language packs (`de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`, `sv`, `da`, `fi`, `no`, `cs`, `hu`, `ro`, `tr`, `vi`, `id`, `sw`, `tl`, `ms`, `uz`, `az`, `af`, `ca`, `hr`) to the default `PP-OCRv6_rec_small` (`LangRec.EN`) model, improving diacritics and degraded-scan recall (Hungarian, Romanian, Polish, Turkish, Nordic, Azerbaijani) with zero extra downloads while preserving explicit `--lang latin` and regional aliases on `latin_PP-OCRv5` (`languages.py`, `README.md`, `docs/languages-gpu.md`).
+- Accelerated rotated multi-page `ocr_lang="auto"` extraction with interleaved orientation/script probing (`_score_orientation_pair`), probe-hint reuse, margin-guarded core short-circuiting, and stricter `ta`/`te`/`ka` Indic/Georgian disambiguation (`opencv_backend.py`).
+- Added CC-validated sole-`picture` fallback strictly for standalone `"image"` inputs so tightly cropped table screenshots recover cleanly with zero chart, flowchart, or photo regressions (`opencv_backend.py`).
+- Deferred `AutoLangState` locking on sparse-crop pages (`<= 1` crop, such as tiny cover logos) without triggering false `ocr_lang_uncertain=True` or unnecessary non-v6 script probes (`opencv_backend.py`).
+- Expanded unit and real-OCR E2E coverage across `test_languages.py`, `test_backends.py`, `test_auto_language_e2e.py`, and `test_layout.py` (`595` tests).
+
 ## 1.1.9 — 2026-12-28
 
 - Hardened model downloads and offline execution with a shared `_download_utils.py` (`StrictHTTPSRedirectHandler`, streaming `max_bytes` + SHA-256 atomic `.part` installs, and unified `PDF2CSV_OFFLINE=1` enforcement across `languages.py`, `layout.py`, and `opencv_backend.py`), read-only `PDF2CSV_LANG_DIR` cached det/rec resolution, Arabic BOM `0xFEFC` fix, and `rec_img_shape`/path-traversal validation.

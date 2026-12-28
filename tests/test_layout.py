@@ -4326,3 +4326,143 @@ def test_layout_and_ori_malformed_onnx_outputs_handled_cleanly(
     res = det.detect(rgb, score_threshold=0.45)
     assert len(res.regions) == 1
     assert res.tables[0].label == "table"
+
+
+def test_sole_picture_cropped_table_screenshot_recovers_table_and_blocks_doc_charts_and_flowcharts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Problem #3 regression: standalone cropped table screenshot (~690x150) whose ONLY layout
+    detection is `picture` (score >= 0.78, area < 85%, zero non-picture regions) runs CC-validated
+    borderless fallback and extracts the table, while document charts (with any non-picture region)
+    and cropped flowcharts (rejected by strict `detect_borderless_tables`) still yield 0 tables.
+    """
+    _forbid_network_and_onnx(monkeypatch)
+    _noop_deskew(monkeypatch)
+
+    # Render a realistic ~690x150 cropped 4x4 borderless table screenshot (clear 4-col CC bands).
+    w, h = 690, 150
+    arr = np.full((h, w, 3), 255, dtype=np.uint8)
+    row_ys = (14, 46, 78, 110)
+    col_spans = ((18, 220), (285, 360), (425, 500), (565, 650))
+    for ry in row_ys:
+        for cx1, cx2 in col_spans:
+            for gx in range(cx1, cx2, 10):
+                arr[ry : ry + 16, gx : min(gx + 5, cx2)] = 25
+    screenshot_img = Image.fromarray(arr)
+    sole_pic = LayoutRegion("picture", 0.90, 20.0, 12.0, 668.0, 138.0)  # ~79% of 690x150
+
+    table_tokens = [
+        OcrToken("Показатель", 20, 14, 210, 32, 0.98),
+        OcrToken("2024", 288, 14, 355, 32, 0.99),
+        OcrToken("2025", 428, 14, 495, 32, 0.99),
+        OcrToken("Изм.", 568, 14, 640, 32, 0.98),
+        OcrToken("Выручка", 20, 46, 175, 64, 0.98),
+        OcrToken("1240", 288, 46, 355, 64, 0.99),
+        OcrToken("1580", 428, 46, 495, 64, 0.99),
+        OcrToken("+27%", 568, 46, 645, 64, 0.99),
+        OcrToken("Прибыль", 20, 78, 180, 96, 0.98),
+        OcrToken("310", 288, 78, 345, 96, 0.99),
+        OcrToken("420", 428, 78, 485, 96, 0.99),
+        OcrToken("+35%", 568, 78, 645, 96, 0.99),
+        OcrToken("Чистая", 20, 110, 165, 128, 0.98),
+        OcrToken("215", 288, 110, 345, 128, 0.99),
+        OcrToken("298", 428, 110, 485, 128, 0.99),
+        OcrToken("+39%", 568, 110, 645, 128, 0.99),
+    ]
+
+    ocr_calls = 0
+
+    def _fake_ocr(*_a: Any, **_kw: Any) -> list[OcrToken]:
+        nonlocal ocr_calls
+        ocr_calls += 1
+        return list(table_tokens)
+
+    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _fake_ocr)
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda _rgb, **_kw: PageLayoutResult((sole_pic,), (), (sole_pic,), ())
+        ),
+    )
+    _mock_opened_pages(
+        monkeypatch, [PageImage(1, 0, screenshot_img, w, h, "image")], estimated_ocr_pages=1
+    )
+
+    # 1. Sole `picture` (0 non-picture regions) recovers the 4x4 table via CC-validated fallback!
+    res = extract_tables(
+        "ru_crop_690x150.png",
+        ExtractionConfig(
+            device="cpu", layout="auto", borderless_tables=True, auto_rotate=False, workers=1
+        ),
+        backend=OpenCVBackend(),
+    )
+    assert ocr_calls == 1
+    assert res.ocr_invoked_pages == 1
+    assert res.zero_table_fallback_pages == 1
+    assert len(res.groups) == 1
+    assert res.groups[0].csv_rows() == [
+        ["Показатель", "2024", "2025", "Изм."],
+        ["Выручка", "1240", "1580", "+27%"],
+        ["Прибыль", "310", "420", "+35%"],
+        ["Чистая", "215", "298", "+39%"],
+    ]
+
+    # 2. Guardrail A: Same high-confidence `picture` accompanied by ANY non-picture document
+    #    region (e.g. body text) MUST NOT trigger sole-picture fallback (0 OCR calls, 0 tables).
+    ocr_calls = 0
+    doc_txt = LayoutRegion("text", 0.85, 20.0, 2.0, 220.0, 12.0)
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda _rgb, **_kw: PageLayoutResult((sole_pic, doc_txt), (), (sole_pic,), ())
+        ),
+    )
+    _mock_opened_pages(
+        monkeypatch, [PageImage(1, 0, screenshot_img, w, h, "image")], estimated_ocr_pages=1
+    )
+    res_doc = extract_tables(
+        "doc_chart.png",
+        ExtractionConfig(
+            device="cpu", layout="auto", borderless_tables=True, auto_rotate=False, workers=1
+        ),
+        backend=OpenCVBackend(),
+    )
+    assert ocr_calls == 0
+    assert res_doc.groups == []
+
+    # 3. Guardrail B: Sole-picture ROI tagged `"image"` MUST require strict
+    #    `detect_borderless_tables` (never `build_roi_scoped_table_grid`) -> scattered flowchart
+    #    tokens yield 0 false positives!
+    ocr_calls = 0
+    flowchart_tokens = [
+        OcrToken("Start Pipeline", 20, 14, 180, 32, 0.97),
+        OcrToken("Validate Input Schema", 220, 44, 460, 62, 0.97),
+        OcrToken("Branch A", 30, 76, 150, 94, 0.97),
+        OcrToken("Branch B", 510, 76, 650, 94, 0.97),
+        OcrToken("Merge Outputs & Notify", 210, 112, 470, 130, 0.97),
+    ]
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_run_selective_page_ocr",
+        lambda *_a, **_kw: list(flowchart_tokens),
+    )
+    monkeypatch.setattr(
+        OpenCVBackend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda _rgb, **_kw: PageLayoutResult((sole_pic,), (), (sole_pic,), ())
+        ),
+    )
+    _mock_opened_pages(
+        monkeypatch, [PageImage(1, 0, screenshot_img, w, h, "image")], estimated_ocr_pages=1
+    )
+    res_flow = extract_tables(
+        "cropped_flowchart.png",
+        ExtractionConfig(
+            device="cpu", layout="auto", borderless_tables=True, auto_rotate=False, workers=1
+        ),
+        backend=OpenCVBackend(),
+    )
+    assert res_flow.groups == []
