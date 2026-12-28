@@ -129,10 +129,13 @@ def test_skewed_scan_e2e(skewed_pdf: Path) -> None:
 
     assert len(result.groups) == 1
     group = result.groups[0]
+    assert group.schema.has_header is True
     assert group.schema.num_columns == 3
-    all_text = " ".join(c for r in group.csv_rows() for c in r)
-    assert "Keyboard" in all_text
-    assert "Monitor" in all_text
+    assert group.csv_rows() == [
+        ["Item", "Category", "Price"],
+        ["Keyboard", "Hardware", "$89.00"],
+        ["Monitor", "Display", "$299.00"],
+    ]
 
 
 def test_blank_pdf_and_custom_injected_backend(tmp_path: Path) -> None:
@@ -438,10 +441,9 @@ def test_multithread_streaming_bounds_in_flight_pages_and_preserves_order(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify multi-threaded streaming bounds live pages to <= workers AND keeps exact page order
-    even when later pages complete much faster than earlier pages.
+    even when later pages complete before earlier pages (synchronized deterministically via Event).
     """
     import threading
-    import time
 
     from pdf_table_extractor import pdf_loader
     from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
@@ -454,6 +456,7 @@ def test_multithread_streaming_bounds_in_flight_pages_and_preserves_order(
     )
 
     lock = threading.Lock()
+    page2_done = threading.Event()
     in_flight = 0
     max_in_flight = 0
     completion_order: list[int] = []
@@ -482,12 +485,16 @@ def test_multithread_streaming_bounds_in_flight_pages_and_preserves_order(
         ) -> tuple[list[ExtractedTable], bool]:
             nonlocal in_flight
             _ = (config, accelerator, resolved_lang, is_rtl, auto_state)
-            # Deliberately make earlier pages slower than later pages to force out-of-order finish.
-            delay = (num_pages - page.page_number) * 0.015
-            time.sleep(delay)
+            # Deterministically hold page 1 until page 2 finishes (no wall-clock sleeps).
+            if page.page_number == 1:
+                assert page2_done.wait(timeout=5.0), (
+                    "Page 2 did not finish concurrently with page 1"
+                )
             with lock:
                 completion_order.append(page.page_number)
                 in_flight -= 1
+            if page.page_number == 2:
+                page2_done.set()
             return (
                 [
                     ExtractedTable(
@@ -509,7 +516,8 @@ def test_multithread_streaming_bounds_in_flight_pages_and_preserves_order(
 
     # 1. Bounded window: never more than `num_workers` pages rendered & in flight simultaneously.
     assert max_in_flight <= num_workers
-    # 2. Prove threads actually finished out of order (not accidentally serialized).
+    # 2. Prove threads deterministically finished out of order (page 2 before page 1).
+    assert completion_order.index(2) < completion_order.index(1)
     assert completion_order != list(range(1, num_pages + 1))
     # 3. Output pages, raw tables, and merged rows MUST still be in strict page 1..8 order!
     assert result.processed_pages == list(range(1, num_pages + 1))
@@ -1058,7 +1066,8 @@ def test_preprocess_page_preserves_and_invalidates_gray_passthrough() -> None:
     denoised = preprocess_page(page, deskew=False, denoise=True)
     assert denoised.gray is None
     assert denoised.render_dpi == 200
-    assert denoised.ensure_full_rgb is ensure_cb
+    assert denoised.ensure_full_rgb is not None
+    assert denoised.ensure_full_rgb().size == (100, 75)
 
     # Deskewing a tilted image clears BOTH gray and ensure_full_rgb (never keeps unrotated RGB).
     from tests.conftest import render_table_page_image
@@ -1172,3 +1181,331 @@ def test_denoise_true_disables_digital_fast_path() -> None:
     assert seen_pages[0].render_dpi == 250
     assert seen_pages[0].gray is None
     assert seen_pages[0].ensure_full_rgb is None
+
+
+def test_parallel_debug_streaming_multi_strip_tall_images_and_unique_page_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """High #6 & Low #5: Multi-strip tall images never drop strips or subsequent images under
+    workers>1 + debug_dir (capped or uncapped) or auto prefetch, and page counters stay <= total.
+    """
+    from typing import Any
+
+    from pdf_table_extractor.backends.opencv_backend import AutoLangState, OpenCVBackend
+    from pdf_table_extractor.languages import resolve_rapidocr_config
+    from pdf_table_extractor.pdf_loader import OpenedInputPages
+
+    blank = Image.new("RGB", (120, 80), (255, 255, 255))
+
+    def _make_opened() -> OpenedInputPages:
+        strips = [
+            PageImage(
+                page_number=p,
+                image_index=s,
+                image=blank,
+                width=120,
+                height=80,
+                source_mode="image",
+            )
+            for p in (1, 2)
+            for s in range(5)
+        ]
+        return OpenedInputPages(
+            total_pages=2,
+            selected_count=2,
+            estimated_ocr_pages=2,
+            source_path=tmp_path / "tall_batch",
+            warnings=[],
+            pages=iter(strips),
+        )
+
+    recorded_stream_totals: list[int | None] = []
+    ru_resolved = resolve_rapidocr_config("ru")
+
+    class _StripStubBackend(OpenCVBackend):
+        def _checkout_worker_backends(self, count: int) -> list[OpenCVBackend]:
+            return [_StripStubBackend() for _ in range(count)]
+
+        def extract_pages_streaming(self, *args: Any, **kwargs: Any) -> list[Any]:
+            recorded_stream_totals.append(kwargs.get("total_pages"))
+            return super().extract_pages_streaming(*args, **kwargs)
+
+        def extract_with_metadata(
+            self,
+            page: PageImage,
+            config: ExtractionConfig,
+            accelerator: ResolvedAccelerator,
+            *,
+            resolved_lang: Any = None,
+            is_rtl: bool | None = None,
+            auto_state: AutoLangState | None = None,
+        ) -> tuple[list[ExtractedTable], bool]:
+            _ = (config, accelerator, resolved_lang, is_rtl)
+            if auto_state is not None and page.page_number == 1 and page.image_index == 2:
+                auto_state.resolved = ru_resolved
+                auto_state.detected_code = "ru"
+                auto_state.locked = True
+            tbl = ExtractedTable(
+                page_number=page.page_number,
+                image_index=page.image_index,
+                table_index_on_page=1,
+                rows=[["Strip", "Val"], [f"p{page.page_number}_s{page.image_index}", "1"]],
+                backend="opencv",
+            )
+            return [tbl], False
+
+    expected_keys = [(p, s) for p in (1, 2) for s in range(5)]
+
+    # 1. workers=2 + debug_dir + max_debug_pages=None -> all 10 strips + 10 overlays, never 0 total.
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages", lambda *_a, **_kw: _make_opened()
+    )
+    recorded_stream_totals.clear()
+    res_uncapped = extract_tables(
+        tmp_path / "tall_batch",
+        ExtractionConfig(device="cpu", workers=2, debug_dir=tmp_path / "dbg_all"),
+        backend=_StripStubBackend(),
+    )
+    assert [(t.page_number, t.image_index) for t in res_uncapped.raw_tables] == expected_keys
+    assert len(res_uncapped.debug_images) == 10
+    assert res_uncapped.total_pages == 2
+    assert res_uncapped.ocr_pages == 2
+    assert res_uncapped.native_text_pages == 0
+    assert 0 not in recorded_stream_totals
+
+    # 2. workers=2 + debug_dir + max_debug_pages=2 -> all 10 strips processed, 2 overlays written.
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages", lambda *_a, **_kw: _make_opened()
+    )
+    recorded_stream_totals.clear()
+    res_capped = extract_tables(
+        tmp_path / "tall_batch",
+        ExtractionConfig(
+            device="cpu", workers=2, debug_dir=tmp_path / "dbg_cap", max_debug_pages=2
+        ),
+        backend=_StripStubBackend(),
+    )
+    assert [(t.page_number, t.image_index) for t in res_capped.raw_tables] == expected_keys
+    assert len(res_capped.debug_images) == 2
+    assert res_capped.ocr_pages == 2
+    assert 0 not in recorded_stream_totals
+
+    # 3. ocr_lang="auto" prefetch consuming >= selected_count strips passes stream_total_pages=None.
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages", lambda *_a, **_kw: _make_opened()
+    )
+    recorded_stream_totals.clear()
+    res_auto = extract_tables(
+        tmp_path / "tall_batch",
+        ExtractionConfig(device="cpu", workers=2, text_source="ocr", ocr_lang="auto"),
+        backend=_StripStubBackend(),
+    )
+    assert [(t.page_number, t.image_index) for t in res_auto.raw_tables] == expected_keys
+    assert res_auto.ocr_pages == 2
+    assert recorded_stream_totals == [None]
+
+    # 4. Low #5: layout_pages / ocr_invoked_pages / mixed native+OCR strips deduplicate per page.
+    class _DiagStubBackend(OpenCVBackend):
+        def _extract_with_context(
+            self,
+            page: PageImage,
+            config: ExtractionConfig,
+            accelerator: ResolvedAccelerator,
+            *,
+            resolved_lang: Any = None,
+            is_rtl: bool | None = None,
+            auto_state: AutoLangState | None = None,
+        ) -> tuple[list[ExtractedTable], bool]:
+            _ = (config, accelerator, resolved_lang, is_rtl, auto_state)
+            tls = self._tls
+            if getattr(tls, "layout_pages_out", None) is not None:
+                tls.layout_pages_out.append(page.page_number)
+            if getattr(tls, "ocr_invoked_pages_out", None) is not None:
+                tls.ocr_invoked_pages_out.append(page.page_number)
+            used_native = page.page_number == 2 and page.image_index == 0
+            return (
+                [
+                    ExtractedTable(
+                        page_number=page.page_number,
+                        image_index=page.image_index,
+                        table_index_on_page=1,
+                        rows=[["K", "V"], [f"{page.page_number}_{page.image_index}", "1"]],
+                        backend="opencv",
+                    )
+                ],
+                used_native,
+            )
+
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages", lambda *_a, **_kw: _make_opened()
+    )
+    res_diag = extract_tables(
+        tmp_path / "tall_batch",
+        ExtractionConfig(device="cpu", workers=1),
+        backend=_DiagStubBackend(),
+    )
+    assert res_diag.total_pages == 2
+    assert res_diag.ocr_pages == 2
+    assert res_diag.native_text_pages == 0
+    assert res_diag.layout_pages == 2
+    assert res_diag.ocr_invoked_pages == 2
+
+
+def test_standalone_verification_gates_boundaries_and_zero_pii_logging(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Low #4 & M25: Standalone low-conf and sparse gates, boundaries, and zero-PII logging."""
+    import logging
+
+    from pdf_table_extractor.models import VerificationError
+
+    blank_pdf = save_images_as_pdf(
+        [Image.new("RGB", (300, 200), (255, 255, 255))], tmp_path / "gate_test.pdf"
+    )
+
+    def _run_with_table(
+        rows: list[list[str]],
+        confs: list[list[float | None]] | None,
+        *,
+        strict: bool,
+    ) -> object:
+        class _GateStubBackend:
+            name = "stub"
+
+            def extract(
+                self,
+                page: PageImage,
+                config: ExtractionConfig,
+                accelerator: ResolvedAccelerator,
+            ) -> list[ExtractedTable]:
+                _ = (config, accelerator)
+                return [
+                    ExtractedTable(
+                        page_number=page.page_number,
+                        table_index_on_page=1,
+                        rows=[list(r) for r in rows],
+                        cell_confidences=[list(c) for c in confs] if confs is not None else None,
+                        backend="stub",
+                    )
+                ]
+
+        return extract_tables(
+            blank_pdf,
+            ExtractionConfig(device="cpu", strict_verification=strict),
+            backend=_GateStubBackend(),
+        )
+
+    # 1. Standalone low-confidence gate (mean_conf < 0.75) + zero-PII log check (no group.slug).
+    pii_rows = [
+        ["Patient Name", "Jane Doe", "Amount"],
+        ["Alice Smith", "2026-01-01", "$10.00"],
+        ["Bob Jones", "2026-01-02", "$20.00"],
+    ]
+    low_confs: list[list[float | None]] = [
+        [0.95, 0.95, 0.95],
+        [0.60, 0.65, 0.70],
+        [0.62, 0.68, 0.72],
+    ]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="pdf_table_extractor"):
+        res_low = _run_with_table(pii_rows, low_confs, strict=False)
+    from pdf_table_extractor.models import ExtractionResult
+
+    assert isinstance(res_low, ExtractionResult)
+    slug = res_low.groups[0].slug
+    assert "patient" in slug
+    assert any("low-confidence OCR cell(s)" in w and slug in w for w in res_low.warnings)
+    assert any("Table G1 has" in rec.message for rec in caplog.records)
+    assert all(
+        slug not in rec.message and "jane" not in rec.message.lower() for rec in caplog.records
+    )
+
+    caplog.clear()
+    with (
+        caplog.at_level(logging.WARNING, logger="pdf_table_extractor"),
+        pytest.raises(VerificationError) as exc_low,
+    ):
+        _run_with_table(pii_rows, low_confs, strict=True)
+    assert any("low-confidence OCR cell(s)" in w for w in exc_low.value.warnings)
+    assert any("Strict verification failed: Table G1 has" in rec.message for rec in caplog.records)
+    assert all(
+        slug not in rec.message and "jane" not in rec.message.lower() for rec in caplog.records
+    )
+
+    # 2. Standalone low-confidence gate via >=15% cells < 0.70 (low_70 >= 2) even with mean >= 0.75.
+    tail_rows = [
+        ["ColA", "ColB"],
+        ["r1", "10"],
+        ["r2", "20"],
+        ["r3", "30"],
+        ["r4", "40"],
+    ]
+    tail_confs: list[list[float | None]] = [
+        [0.99, 0.99],
+        [0.65, 0.65],
+        [0.99, 0.99],
+        [0.99, 0.99],
+        [0.99, 0.99],
+    ]
+    with pytest.raises(VerificationError, match="low-confidence OCR cell"):
+        _run_with_table(tail_rows, tail_confs, strict=True)
+
+    # 3. Standalone sparse-table gate ((populated / total_cells) < 0.45 with total_cells >= 8).
+    sparse_rows = [
+        ["Patient", "Secret", "Note", "Code"],
+        ["x", "", "", ""],
+        ["", "y", "", ""],
+        ["", "", "z", ""],
+    ]
+    # 3/12 populated (25% < 45%) with high confidences so ONLY the sparse gate triggers.
+    sparse_confs: list[list[float | None]] = [
+        [0.99, 0.99, 0.99, 0.99],
+        [0.98, None, None, None],
+        [None, 0.98, None, None],
+        [None, None, 0.98, None],
+    ]
+    caplog.clear()
+    with (
+        caplog.at_level(logging.WARNING, logger="pdf_table_extractor"),
+        pytest.raises(VerificationError) as exc_sparse,
+    ):
+        _run_with_table(sparse_rows, sparse_confs, strict=True)
+    assert any("sparsely populated (3/12 cells)" in w for w in exc_sparse.value.warnings)
+    assert any("Table G1 is sparsely populated" in rec.message for rec in caplog.records)
+    assert all("patient" not in rec.message.lower() for rec in caplog.records)
+
+    # 4. Boundary cases: len(confs)==3 (<4), total_cells==6 (<8), cell_confidences=None, clean pass.
+    # 3 populated cells with low conf (< 4 threshold) & 6 total cells (< 8 threshold) -> passes!
+    boundary_rows = [
+        ["Item", "Qty", "Price"],
+        ["A", "", "1"],
+        ["", "", "2"],
+    ]
+    boundary_confs: list[list[float | None]] = [
+        [0.99, 0.99, 0.99],
+        [0.40, None, 0.40],
+        [None, None, 0.40],
+    ]
+    res_boundary = _run_with_table(boundary_rows, boundary_confs, strict=True)
+    assert isinstance(res_boundary, ExtractionResult)
+    assert res_boundary.warnings == []
+
+    # cell_confidences is None -> neither group gate fires even on sparse table.
+    res_none_conf = _run_with_table(sparse_rows, None, strict=True)
+    assert isinstance(res_none_conf, ExtractionResult)
+    assert res_none_conf.warnings == []
+
+    # Just above both thresholds (mean_conf >= 0.75, low_70 == 0, populated == 4/8 == 50% >= 45%).
+    passing_rows = [
+        ["Item", "Val", "Note", "Code"],
+        ["A", "1", "", ""],
+        ["B", "2", "", ""],
+    ]
+    passing_confs: list[list[float | None]] = [
+        [0.95, 0.95, 0.95, 0.95],
+        [0.80, 0.80, None, None],
+        [0.80, 0.80, None, None],
+    ]
+    res_pass = _run_with_table(passing_rows, passing_confs, strict=True)
+    assert isinstance(res_pass, ExtractionResult)
+    assert res_pass.warnings == []

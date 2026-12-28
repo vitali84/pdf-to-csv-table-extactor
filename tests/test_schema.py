@@ -776,3 +776,200 @@ def test_partial_superheader_merged_2col_banner_and_single_cell_drop() -> None:
     junk_1x3 = ExtractedTable(page_number=8, table_index_on_page=1, rows=[["ARIS", "", ""]])
     junk_groups, _ = group_tables([junk_1x1, junk_1x3], ExtractionConfig(merge="schema"))
     assert junk_groups == []
+
+
+def test_symbol_only_headers_never_match_or_delete_dash_rows() -> None:
+    """Medium #2: All-empty normalized headers must not match with 1.0 or drop dash rows."""
+    from pdf_table_extractor.schema import _raw_row_matches_headers
+
+    assert headers_match(("", "", ""), ("", "", "")) is False
+    assert _raw_row_matches_headers(("", "", ""), ["-", "-", "-"]) is False
+    assert headers_match(("a", ""), ("", "b"), mean_threshold=0.0, min_col_threshold=0.0) is False
+    # Partially blank headers with at least one non-empty match still work.
+    assert headers_match(("date", ""), ("date", "")) is True
+
+    sym_t1 = ExtractedTable(
+        page_number=1,
+        table_index_on_page=1,
+        rows=[
+            ["#", "%", "$"],
+            ["1", "50%", "$10"],
+            ["-", "-", "-"],
+            ["2", "60%", "$20"],
+        ],
+    )
+    sym_t2 = ExtractedTable(
+        page_number=2,
+        table_index_on_page=1,
+        rows=[
+            ["*", "†", "‡"],
+            ["foo", "bar", "baz"],
+        ],
+    )
+    groups, _ = group_tables([sym_t1, sym_t2], ExtractionConfig(merge="schema"))
+    assert len(groups) == 2
+    assert ["-", "-", "-"] in groups[0].rows
+    assert groups[0].rows == [["1", "50%", "$10"], ["-", "-", "-"], ["2", "60%", "$20"]]
+
+
+def test_normalize_header_text_preserves_unicode_combining_marks() -> None:
+    """Medium #3: Combining marks (Mn/Mc) in Hindi/Indic/Thai headers must be preserved."""
+    assert normalize_header_text("दिनांक") == "दिनांक"
+    hindi_forms = [normalize_header_text(w) for w in ("राम", "रीम", "रूम")]
+    assert len(set(hindi_forms)) == 3
+    assert normalize_header_text("วันที่") != normalize_header_text("วันที")
+    # Punctuation / symbols still normalize to spaces (Hebrew gershayim == ASCII quote).
+    assert normalize_header_text("סה״כ") == normalize_header_text('סה"כ')
+    assert normalize_header_text("foo_bar / baz") == "foo bar baz"
+
+    # Distinct Hindi headers must NOT falsely merge into one group.
+    hi_1 = ExtractedTable(
+        page_number=1,
+        table_index_on_page=1,
+        rows=[["राम", "दिनांक"], ["100", "2026-01-01"]],
+    )
+    hi_2 = ExtractedTable(
+        page_number=2,
+        table_index_on_page=1,
+        rows=[["रीम", "दिनांक"], ["200", "2026-01-02"]],
+    )
+    groups, _ = group_tables([hi_1, hi_2], ExtractionConfig(merge="schema", header_similarity=0.95))
+    assert len(groups) == 2
+
+
+def test_wide_empty_edge_column_preserved_for_headerless_continuation() -> None:
+    """Medium #4: Wide empty edge columns (width >= 0.06) survive pruning so continuations merge."""
+    spans_4 = [(0.05, 0.30), (0.30, 0.45), (0.45, 0.65), (0.65, 0.95)]
+    p1 = ExtractedTable(
+        page_number=1,
+        table_index_on_page=1,
+        column_x_spans=spans_4,
+        rows=[
+            ["Item", "Qty", "Price", "Notes"],
+            ["Widget", "2", "$10.00", "Priority"],
+            ["Gadget", "5", "$25.00", ""],
+        ],
+    )
+    # Page 2 headerless continuation has completely empty wide "Notes" column (width 0.30).
+    p2 = ExtractedTable(
+        page_number=2,
+        table_index_on_page=1,
+        column_x_spans=spans_4,
+        rows=[
+            ["Cable", "10", "$5.00", ""],
+            ["Adapter", "3", "$15.00", ""],
+        ],
+    )
+    groups, _ = group_tables([p1, p2], ExtractionConfig(merge="schema"))
+    assert len(groups) == 1
+    assert groups[0].schema.num_columns == 4
+    assert groups[0].page_numbers == [1, 2]
+    assert len(groups[0].rows) == 4
+    assert groups[0].rows[2] == ["Cable", "10", "$5.00", ""]
+
+    # Narrow ghost border edge column (< 0.06) IS still pruned cleanly.
+    ghost_tbl = ExtractedTable(
+        page_number=1,
+        table_index_on_page=1,
+        column_x_spans=[(0.0, 0.02), (0.05, 0.50), (0.50, 0.95), (0.95, 0.99)],
+        rows=[["", "Key", "Value", ""], ["", "A", "1", ""]],
+    )
+    ghost_groups, _ = group_tables([ghost_tbl], ExtractionConfig(merge="schema"))
+    assert len(ghost_groups) == 1
+    assert ghost_groups[0].schema.num_columns == 2
+
+
+def test_schema_mixed_confidences_stacked_group_all_and_boundary_helpers() -> None:
+    """M25: Mixed None/populated cell_confidences, stacked merge='all', and helper boundaries."""
+    from pdf_table_extractor.schema import _column_types_compatible
+
+    spans = [(0.1, 0.5), (0.5, 0.9)]
+    # 1. Mixed None -> populated and populated -> None confidences under merge="schema".
+    t_native = ExtractedTable(
+        page_number=1,
+        table_index_on_page=1,
+        column_x_spans=spans,
+        rows=[["Item", "Price"], ["Native1", "$10.00"]],
+        cell_confidences=None,
+    )
+    t_ocr_narrow_conf = ExtractedTable(
+        page_number=2,
+        table_index_on_page=1,
+        column_x_spans=spans,
+        rows=[["Ocr2", "$20.00"]],
+        # Intentionally shorter confidence row to test padding alignment.
+        cell_confidences=[[0.92]],
+    )
+    t_native_tail = ExtractedTable(
+        page_number=3,
+        table_index_on_page=1,
+        column_x_spans=spans,
+        rows=[["Native3", "$30.00"]],
+        cell_confidences=None,
+    )
+    g_mixed, _ = group_tables(
+        [t_native, t_ocr_narrow_conf, t_native_tail],
+        ExtractionConfig(merge="schema"),
+    )
+    assert len(g_mixed) == 1
+    assert len(g_mixed[0].rows) == 3
+    assert g_mixed[0].cell_confidences == [
+        [None, None],
+        [0.92, None],
+        [None, None],
+    ]
+
+    # 2. merge="all" with stacked headers + mixed confidences aligns lengths cleanly.
+    stacked_ocr = ExtractedTable(
+        page_number=1,
+        table_index_on_page=1,
+        horizontal_merges=[(0, 1, 3)],
+        rows=[
+            ["Item", "Q1", ""],
+            ["", "Qty", "Total"],
+            ["Desk", "2", "$400"],
+        ],
+        cell_confidences=[
+            [0.99, 0.99, None],
+            [None, 0.98, 0.97],
+            [0.95, 0.91, 0.93],
+        ],
+    )
+    plain_native = ExtractedTable(
+        page_number=2,
+        table_index_on_page=1,
+        rows=[["Chair", "4"]],
+        cell_confidences=None,
+    )
+    g_all, _ = group_tables([stacked_ocr, plain_native], ExtractionConfig(merge="all"))
+    assert len(g_all) == 1
+    assert len(g_all[0].rows) == 2
+    assert g_all[0].cell_confidences is not None
+    assert len(g_all[0].cell_confidences) == len(g_all[0].rows)
+    assert g_all[0].cell_confidences[0] == [0.95, 0.91, 0.93]
+    assert g_all[0].cell_confidences[1] == [None, None, None]
+
+    # 3. All-empty merge="all" returns ([], {}).
+    empty_all, empty_map = group_tables(
+        [ExtractedTable(page_number=1, table_index_on_page=1, rows=[[" ", ""]])],
+        ExtractionConfig(merge="all"),
+    )
+    assert empty_all == []
+    assert empty_map == {}
+
+    # 4. Single-row headerless table under merge="none" exercises single-row schema typing.
+    single_row = ExtractedTable(page_number=1, table_index_on_page=1, rows=[["Alpha", "42"]])
+    g_none, _ = group_tables([single_row], ExtractionConfig(merge="none"))
+    assert len(g_none) == 1
+    assert g_none[0].schema.column_types == ("text", "numeric")
+
+    # 5. relative_column_x_iou width-ratio rejection & degenerate inputs.
+    assert relative_column_x_iou((), ()) == 0.0
+    assert relative_column_x_iou(((0.1, 0.1),), ((0.1, 0.5),)) == 0.0
+    # Width ratio 0.30 / 0.80 = 0.375 < 0.85 -> rejected cleanly (0.0).
+    assert relative_column_x_iou(((0.1, 0.5), (0.5, 0.9)), ((0.1, 0.25), (0.25, 0.40))) == 0.0
+
+    # 6. _column_types_compatible boundary cases (mismatched len, empty columns).
+    assert _column_types_compatible(("text",), ("text", "numeric")) is False
+    assert _column_types_compatible(("empty", "empty"), ("empty", "empty")) is True
+    assert _column_types_compatible(("text", "empty"), ("text", "numeric")) is True

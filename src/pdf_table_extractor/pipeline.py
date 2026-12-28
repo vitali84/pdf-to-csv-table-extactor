@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Iterator
 from dataclasses import replace
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +20,11 @@ from pdf_table_extractor.backends.opencv_backend import (
     _resolve_page_workers,
 )
 from pdf_table_extractor.debug_viz import render_debug_overlay
-from pdf_table_extractor.exporter import _safe_export_stem
+from pdf_table_extractor.exporter import (
+    _ensure_within_directory,
+    _open_write_nofollow,
+    _safe_export_stem,
+)
 from pdf_table_extractor.hardware import resolve_accelerator
 from pdf_table_extractor.languages import (
     ResolvedRapidOCRLanguage,
@@ -68,11 +72,16 @@ def _write_debug_overlay_page(
         new_h = max(1, round(annotated.height * scale))
         annotated = annotated.resize((max_width, new_h), Image.Resampling.LANCZOS)
     ext = "jpg" if image_format == "jpeg" else "png"
-    out_path = debug_dir / f"{stem}_page_{page.page_number:03d}_img_{page.image_index}.{ext}"
-    if image_format == "jpeg":
-        annotated.save(out_path, format="JPEG", quality=82, optimize=True)
-    else:
-        annotated.save(out_path, format="PNG")
+    safe_stem = _safe_export_stem(stem, Path("output"))
+    out_path = _ensure_within_directory(
+        debug_dir / f"{safe_stem}_page_{page.page_number:03d}_img_{page.image_index}.{ext}",
+        debug_dir,
+    )
+    with _open_write_nofollow(out_path, binary=True) as fh:
+        if image_format == "jpeg":
+            annotated.save(fh, format="JPEG", quality=82, optimize=True)
+        else:
+            annotated.save(fh, format="PNG")
     return out_path
 
 
@@ -150,14 +159,14 @@ def extract_tables(
     debug_pages_emitted = 0
 
     processed_page_set: set[int] = set()
+    native_text_page_set: set[int] = set()
+    ocr_page_set: set[int] = set()
     raw_tables: list[ExtractedTable] = []
     rotated_pages: dict[int, int] = {}
     layout_pages_list: list[int] = []
     layout_label_counts: dict[str, int] = {}
     ocr_invoked_pages_list: list[int] = []
     diag_counts: dict[str, int] = {}
-    native_text_pages = 0
-    ocr_pages = 0
     ocr_tables_count = 0
 
     with open_input_pages(
@@ -244,12 +253,12 @@ def extract_tables(
             used_native: bool | None,
             kept_page: PageImage | None,
         ) -> None:
-            nonlocal native_text_pages, ocr_pages, ocr_tables_count, debug_pages_emitted
+            nonlocal ocr_tables_count, debug_pages_emitted
             processed_page_set.add(page_number)
             if used_native is True:
-                native_text_pages += 1
+                native_text_page_set.add(page_number)
             elif used_native is False:
-                ocr_pages += 1
+                ocr_page_set.add(page_number)
                 ocr_tables_count += len(page_tables)
             for tbl_idx, tbl in enumerate(page_tables, start=1):
                 tbl.page_number = page_number
@@ -405,7 +414,7 @@ def extract_tables(
                 if auto_state.locked and auto_state.resolved is not None:
                     resolved_lang = auto_state.resolved
 
-            remaining_total = max(0, selected_count - prefetched_count)
+            remaining_total = selected_count - prefetched_count
             if not prefetched_exhausted:
 
                 def _run_stream_batch(
@@ -425,7 +434,7 @@ def extract_tables(
 
                     stream_kwargs: dict[str, Any] = {
                         "total_pages": batch_total,
-                        "estimated_ocr_pages": max(0, ocr_candidate_count - ocr_pages),
+                        "estimated_ocr_pages": max(0, ocr_candidate_count - len(ocr_page_set)),
                         "on_progress": _offset_progress if on_progress is not None else None,
                         "preprocess": True,
                         "keep_debug_images": batch_keep_debug,
@@ -453,6 +462,7 @@ def extract_tables(
                     stream_total_pages: int | None = (
                         None
                         if cfg.pdf_mode == "embedded"
+                        or (prefetched_count > 0 and remaining_total <= 0)
                         else (remaining_total if prefetched_count > 0 else selected_count)
                     )
                     batch_results = _run_stream_batch(
@@ -474,7 +484,7 @@ def extract_tables(
                 else:
                     # Stream debug overlays in bounded windows so at most `window` bitmaps are ever
                     # retained simultaneously; once `max_debug_pages` is satisfied, process all
-                    # remaining pages in one pass with `keep_debug_images=False`.
+                    # remaining pages/strips in one pass with `keep_debug_images=False`.
                     progress_cursor = prefetched_count
                     debug_window = max(4, eff_workers)
                     while _want_more_debug():
@@ -485,13 +495,23 @@ def extract_tables(
                         )
                         if rem_debug <= 0:
                             break
-                        chunk_total = (
+                        if cancel_check is not None:
+                            cancel_check()
+                        first_chunk_page = next(pages_iter, None)
+                        if first_chunk_page is None:
+                            break
+                        remaining_selected = selected_count - progress_cursor
+                        chunk_total: int | None = (
                             rem_debug
-                            if cfg.pdf_mode == "embedded"
-                            else min(rem_debug, max(0, selected_count - progress_cursor))
+                            if cfg.pdf_mode == "embedded" or remaining_selected <= 0
+                            else min(rem_debug, remaining_selected)
                         )
+                        chunk_iter: Iterator[PageImage] = chain(
+                            (first_chunk_page,), islice(pages_iter, rem_debug - 1)
+                        )
+                        del first_chunk_page
                         chunk_results = _run_stream_batch(
-                            islice(pages_iter, rem_debug),
+                            chunk_iter,
                             batch_total=chunk_total,
                             progress_offset=progress_cursor,
                             batch_keep_debug=True,
@@ -513,19 +533,24 @@ def extract_tables(
                         del chunk_results
                         if chunk_len < rem_debug:
                             break
-                        if len(processed_page_set) >= selected_count and cfg.pdf_mode != "embedded":
-                            break
 
-                    # Drain any remaining pages past `max_debug_pages` without keeping bitmaps.
+                    # Always drain any remaining pages/strips past `max_debug_pages` without
+                    # keeping bitmaps (multi-strip tall images exceed `selected_count`).
                     if not _want_more_debug():
-                        rem_tail = (
-                            None
-                            if cfg.pdf_mode == "embedded"
-                            else max(0, selected_count - progress_cursor)
-                        )
-                        if rem_tail is None or rem_tail > 0:
+                        if cancel_check is not None:
+                            cancel_check()
+                        first_tail_page = next(pages_iter, None)
+                        if first_tail_page is not None:
+                            remaining_tail = selected_count - progress_cursor
+                            rem_tail: int | None = (
+                                None
+                                if cfg.pdf_mode == "embedded" or remaining_tail <= 0
+                                else remaining_tail
+                            )
+                            tail_iter: Iterator[PageImage] = chain((first_tail_page,), pages_iter)
+                            del first_tail_page
                             tail_results = _run_stream_batch(
-                                pages_iter,
+                                tail_iter,
                                 batch_total=rem_tail,
                                 progress_offset=progress_cursor,
                                 batch_keep_debug=False,
@@ -596,7 +621,7 @@ def extract_tables(
 
     # If a hybrid/stamped page dynamically fell back to OCR under `auto`, still surface any
     # RapidOCR language warnings cleanly.
-    if active_backend.name == "opencv" and resolved_lang is None and ocr_pages > 0:
+    if active_backend.name == "opencv" and resolved_lang is None and ocr_page_set:
         fallback_lang = resolve_rapidocr_config(cfg.ocr_lang, lang_dir=cfg.lang_dir)
         warnings.extend(fallback_lang.warnings)
 
@@ -634,6 +659,7 @@ def extract_tables(
         warnings.append(f"Page {page_num}: auto-rotated {deg}°")
 
     quality_failures: list[str] = []
+    log_quality_failures: list[str] = []
     for tbl in raw_tables:
         if (
             tbl.detected_grid_cells is None
@@ -653,6 +679,7 @@ def extract_tables(
             )
             warnings.append(msg)
             quality_failures.append(msg)
+            log_quality_failures.append(msg)
         elif fill_ratio < _MIN_BORDERED_OCR_FILL_RATIO:
             msg = (
                 f"Page {tbl.page_number} table {tbl.table_index_on_page}: "
@@ -661,6 +688,7 @@ def extract_tables(
             )
             warnings.append(msg)
             quality_failures.append(msg)
+            log_quality_failures.append(msg)
 
     for group in groups:
         if group.cell_confidences is None:
@@ -673,22 +701,24 @@ def extract_tables(
             low_70 = sum(1 for c in confs if c < 0.70)
             low_75 = sum(1 for c in confs if c < 0.75)
             if mean_conf < 0.75 or (low_70 >= 2 and (low_70 / len(confs)) >= 0.15):
-                msg = (
-                    f"Table '{group.slug}' has {low_75} low-confidence OCR cell(s) "
+                detail = (
+                    f"has {low_75} low-confidence OCR cell(s) "
                     f"(mean confidence {mean_conf:.0%}); review low-confidence cells."
                 )
-                warnings.append(msg)
-                quality_failures.append(msg)
+                warnings.append(f"Table '{group.slug}' {detail}")
+                quality_failures.append(f"Table '{group.slug}' {detail}")
+                log_quality_failures.append(f"Table G{group.group_id} {detail}")
         if total_cells >= 8 and (populated / total_cells) < 0.45:
-            msg = (
-                f"Table '{group.slug}' is sparsely populated ({populated}/{total_cells} cells); "
+            detail = (
+                f"is sparsely populated ({populated}/{total_cells} cells); "
                 "verify scan contrast or try adjusting DPI / borderless settings."
             )
-            warnings.append(msg)
-            quality_failures.append(msg)
+            warnings.append(f"Table '{group.slug}' {detail}")
+            quality_failures.append(f"Table '{group.slug}' {detail}")
+            log_quality_failures.append(f"Table G{group.group_id} {detail}")
 
-    for q_warn in quality_failures:
-        logger.warning("%s", q_warn)
+    for log_warn in log_quality_failures:
+        logger.warning("%s", log_warn)
 
     processed_page_nums = sorted(processed_page_set)
     result = ExtractionResult(
@@ -706,10 +736,10 @@ def extract_tables(
         default_formula_guard=cfg.formula_guard,
         default_csv_delimiter=cfg.csv_delimiter,
         default_normalize_numbers=cfg.normalize_numbers,
-        native_text_pages=native_text_pages,
-        ocr_pages=ocr_pages,
-        layout_pages=len(layout_pages_list),
-        ocr_invoked_pages=len(ocr_invoked_pages_list),
+        native_text_pages=len(native_text_page_set - ocr_page_set),
+        ocr_pages=len(ocr_page_set),
+        layout_pages=len(set(layout_pages_list)),
+        ocr_invoked_pages=len(set(ocr_invoked_pages_list)),
         ocr_token_count=diag_counts.get("ocr_token_count", 0),
         zero_table_fallback_pages=diag_counts.get("zero_table_fallback_pages", 0),
         borderless_prose_rejected=diag_counts.get("borderless_prose_rejected", 0),
@@ -723,9 +753,11 @@ def extract_tables(
             empty_msg = "No tables extracted from document."
             warnings.append(empty_msg)
             quality_failures.append(empty_msg)
+            log_quality_failures.append(empty_msg)
         if quality_failures:
             summary = "; ".join(quality_failures)
-            logger.error("Strict verification failed: %s", summary)
+            log_summary = "; ".join(log_quality_failures)
+            logger.error("Strict verification failed: %s", log_summary)
             raise VerificationError(
                 f"Strict verification failed: {summary}",
                 result=result,

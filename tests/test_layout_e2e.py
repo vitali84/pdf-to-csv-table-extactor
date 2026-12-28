@@ -336,7 +336,8 @@ def test_tall_scrolling_screenshot_e2e_merges_into_single_table(
     )
 
     assert res.total_pages == 1
-    assert res.ocr_pages >= 2
+    assert res.ocr_pages == 1
+    assert len(res.raw_tables) >= 2
     assert len(res.groups) == 1
     tbl = res.groups[0]
     assert list(tbl.schema.headers) == headers

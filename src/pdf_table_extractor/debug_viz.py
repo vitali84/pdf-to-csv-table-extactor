@@ -8,7 +8,11 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from pdf_table_extractor.exporter import _safe_export_stem
+from pdf_table_extractor.exporter import (
+    _ensure_within_directory,
+    _open_write_nofollow,
+    _safe_export_stem,
+)
 from pdf_table_extractor.models import ExtractedTable, PageImage, TableGroup
 
 # Vivid, high-contrast RGB palette per logical group ID.
@@ -183,7 +187,11 @@ def save_debug_overlays(
     for page in pages:
         page_tables = tables_by_page_img.get((page.page_number, page.image_index), [])
         annotated = render_debug_overlay(page, page_tables, table_to_group, groups_by_id)
-        out_path = debug_dir / f"{stem}_page_{page.page_number:03d}_img_{page.image_index}.png"
-        annotated.save(out_path, format="PNG")
+        out_path = _ensure_within_directory(
+            debug_dir / f"{stem}_page_{page.page_number:03d}_img_{page.image_index}.png",
+            debug_dir,
+        )
+        with _open_write_nofollow(out_path, binary=True) as fh:
+            annotated.save(fh, format="PNG")
         saved.append(out_path)
     return saved

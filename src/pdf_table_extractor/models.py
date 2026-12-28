@@ -279,7 +279,7 @@ class TableGroup:
     def csv_rows(self) -> list[list[str]]:
         """All rows ready for CSV serialization, including detected header when present."""
         if self.schema.has_header:
-            return [list(self.schema.headers), *self.rows]
+            return [list(self.schema.headers), *(list(r) for r in self.rows)]
         return [list(r) for r in self.rows]
 
     def to_rows(self, *, include_header: bool = True) -> list[list[str]]:

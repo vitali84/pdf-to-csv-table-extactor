@@ -5,6 +5,9 @@ on:
     branches: [master, main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -13,8 +16,8 @@ jobs:
   lint-and-typecheck:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           python-version: "3.14"
       - run: uv sync --python 3.14 --extra dev
@@ -30,12 +33,22 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           python-version: ${{ matrix.python-version }}
       - run: uv sync --python ${{ matrix.python-version }} --extra dev
       - run: uv run pytest --cov=pdf_table_extractor --cov-report=term-missing
+
+  test-rtl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          python-version: "3.14"
+      - run: uv sync --python 3.14 --extra dev --extra rtl
+      - run: uv run pytest
 
   test-cross-platform:
     runs-on: ${{ matrix.os }}
@@ -44,17 +57,17 @@ jobs:
       matrix:
         os: [macos-15, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
       - name: Run unit tests (Python 3.11)
         env:
           UV_PROJECT_ENVIRONMENT: .venv-311
         run: |
           uv sync --python 3.11 --extra dev
-          uv run --python 3.11 pytest tests/test_hardware.py tests/test_schema.py tests/test_pdf_loader.py tests/test_models_export_viz.py tests/test_preprocess.py tests/test_cv_tables.py tests/test_backends.py tests/test_languages.py tests/test_layout.py -k "not live and not cli_languages"
+          uv run --python 3.11 pytest tests/test_hardware.py tests/test_schema.py tests/test_pdf_loader.py tests/test_models_export_viz.py tests/test_preprocess.py tests/test_cv_tables.py tests/test_backends.py tests/test_languages.py tests/test_layout.py tests/test_security_hardening.py tests/test_cli.py tests/test_edge_cases.py tests/test_pipeline_e2e.py -k "not live and not cli_languages"
       - name: Run unit tests (Python 3.14)
         env:
           UV_PROJECT_ENVIRONMENT: .venv-314
         run: |
           uv sync --python 3.14 --extra dev
-          uv run --python 3.14 pytest tests/test_hardware.py tests/test_schema.py tests/test_pdf_loader.py tests/test_models_export_viz.py tests/test_preprocess.py tests/test_cv_tables.py tests/test_backends.py tests/test_languages.py tests/test_layout.py -k "not live and not cli_languages"
+          uv run --python 3.14 pytest tests/test_hardware.py tests/test_schema.py tests/test_pdf_loader.py tests/test_models_export_viz.py tests/test_preprocess.py tests/test_cv_tables.py tests/test_backends.py tests/test_languages.py tests/test_layout.py tests/test_security_hardening.py tests/test_cli.py tests/test_edge_cases.py tests/test_pipeline_e2e.py -k "not live and not cli_languages"

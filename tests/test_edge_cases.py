@@ -773,7 +773,8 @@ def test_embedded_pdf_mode_multi_image_prefetch_preserves_remaining_pages(
         backend=_EmbeddedMultiImgBackend(),
     )
     assert res.processed_pages == [1, 2]
-    assert res.ocr_pages == 3
+    assert res.ocr_pages == 2
+    assert len(res.raw_tables) == 3
     assert res.detected_ocr_lang == "ru"
     assert len(res.groups) == 1
     assert res.groups[0].rows == [["P1I0", "1"], ["P1I1", "1"], ["P2I0", "1"]]

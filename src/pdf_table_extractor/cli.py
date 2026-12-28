@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
-from typing import Annotated, cast
+from typing import Annotated, Any, Protocol, cast
 
 import typer
 from rich.console import Console
@@ -15,7 +16,7 @@ from rich.text import Text
 
 from pdf_table_extractor import __version__
 from pdf_table_extractor.backends import get_backend
-from pdf_table_extractor.exporter import _safe_export_stem
+from pdf_table_extractor.exporter import _append_stem_suffix, _safe_export_stem
 from pdf_table_extractor.hardware import (
     CPU_EP,
     CUDA_EP,
@@ -67,6 +68,12 @@ _CLI_DELIMITER_ALIASES: dict[str, str] = {
     "|": "|",
     "pipe": "|",
 }
+
+
+def _validate_finite_unit_float(value: float) -> float:
+    if not math.isfinite(value) or not (0.0 <= value <= 1.0):
+        raise typer.BadParameter("Must be a finite number between 0.0 and 1.0.")
+    return value
 
 
 def _parse_cli_delimiter(raw: str) -> str:
@@ -278,6 +285,7 @@ def extract_command(
             "--header-similarity",
             min=0.0,
             max=1.0,
+            callback=_validate_finite_unit_float,
             help="Minimum mean fuzzy similarity (0-1) to merge tables by header names.",
         ),
     ] = 0.85,
@@ -454,42 +462,46 @@ def extract_command(
         base_stem = _safe_export_stem(_job_base_stem(job_source), Path("tables"))
         export_stem = base_stem
         suffix = 2
-        while export_stem in used_stems:
-            export_stem = f"{base_stem}_{suffix}"
+        while export_stem.casefold() in used_stems:
+            export_stem = _append_stem_suffix(base_stem, suffix)
             suffix += 1
-        used_stems.add(export_stem)
+        used_stems.add(export_stem.casefold())
 
-        cfg = ExtractionConfig(
-            backend="opencv",
-            pdf_mode=pdf_mode,
-            fallback_render=fallback_render,
-            text_source=text_source,
-            layout=layout,
-            dpi=dpi,
-            pages=pages,
-            auto_rotate=auto_rotate,
-            deskew=deskew,
-            denoise=denoise,
-            borderless_tables=borderless,
-            implicit_rows=implicit_rows,
-            min_confidence=min_confidence,
-            ocr_lang=lang,
-            lang_dir=lang_dir,
-            merge=merge,
-            deduplicate_headers=deduplicate_headers,
-            header_similarity=header_similarity,
-            device=device,
-            gpu_id=gpu_id,
-            strict_device=strict_device,
-            workers=workers,
-            utf8_bom=utf8_bom,
-            formula_guard=formula_guard,
-            csv_delimiter=resolved_delimiter,
-            normalize_numbers=normalize_numbers,
-            strict_verification=strict,
-            max_image_dimension=resolved_max_img_dim,
-            debug_dir=debug_dir,
-        )
+        try:
+            cfg = ExtractionConfig(
+                backend="opencv",
+                pdf_mode=pdf_mode,
+                fallback_render=fallback_render,
+                text_source=text_source,
+                layout=layout,
+                dpi=dpi,
+                pages=pages,
+                auto_rotate=auto_rotate,
+                deskew=deskew,
+                denoise=denoise,
+                borderless_tables=borderless,
+                implicit_rows=implicit_rows,
+                min_confidence=min_confidence,
+                ocr_lang=lang,
+                lang_dir=lang_dir,
+                merge=merge,
+                deduplicate_headers=deduplicate_headers,
+                header_similarity=header_similarity,
+                device=device,
+                gpu_id=gpu_id,
+                strict_device=strict_device,
+                workers=workers,
+                utf8_bom=utf8_bom,
+                formula_guard=formula_guard,
+                csv_delimiter=resolved_delimiter,
+                normalize_numbers=normalize_numbers,
+                strict_verification=strict,
+                max_image_dimension=resolved_max_img_dim,
+                debug_dir=debug_dir,
+            )
+        except ValueError as exc:
+            err_console.print(f"[bold red]Invalid configuration:[/] {rich_escape(str(exc))}")
+            raise typer.Exit(code=2) from exc
 
         extract_error: Exception | None = None
         result = None
@@ -783,15 +795,30 @@ def _render_layout_table(lang_dir: Path | None = None) -> None:
     )
 
 
+class _ParamSourceContext(Protocol):
+    def get_parameter_source(self, name: str) -> Any: ...
+
+
+def _is_cli_parameter_source(ctx: _ParamSourceContext | None, param_name: str) -> bool:
+    if ctx is None:
+        return False
+    source = ctx.get_parameter_source(param_name)
+    return source is not None and getattr(source, "name", None) == "COMMANDLINE"
+
+
 def _resolve_ctx_lang_dir(ctx: typer.Context, lang_dir: Path | None) -> Path | None:
-    """Use subcommand `--lang-dir` when set, otherwise inherit from parent group callback."""
-    if lang_dir is not None:
+    """Resolve `--lang-dir` with precedence: subcommand CLI > parent CLI > env var."""
+    if lang_dir is not None and _is_cli_parameter_source(ctx, "lang_dir"):
         return lang_dir
     if isinstance(ctx.obj, dict):
         inherited = ctx.obj.get("lang_dir")
+        if isinstance(inherited, Path) and _is_cli_parameter_source(ctx.parent, "lang_dir"):
+            return inherited
+        if lang_dir is not None:
+            return lang_dir
         if isinstance(inherited, Path):
             return inherited
-    return None
+    return lang_dir
 
 
 @layout_app.callback()

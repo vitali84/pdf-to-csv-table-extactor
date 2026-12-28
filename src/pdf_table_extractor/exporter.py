@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import csv
+import errno
 import io
 import json
+import os
 import re
 import zipfile
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PurePosixPath
+from typing import IO, Any
 
 from pdf_table_extractor.models import (
     VALID_CSV_DELIMITERS,
@@ -21,7 +23,9 @@ from pdf_table_extractor.models import (
 _UNSAFE_STEM_CHARS_RE = re.compile(r"[^\w.\-]+")
 _FORMULA_TRIGGERS: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
 _FORMULA_TRIGGER_START: tuple[str, ...] = ("=", "+", "-", "@")
-_FORMULA_FIRST_CHARS: frozenset[str] = frozenset("=+-@ \t\r\n")
+_LEADING_WS_OR_BOM_RE = re.compile(r"[\s\ufeff]+")
+_MAX_EXPORT_STEM_BYTES = 150
+_MAX_EXPORT_SLUG_BYTES = 80
 _SIGNED_CURR_CHAR = r"[$€£¥₹₪₽₴₩₺]"
 _SIGNED_CURR_CODE = (
     r"(?:USD|EUR|GBP|CAD|AUD|CHF|ILS|NIS|RUB|UAH|PLN|INR|JPY|KRW|"
@@ -154,18 +158,22 @@ def _validate_formula_guard(formula_guard: str) -> None:
 
 def _sanitize_csv_cell_unchecked(value: str, formula_guard: FormulaGuardMode) -> str:
     """Fast-path CWE-1236 sanitizer assuming `formula_guard` is already validated and != 'none'."""
-    if not value or value[0] not in _FORMULA_FIRST_CHARS:
+    if not value:
         return value
     first = value[0]
+    if not (first in _FORMULA_TRIGGERS or first.isspace() or first == "\ufeff"):
+        return value
     if first in _FORMULA_TRIGGERS:
         starts_trigger = True
     else:
-        starts_trigger = value.lstrip(" \t\r\n").startswith(_FORMULA_TRIGGER_START)
+        match = _LEADING_WS_OR_BOM_RE.match(value)
+        idx = match.end() if match is not None else 0
+        starts_trigger = idx < len(value) and value[idx] in _FORMULA_TRIGGER_START
     if not starts_trigger:
         return value
     if (
         formula_guard == "non_numeric"
-        and first not in ("\t", "\r", "\n")
+        and first in ("+", "-", " ")
         and _SIGNED_NUMBER_RE.match(value.lstrip(" "))
     ):
         return value
@@ -176,9 +184,10 @@ def sanitize_csv_cell(value: str, *, formula_guard: FormulaGuardMode = "none") -
     """Neutralize spreadsheet formula triggers (CWE-1236) according to `formula_guard`.
 
     - `"none"`: preserve cell values verbatim (default for backwards compatibility).
-    - `"non_numeric"`: prefix leading `=`, `+`, `-`, `@`, `\\t`, `\\r` with `'` unless
-      the cell is a plain signed number such as `-42.50` or `+12%`.
-    - `"strict"`: prefix any cell starting with a formula trigger (or leading whitespace
+    - `"non_numeric"`: prefix leading `=`, `+`, `-`, `@`, `\\t`, `\\r` (or leading Unicode
+      whitespace / BOM followed by a formula trigger) with `'` unless the cell is a plain
+      signed number such as `-42.50` or `+12%`.
+    - `"strict"`: prefix any cell starting with a formula trigger (or leading whitespace / BOM
       followed by one) with `'`.
     """
     _validate_formula_guard(formula_guard)
@@ -187,20 +196,127 @@ def sanitize_csv_cell(value: str, *, formula_guard: FormulaGuardMode = "none") -
     return _sanitize_csv_cell_unchecked(value, formula_guard)
 
 
-def _safe_export_stem(stem_override: str | None, source_pdf: Path) -> str:
-    """Return a filesystem-safe filename stem with no path separators or traversal."""
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Truncate `text` to at most `max_bytes` UTF-8 bytes without splitting code points."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _sanitize_filename_component(raw: str, *, fallback: str, max_bytes: int) -> str:
+    """Return a single filesystem-safe filename component bounded to `max_bytes` UTF-8 bytes."""
+    leaf = Path(raw.replace("\\", "/")).name
+    cleaned = _UNSAFE_STEM_CHARS_RE.sub("_", leaf).strip("._")
+    cleaned = _truncate_utf8_bytes(cleaned, max_bytes).strip("._")
+    if not cleaned or cleaned in (".", ".."):
+        return fallback
+    return cleaned
+
+
+def _safe_export_stem(
+    stem_override: str | None,
+    source_pdf: Path,
+    *,
+    max_bytes: int = _MAX_EXPORT_STEM_BYTES,
+) -> str:
+    """Return a filesystem-safe filename stem with no path separators, traversal, or overflow."""
     if stem_override is not None and stem_override.strip():
         raw = stem_override
     elif source_pdf.is_dir():
         raw = source_pdf.name or source_pdf.resolve().name
     else:
         raw = source_pdf.stem
-    # Strip any directory components and replace path-unsafe characters.
-    leaf = Path(raw.replace("\\", "/")).name
-    cleaned = _UNSAFE_STEM_CHARS_RE.sub("_", leaf).strip("._")
-    if not cleaned or cleaned in (".", ".."):
-        return "output"
-    return cleaned
+    return _sanitize_filename_component(raw, fallback="output", max_bytes=max_bytes)
+
+
+def _safe_group_slug(slug: str, group_id: int) -> str:
+    """Return a filesystem- and archive-safe slug component for a TableGroup."""
+    return _sanitize_filename_component(
+        slug,
+        fallback=f"table_{group_id:02d}",
+        max_bytes=_MAX_EXPORT_SLUG_BYTES,
+    )
+
+
+def _append_stem_suffix(
+    base_stem: str,
+    suffix: int,
+    *,
+    max_bytes: int = _MAX_EXPORT_STEM_BYTES,
+) -> str:
+    """Append `_{suffix}` to `base_stem` while preserving the UTF-8 byte budget."""
+    tag = f"_{suffix}"
+    budget = max(1, max_bytes - len(tag.encode("utf-8")))
+    prefix = _truncate_utf8_bytes(base_stem, budget).rstrip("._") or "output"
+    return f"{prefix}{tag}"
+
+
+def _validate_archive_member_name(name: str) -> str:
+    """Ensure a CSV/manifest/ZIP member name is a single safe leaf filename."""
+    if (
+        not name
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+        or name in (".", "..")
+        or PurePosixPath(name).name != name
+    ):
+        raise ValueError(f"Unsafe export filename: {name!r}")
+    return name
+
+
+def _unique_export_filename(stem: str, safe_slug: str, ext: str, used: set[str]) -> str:
+    """Build a case-insensitively unique, safe export filename within filesystem byte limits."""
+    candidate = f"{stem}_{safe_slug}{ext}"
+    suffix = 2
+    while candidate.casefold() in used:
+        tag = f"_{suffix}"
+        budget = max(1, _MAX_EXPORT_SLUG_BYTES - len(tag.encode("utf-8")))
+        short_slug = _truncate_utf8_bytes(safe_slug, budget).rstrip("._") or "table"
+        candidate = f"{stem}_{short_slug}{tag}{ext}"
+        suffix += 1
+    used.add(candidate.casefold())
+    return _validate_archive_member_name(candidate)
+
+
+def _ensure_within_directory(dest: Path, root_dir: Path) -> Path:
+    """Verify `dest` is not a symlink and resolves strictly inside `root_dir`."""
+    if dest.is_symlink():
+        raise ValueError(f"Refusing to write to symlink path: {dest}")
+    resolved_root = root_dir.resolve()
+    resolved_dest = dest.resolve()
+    if not resolved_dest.is_relative_to(resolved_root) or resolved_dest == resolved_root:
+        raise ValueError(f"Export path escapes target directory: {dest}")
+    return dest
+
+
+def _open_write_nofollow(
+    path: Path,
+    *,
+    binary: bool = False,
+    encoding: str | None = None,
+    newline: str | None = None,
+) -> IO[Any]:
+    """Open `path` for writing without following symlinks (`O_NOFOLLOW` where available)."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing to write to symlink path: {path}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    if binary and hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    try:
+        fd = os.open(os.fspath(path), flags, 0o666)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
+            raise ValueError(f"Refusing to write to symlink path: {path}") from exc
+        raise
+    try:
+        if binary:
+            return os.fdopen(fd, "wb")
+        return os.fdopen(fd, "w", encoding=encoding or "utf-8", newline=newline)
+    except Exception:
+        os.close(fd)
+        raise
 
 
 def _guarded_csv_rows(
@@ -268,9 +384,11 @@ def write_group_csv(
     _validate_formula_guard(formula_guard)
     _validate_csv_delimiter(delimiter)
     _validate_number_format(normalize_numbers)
+    if path.is_symlink():
+        raise ValueError(f"Refusing to write to symlink path: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     encoding = "utf-8-sig" if utf8_bom else "utf-8"
-    with path.open("w", encoding=encoding, newline="") as fh:
+    with _open_write_nofollow(path, binary=False, encoding=encoding, newline="") as fh:
         writer = csv.writer(
             fh,
             delimiter=delimiter,
@@ -404,10 +522,12 @@ def export_result(
     stem = _safe_export_stem(stem_override, result.source_pdf)
     csv_files: list[Path] = []
     csv_name_map: dict[int, str] = {}
+    used_filenames: set[str] = set()
 
     for group in result.groups:
-        filename = f"{stem}_{group.slug}.csv"
-        dest = output_dir / filename
+        safe_slug = _safe_group_slug(group.slug, group.group_id)
+        filename = _unique_export_filename(stem, safe_slug, ".csv", used_filenames)
+        dest = _ensure_within_directory(output_dir / filename, output_dir)
         write_group_csv(
             group,
             dest,
@@ -422,10 +542,10 @@ def export_result(
     manifest = build_manifest(result, csv_name_map)
     manifest_path: Path | None = None
     if write_manifest:
-        manifest_path = output_dir / f"{stem}_manifest.json"
-        manifest_path.write_text(
-            json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+        manifest_filename = _validate_archive_member_name(f"{stem}_manifest.json")
+        manifest_path = _ensure_within_directory(output_dir / manifest_filename, output_dir)
+        with _open_write_nofollow(manifest_path, binary=False, encoding="utf-8") as fh:
+            fh.write(json.dumps(manifest, indent=2, ensure_ascii=False))
 
     return {
         "output_dir": output_dir,
@@ -451,11 +571,13 @@ def export_result_zip_bytes(
     _validate_number_format(normalize_numbers)
     stem = _safe_export_stem(stem_override, result.source_pdf)
     csv_name_map: dict[int, str] = {}
+    used_filenames: set[str] = set()
     buf = io.BytesIO()
 
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         for group in result.groups:
-            filename = f"{stem}_{group.slug}.csv"
+            safe_slug = _safe_group_slug(group.slug, group.group_id)
+            filename = _unique_export_filename(stem, safe_slug, ".csv", used_filenames)
             csv_name_map[group.group_id] = filename
             csv_text = render_group_csv_text(
                 group,
@@ -468,8 +590,9 @@ def export_result_zip_bytes(
 
         if include_manifest:
             manifest = build_manifest(result, csv_name_map)
+            manifest_member = _validate_archive_member_name(f"{stem}_manifest.json")
             zf.writestr(
-                f"{stem}_manifest.json",
+                manifest_member,
                 json.dumps(manifest, indent=2, ensure_ascii=False).encode("utf-8"),
             )
 
@@ -488,16 +611,18 @@ def export_result_zip(
     stem_override: str | None = None,
 ) -> Path:
     """Write a ZIP archive containing all CSVs and optional manifest.json to disk."""
-    zip_path.parent.mkdir(parents=True, exist_ok=True)
-    zip_path.write_bytes(
-        export_result_zip_bytes(
-            result,
-            include_manifest=include_manifest,
-            utf8_bom=utf8_bom,
-            formula_guard=formula_guard,
-            delimiter=delimiter,
-            normalize_numbers=normalize_numbers,
-            stem_override=stem_override,
-        )
+    if zip_path.is_symlink():
+        raise ValueError(f"Refusing to write to symlink path: {zip_path}")
+    zip_bytes = export_result_zip_bytes(
+        result,
+        include_manifest=include_manifest,
+        utf8_bom=utf8_bom,
+        formula_guard=formula_guard,
+        delimiter=delimiter,
+        normalize_numbers=normalize_numbers,
+        stem_override=stem_override,
     )
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    with _open_write_nofollow(zip_path, binary=True) as fh:
+        fh.write(zip_bytes)
     return zip_path

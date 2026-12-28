@@ -454,3 +454,79 @@ def test_unique_column_names_suffix_collision() -> None:
     recs = grp.to_records()
     assert len(recs[0]) == 3
     assert set(recs[0].values()) == {"1", "2", "3"}
+
+
+def test_table_group_csv_rows_and_to_rows_return_defensive_copies() -> None:
+    """Low #6: Mutating rows returned by csv_rows()/to_rows() must never mutate group.rows."""
+    group = _sample_group(has_header=True)
+    orig_snapshot = [list(r) for r in group.rows]
+
+    csv_copy = group.csv_rows()
+    csv_copy[0][0] = "MUTATED_HEADER"
+    csv_copy[1][0] = "MUTATED_CELL"
+    csv_copy.append(["EXTRA", "ROW"])
+    assert group.rows == orig_snapshot
+    assert group.schema.headers == ("Date", "Amount")
+
+    rows_with_header = group.to_rows(include_header=True)
+    rows_with_header[1][1] = "$999.99"
+    assert group.rows == orig_snapshot
+
+    rows_no_header = group.to_rows(include_header=False)
+    rows_no_header[0][0] = "MUTATED_AGAIN"
+    assert group.rows == orig_snapshot
+
+
+def test_exporter_validation_degenerate_stem_and_utf8_byte_cap(tmp_path: Path) -> None:
+    """M25 & Low #3: Exporter validates delimiter/normalize_numbers and bounds UTF-8 stem bytes."""
+    from pdf_table_extractor.exporter import _safe_export_stem
+
+    group = _sample_group(has_header=True)
+    result = ExtractionResult(
+        source_pdf=tmp_path / "doc.pdf",
+        backend="opencv",
+        resolved_device="cpu",
+        execution_provider="CPUExecutionProvider",
+        total_pages=1,
+        processed_pages=[1],
+        raw_tables=[],
+        groups=[group],
+    )
+
+    for bad_delim in (":", ",,", ""):
+        with pytest.raises(ValueError, match="Unsupported csv_delimiter"):
+            render_group_csv_text(group, delimiter=bad_delim)
+        with pytest.raises(ValueError, match="Unsupported csv_delimiter"):
+            write_group_csv(group, tmp_path / "bad.csv", delimiter=bad_delim)
+        with pytest.raises(ValueError, match="Unsupported csv_delimiter"):
+            export_result(result, tmp_path / "out", delimiter=bad_delim)
+        with pytest.raises(ValueError, match="Unsupported csv_delimiter"):
+            export_result_zip_bytes(result, delimiter=bad_delim)
+
+    with pytest.raises(ValueError, match="Unsupported normalize_numbers"):
+        render_group_csv_text(group, normalize_numbers="us")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Unsupported normalize_numbers"):
+        write_group_csv(group, tmp_path / "bad2.csv", normalize_numbers="us")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Unsupported normalize_numbers"):
+        export_result(result, tmp_path / "out2", normalize_numbers="us")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Unsupported normalize_numbers"):
+        export_result_zip_bytes(result, normalize_numbers="us")  # type: ignore[arg-type]
+
+    # Degenerate stems fall back cleanly to "output".
+    for raw_stem in ("..", ".", "...", "///", "..\\..", "   "):
+        assert _safe_export_stem(raw_stem, Path("fallback.pdf")) == (
+            "fallback" if raw_stem == "   " else "output"
+        )
+    assert _safe_export_stem(None, Path("...")) == "output"
+
+    # Multi-byte UTF-8 stems are capped cleanly at <= 150 bytes without corrupting code points.
+    for long_stem in ("a" * 300, "א" * 200, "日" * 100, "a" + "日" * 100, "𐌀" * 80):
+        safe = _safe_export_stem(long_stem, Path("doc.pdf"))
+        encoded = safe.encode("utf-8")
+        assert 0 < len(encoded) <= 150
+        exported = export_result(result, tmp_path / "utf8_out", stem_override=long_stem)
+        for csv_path in exported["csv_files"]:
+            assert len(csv_path.name.encode("utf-8")) <= 255
+            assert csv_path.is_file()
+        assert len(exported["manifest_path"].name.encode("utf-8")) <= 255
+        assert exported["manifest_path"].is_file()

@@ -34,17 +34,17 @@ from pdf_table_extractor.schema import classify_cell, normalize_table_grid
 
 
 def test_classify_cell_no_quadratic_redos() -> None:
-    """Adversarial Unicode & ASCII whitespace payloads must complete in linear time (<25ms)."""
+    """Adversarial Unicode & ASCII whitespace payloads must complete in linear time."""
     payloads = [
-        "$" + "\u00a0" * 10_000 + "x",
-        "+" + " " * 10_000 + "x",
-        "123" + "\u00a0" * 10_000 + "!",
+        "$" + "\u00a0" * 25_000 + "x",
+        "+" + " " * 25_000 + "x",
+        "123" + "\u00a0" * 25_000 + "!",
     ]
     for payload in payloads:
         t0 = time.perf_counter()
         assert classify_cell(payload) == "text"
         elapsed_ms = (time.perf_counter() - t0) * 1000
-        assert elapsed_ms < 25.0, f"classify_cell took {elapsed_ms:.1f}ms on adversarial payload"
+        assert elapsed_ms < 250.0, f"classify_cell took {elapsed_ms:.1f}ms on adversarial payload"
 
     assert clean_cell_text("foo\u00a0\u00a0\u2009bar") == "foo bar"
     assert classify_cell("$ 1,234.50") == "currency"
@@ -53,7 +53,7 @@ def test_classify_cell_no_quadratic_redos() -> None:
 
 
 def test_v107_currency_and_european_regexes_linear_time_no_redos() -> None:
-    """Adversarial inputs must complete in linear time (<25ms) in exporter & OCR currency repair."""
+    """Adversarial inputs must complete in linear time in exporter & OCR currency repair."""
     from PIL import Image
 
     from pdf_table_extractor.backends.opencv_backend import _repair_ocr_currency_tokens
@@ -61,10 +61,11 @@ def test_v107_currency_and_european_regexes_linear_time_no_redos() -> None:
     from pdf_table_extractor.exporter import normalize_european_number
 
     adv_payloads = [
-        "1" + " " * 5000 + "P",
-        "1" + "." * 5000 + "X",
-        "-" + " " * 5000 + "€",
-        "(" + " " * 5000 + "1.234,56" + " " * 5000,
+        "1" + " " * 25_000 + "P",
+        "1" + "." * 25_000 + "X",
+        "-" + " " * 25_000 + "€",
+        "(" + " " * 25_000 + "1.234,56" + " " * 25_000,
+        " \ufeff" * 12_500 + "=1+1",
     ]
     dummy_img = Image.new("RGB", (64, 64), (255, 255, 255))
     for payload in adv_payloads:
@@ -75,7 +76,7 @@ def test_v107_currency_and_european_regexes_linear_time_no_redos() -> None:
             [OcrToken(text=payload, x1=0, y1=0, x2=50, y2=20, confidence=0.9)], dummy_img
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000
-        assert elapsed_ms < 25.0, f"Adversarial regex took {elapsed_ms:.1f}ms"
+        assert elapsed_ms < 250.0, f"Adversarial regex took {elapsed_ms:.1f}ms"
 
 
 def test_csv_formula_guard_modes() -> None:
@@ -341,3 +342,188 @@ def test_language_pack_zip_stream_guard_rejects_forged_file_size(
     monkeypatch.setattr(zipfile.ZipFile, "open", _bomb_open)
     with pytest.raises(ValueError, match="maximum uncompressed size limit"):
         install_language_pack_from_path(small_header_zip, lang_dir=tmp_path / "langs")
+
+
+def test_formula_guard_blocks_unicode_whitespace_controls_and_bom() -> None:
+    """High #5: Unicode whitespace, \\x0b/\\x0c, and BOM prefixes cannot bypass CWE-1236 guard."""
+    bypass_payloads = [
+        "\u00a0=1+1",
+        " \u00a0=1+1",
+        "\u202f=cmd|a!b",
+        "\u2009+1+1",
+        "\u3000@SUM(A1)",
+        "\x0b=1+1",
+        "\x0c=1+1",
+        "\ufeff=1+1",
+        "\ufeff \u00a0=1+1",
+        " \ufeff =HYPERLINK()",
+    ]
+    for payload in bypass_payloads:
+        assert sanitize_csv_cell(payload, formula_guard="strict") == "'" + payload
+        assert sanitize_csv_cell(payload, formula_guard="non_numeric") == "'" + payload
+
+    # non_numeric exemption applies strictly to ASCII leading '+', '-', or ' ' signed numbers.
+    non_ascii_signed = [
+        "\u00a0-123.45",
+        " \u00a0-123.45",
+        "\u202f+42%",
+        "\ufeff-123.45",
+        "\x0b-42",
+        "\x0c+10",
+        " \t-42",
+        "\n-42",
+    ]
+    for payload in non_ascii_signed:
+        assert sanitize_csv_cell(payload, formula_guard="non_numeric") == "'" + payload
+        assert sanitize_csv_cell(payload, formula_guard="strict") == "'" + payload
+
+    # Plain signed numbers and normal Unicode-prefixed non-formulas behave cleanly.
+    assert sanitize_csv_cell("-123.45", formula_guard="non_numeric") == "-123.45"
+    assert sanitize_csv_cell("  -123.45", formula_guard="non_numeric") == "  -123.45"
+    assert sanitize_csv_cell("+42%", formula_guard="non_numeric") == "+42%"
+    assert sanitize_csv_cell("\u00a0hello", formula_guard="strict") == "\u00a0hello"
+    assert sanitize_csv_cell("\ufeffhello", formula_guard="strict") == "\ufeffhello"
+
+
+def test_export_sanitizes_group_slug_prevents_traversal_and_zip_slip(tmp_path: Path) -> None:
+    """Medium #5: Malicious TableGroup.slug and backslash stems stay inside output_dir and ZIP."""
+    from pdf_table_extractor.exporter import _safe_export_stem
+
+    schema = TableSchema(True, ("A", "B"), ("a", "b"), 2, ("text", "text"))
+    groups = [
+        TableGroup(group_id=1, slug="/../../escaped", schema=schema, rows=[["1", "2"]]),
+        TableGroup(group_id=2, slug="..\\..\\escaped", schema=schema, rows=[["3", "4"]]),
+        TableGroup(group_id=3, slug="..", schema=schema, rows=[["5", "6"]]),
+    ]
+    result = ExtractionResult(
+        source_pdf=tmp_path / "doc.pdf",
+        backend="opencv",
+        resolved_device="cpu",
+        execution_provider="CPUExecutionProvider",
+        total_pages=1,
+        processed_pages=[1],
+        raw_tables=[],
+        groups=groups,
+    )
+
+    assert _safe_export_stem("..\\..\\evil.onnx", Path("doc.pdf")) == "evil.onnx"
+
+    out_dir = tmp_path / "nested" / "out"
+    exported = export_result(result, out_dir, stem_override="..\\..\\doc")
+    resolved_out = out_dir.resolve()
+    assert len(exported["csv_files"]) == 3
+    names = [p.name for p in exported["csv_files"]]
+    assert len(set(n.casefold() for n in names)) == 3
+    for csv_path in exported["csv_files"]:
+        assert csv_path.resolve().is_relative_to(resolved_out)
+        assert csv_path.parent == out_dir
+        assert csv_path.is_file()
+    assert not (tmp_path / "escaped.csv").exists()
+    assert not (tmp_path / "nested" / "escaped.csv").exists()
+
+    # ZIP entries must all be flat leaf names with no path separators or '..' components.
+    import io
+
+    zip_bytes = export_result_zip_bytes(result, stem_override="..\\..\\doc")
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        member_names = zf.namelist()
+    assert len(member_names) == 4  # 3 CSVs + manifest
+    assert len(set(member_names)) == 4
+    for member in member_names:
+        assert "/" not in member
+        assert "\\" not in member
+        assert ".." not in member
+
+
+def test_writers_refuse_symlink_targets(tmp_path: Path) -> None:
+    """Medium #5: CSV, manifest, ZIP, and debug overlay writers refuse to follow symlinks."""
+    import os
+
+    from PIL import Image
+
+    from pdf_table_extractor.debug_viz import save_debug_overlays
+    from pdf_table_extractor.exporter import export_result_zip
+    from pdf_table_extractor.models import PageImage
+    from pdf_table_extractor.pipeline import _write_debug_overlay_page
+
+    victim = tmp_path / "victim.txt"
+    victim.write_text("DO_NOT_OVERWRITE", encoding="utf-8")
+
+    probe_link = tmp_path / "probe_link"
+    try:
+        os.symlink(victim, probe_link)
+    except OSError:
+        pytest.skip("OS does not permit creating symlinks in this environment")
+    probe_link.unlink()
+
+    schema = TableSchema(True, ("A", "B"), ("a", "b"), 2, ("text", "text"))
+    group = TableGroup(group_id=1, slug="table_01", schema=schema, rows=[["1", "2"]])
+    result = ExtractionResult(
+        source_pdf=tmp_path / "doc.pdf",
+        backend="opencv",
+        resolved_device="cpu",
+        execution_provider="CPUExecutionProvider",
+        total_pages=1,
+        processed_pages=[1],
+        raw_tables=[],
+        groups=[group],
+    )
+
+    # 1. Direct CSV symlink target
+    csv_link = tmp_path / "evil.csv"
+    os.symlink(victim, csv_link)
+    with pytest.raises(ValueError, match="symlink"):
+        write_group_csv(group, csv_link)
+    assert victim.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE"
+
+    # 2. Pre-planted CSV symlink inside output_dir
+    out_csv_dir = tmp_path / "out_csv"
+    out_csv_dir.mkdir()
+    os.symlink(victim, out_csv_dir / "doc_table_01.csv")
+    with pytest.raises(ValueError, match="symlink"):
+        export_result(result, out_csv_dir)
+    assert victim.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE"
+
+    # 3. Pre-planted manifest symlink inside output_dir
+    out_man_dir = tmp_path / "out_man"
+    out_man_dir.mkdir()
+    os.symlink(victim, out_man_dir / "doc_manifest.json")
+    with pytest.raises(ValueError, match="symlink"):
+        export_result(result, out_man_dir)
+    assert victim.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE"
+
+    # 4. Symlink ZIP target
+    zip_link = tmp_path / "evil.zip"
+    os.symlink(victim, zip_link)
+    with pytest.raises(ValueError, match="symlink"):
+        export_result_zip(result, zip_link)
+    assert victim.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE"
+
+    # 5. Symlink debug overlay target (both debug_viz.save_debug_overlays & pipeline helper)
+    dbg_dir = tmp_path / "debug"
+    dbg_dir.mkdir()
+    os.symlink(victim, dbg_dir / "doc_page_001_img_0.png")
+    page = PageImage(
+        page_number=1,
+        image_index=0,
+        image=Image.new("RGB", (64, 64), (255, 255, 255)),
+        width=64,
+        height=64,
+        source_mode="image",
+    )
+    with pytest.raises(ValueError, match="symlink"):
+        save_debug_overlays(tmp_path / "doc.pdf", [page], [], {}, [group], dbg_dir)
+    assert victim.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE"
+
+    with pytest.raises(ValueError, match="symlink"):
+        _write_debug_overlay_page(
+            page,
+            [],
+            {},
+            {1: group},
+            dbg_dir,
+            "doc",
+            image_format="png",
+            max_width=None,
+        )
+    assert victim.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE"

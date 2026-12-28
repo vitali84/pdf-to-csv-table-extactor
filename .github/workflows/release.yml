@@ -23,8 +23,8 @@ jobs:
     name: Build & verify distributions
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           python-version: "3.14"
 
@@ -68,7 +68,7 @@ jobs:
           /tmp/smoke_sdist/bin/pdf2csv-tables doctor
           /tmp/smoke_sdist/bin/python -c "import pdf_table_extractor; assert pdf_table_extractor.__version__"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist
           path: dist/
@@ -84,11 +84,11 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: dist
           path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           repository-url: https://test.pypi.org/legacy/
 
@@ -103,11 +103,11 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: dist
           path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   github-release:
     name: Create GitHub Release
@@ -117,8 +117,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: dist
           path: dist/
@@ -129,10 +129,13 @@ jobs:
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
             gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
           else
-            gh release create "${GITHUB_REF_NAME}" dist/* \
-              --title "${GITHUB_REF_NAME}" \
-              --generate-notes \
-              --latest
+            release_flags=(--title "${GITHUB_REF_NAME}" --generate-notes)
+            if [[ "${GITHUB_REF_NAME}" =~ ^v[0-9]+(\.[0-9]+)*([-._]?(a|alpha|b|beta|rc|c|pre|preview|dev)[0-9]*|-.*)$ ]]; then
+              release_flags+=(--prerelease --latest=false)
+            else
+              release_flags+=(--latest)
+            fi
+            gh release create "${GITHUB_REF_NAME}" dist/* "${release_flags[@]}"
           fi
 
   publish-docker:
@@ -144,18 +147,32 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute Docker image tags
+        id: docker-meta
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          owner_lower="${REPO_OWNER,,}"
+          image="ghcr.io/${owner_lower}/pdf-to-csv-table-extractor"
+          {
+            echo "tags<<EOF"
+            echo "${image}:${TAG_NAME}"
+            if [[ ! "${TAG_NAME}" =~ ^v[0-9]+(\.[0-9]+)*([-._]?(a|alpha|b|beta|rc|c|pre|preview|dev)[0-9]*|-.*)$ ]]; then
+              echo "${image}:latest"
+            fi
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
       - name: Build and push CPU container image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           target: cpu
           push: true
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/pdf-to-csv-table-extractor:${{ github.ref_name }}
-            ghcr.io/${{ github.repository_owner }}/pdf-to-csv-table-extractor:latest
+          tags: ${{ steps.docker-meta.outputs.tags }}

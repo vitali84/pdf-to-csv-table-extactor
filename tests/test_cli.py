@@ -29,6 +29,11 @@ def test_cli_version_and_doctor() -> None:
 
 
 def test_cli_extract_sample_pdf(sample_test_pdf: Path, tmp_path: Path) -> None:
+    import json
+    import zipfile
+
+    from PIL import Image
+
     out_dir = tmp_path / "cli_out"
     debug_dir = tmp_path / "cli_debug"
     res = runner.invoke(
@@ -46,10 +51,37 @@ def test_cli_extract_sample_pdf(sample_test_pdf: Path, tmp_path: Path) -> None:
         ],
     )
     assert res.exit_code == 0, res.stdout
-    assert list(out_dir.glob("*.csv"))
-    assert (out_dir / f"{sample_test_pdf.stem}_manifest.json").is_file()
-    assert (out_dir / f"{sample_test_pdf.stem}_tables.zip").is_file()
-    assert list(debug_dir.glob("*.png"))
+    csv_files = list(out_dir.glob("*.csv"))
+    assert len(csv_files) == 1
+    with csv_files[0].open(encoding="utf-8", newline="") as fh:
+        rows = list(csv.reader(fh))
+    assert len(rows) == 6  # 1 flattened header + 5 data rows
+    assert len(rows[0]) == 7
+    assert rows[0][0] == "Cycle Name"
+    assert [r[0] for r in rows[1:]] == ["2012_2", "2145_1", "4234_1", "2032_2", "4171_1"]
+    assert rows[-1][2] == "173.9"
+
+    manifest_path = out_dir / f"{sample_test_pdf.stem}_manifest.json"
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["total_pages"] == 1
+    assert manifest["logical_table_count"] == 1
+    assert manifest["tables"][0]["data_row_count"] == 5
+    assert manifest["tables"][0]["csv_file"] == csv_files[0].name
+
+    zip_path = out_dir / f"{sample_test_pdf.stem}_tables.zip"
+    assert zip_path.is_file()
+    with zipfile.ZipFile(zip_path) as zf:
+        names = set(zf.namelist())
+        assert csv_files[0].name in names
+        assert manifest_path.name in names
+        assert zf.read(csv_files[0].name) == csv_files[0].read_bytes()
+
+    png_files = list(debug_dir.glob("*.png"))
+    assert len(png_files) == 1
+    with Image.open(png_files[0]) as im:
+        assert im.format == "PNG"
+        assert im.width > 100 and im.height > 100
 
 
 def test_cli_extract_images_and_folder(tmp_path: Path) -> None:
@@ -828,3 +860,273 @@ def test_cli_callback_lang_dir_forwarding_to_subcommands(
         ("remove", ("de", parent_dir)),
         ("list", override_dir),
     ]
+
+
+def test_cli_parent_lang_dir_beats_env_var_on_layout_and_languages_subcommands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Medium #1: Explicit parent `--lang-dir` must NOT be overridden by PDF2CSV_LANG_DIR."""
+    from pdf_table_extractor.layout import LayoutModelStatus
+
+    env_dir = tmp_path / "env_langs"
+    parent_dir = tmp_path / "parent_langs"
+    sub_dir = tmp_path / "sub_langs"
+    seen_layout: list[tuple[str, object]] = []
+    seen_lang: list[tuple[str, object]] = []
+
+    def _fake_status(lang_dir: Path | str | None = None) -> list[LayoutModelStatus]:
+        seen_layout.append(("status", lang_dir))
+        return []
+
+    def _fake_install_layout(
+        *, lang_dir: Path | str | None = None, force: bool = False, variant: str = "auto"
+    ) -> list[Path]:
+        _ = (force, variant)
+        seen_layout.append(("install", lang_dir))
+        return []
+
+    def _fake_remove_layout(*, lang_dir: Path | str | None = None) -> bool:
+        seen_layout.append(("remove", lang_dir))
+        return False
+
+    def _fake_list_langs(lang_dir: Path | str | None = None) -> list[object]:
+        seen_lang.append(("list", lang_dir))
+        return []
+
+    def _fake_install_lang(
+        target: str, *, lang_dir: Path | str | None = None, engine: str = "onnx"
+    ) -> list[Path]:
+        _ = (target, engine)
+        seen_lang.append(("install", lang_dir))
+        return []
+
+    def _fake_remove_lang(code: str, lang_dir: Path | str | None = None) -> bool:
+        _ = code
+        seen_lang.append(("remove", lang_dir))
+        return True
+
+    monkeypatch.setattr("pdf_table_extractor.cli.get_layout_status", _fake_status)
+    monkeypatch.setattr("pdf_table_extractor.cli.install_layout_models", _fake_install_layout)
+    monkeypatch.setattr("pdf_table_extractor.cli.remove_layout_models", _fake_remove_layout)
+    monkeypatch.setattr("pdf_table_extractor.cli.list_languages", _fake_list_langs)
+    monkeypatch.setattr("pdf_table_extractor.cli.install_language", _fake_install_lang)
+    monkeypatch.setattr("pdf_table_extractor.cli.remove_language", _fake_remove_lang)
+
+    env = {"PDF2CSV_LANG_DIR": str(env_dir), "COLUMNS": "200"}
+    assert (
+        runner.invoke(app, ["layout", "--lang-dir", str(parent_dir), "status"], env=env).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(app, ["layout", "--lang-dir", str(parent_dir), "install"], env=env).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(app, ["layout", "--lang-dir", str(parent_dir), "remove"], env=env).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            app,
+            ["layout", "--lang-dir", str(parent_dir), "status", "--lang-dir", str(sub_dir)],
+            env=env,
+        ).exit_code
+        == 0
+    )
+    assert runner.invoke(app, ["layout", "status"], env=env).exit_code == 0
+    assert seen_layout == [
+        ("status", parent_dir),
+        ("install", parent_dir),
+        ("remove", parent_dir),
+        ("status", sub_dir),
+        ("status", env_dir),
+    ]
+
+    assert (
+        runner.invoke(app, ["languages", "--lang-dir", str(parent_dir), "list"], env=env).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            app, ["languages", "--lang-dir", str(parent_dir), "install", "de"], env=env
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            app, ["languages", "--lang-dir", str(parent_dir), "remove", "de"], env=env
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            app,
+            ["languages", "--lang-dir", str(parent_dir), "list", "--lang-dir", str(sub_dir)],
+            env=env,
+        ).exit_code
+        == 0
+    )
+    assert runner.invoke(app, ["languages", "list"], env=env).exit_code == 0
+    assert seen_lang == [
+        ("list", parent_dir),
+        ("install", parent_dir),
+        ("remove", parent_dir),
+        ("list", sub_dir),
+        ("list", env_dir),
+    ]
+
+
+def test_cli_non_finite_header_similarity_case_insensitive_stems_and_error_handlers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Low #1, Low #2 & M25: NaN/inf validation, case-insensitive stems, and all CLI error exits."""
+    from pdf_table_extractor.models import (
+        ExtractionConfig,
+        ExtractionResult,
+        VerificationError,
+    )
+
+    straight_pdf = SAMPLES_DIR / "foo.pdf"
+
+    # 1. Low #1: --header-similarity nan / inf / -inf exit cleanly with code 2 (Click BadParameter).
+    for bad_sim in ("nan", "inf", "-inf"):
+        res_sim = runner.invoke(
+            app,
+            [
+                "extract",
+                str(straight_pdf),
+                "-o",
+                str(tmp_path / "sim_out"),
+                "--header-similarity",
+                bad_sim,
+            ],
+        )
+        assert res_sim.exit_code == 2, f"{bad_sim}: exit={res_sim.exit_code}, out={res_sim.output}"
+        assert res_sim.exception is None or isinstance(res_sim.exception, SystemExit)
+
+    # 2. Invalid --delimiter, invalid --max-image-dim (< 256), and nonexistent input -> exit 2.
+    res_bad_delim = runner.invoke(
+        app, ["extract", str(straight_pdf), "-o", str(tmp_path / "d"), "--delimiter", ":"]
+    )
+    assert res_bad_delim.exit_code == 2
+
+    res_bad_dim = runner.invoke(
+        app, ["extract", str(straight_pdf), "-o", str(tmp_path / "d"), "--max-image-dim", "100"]
+    )
+    assert res_bad_dim.exit_code == 2
+
+    res_missing = runner.invoke(
+        app, ["extract", str(tmp_path / "missing.pdf"), "-o", str(tmp_path / "d")]
+    )
+    assert res_missing.exit_code == 2
+
+    # 3. Corrupt PDF input -> exit 1 cleanly.
+    corrupt_pdf = tmp_path / "corrupt.pdf"
+    corrupt_pdf.write_bytes(b"%PDF-1.4\nnot-valid")
+    res_corrupt = runner.invoke(
+        app, ["extract", str(corrupt_pdf), "-o", str(tmp_path / "corrupt_out")]
+    )
+    assert res_corrupt.exit_code == 1
+    assert "Error processing" in (res_corrupt.stderr or res_corrupt.output)
+
+    # 4. Low #2: Case-insensitive batch stem deduplication prevents overwrites on NTFS/APFS.
+    dir_a = tmp_path / "dirA"
+    dir_b = tmp_path / "dirB"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    pdf_upper = dir_a / "Report.pdf"
+    pdf_lower = dir_b / "report.pdf"
+    pdf_upper.write_bytes(straight_pdf.read_bytes())
+    pdf_lower.write_bytes(straight_pdf.read_bytes())
+    case_out = tmp_path / "case_out"
+    res_case = runner.invoke(
+        app,
+        [
+            "extract",
+            str(pdf_upper),
+            str(pdf_lower),
+            "-o",
+            str(case_out),
+            "--text-source",
+            "native",
+            "--max-image-dim",
+            "0",
+            "--device",
+            "cpu",
+        ],
+    )
+    assert res_case.exit_code == 0, res_case.stdout
+    manifests = sorted(p.name for p in case_out.glob("*_manifest.json"))
+    assert manifests == ["Report_manifest.json", "report_2_manifest.json"]
+    assert len(list(case_out.glob("*.csv"))) == 2
+
+    # 5. M25: languages install --engine invalid (exit 2) and install_language failure (exit 1).
+    res_bad_eng = runner.invoke(app, ["languages", "install", "de", "--engine", "invalid"])
+    assert res_bad_eng.exit_code == 2
+
+    monkeypatch.setattr(
+        "pdf_table_extractor.cli.install_language",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("network down")),
+    )
+    res_inst_fail = runner.invoke(app, ["languages", "install", "de"])
+    assert res_inst_fail.exit_code == 1
+    assert "Failed to install language" in (res_inst_fail.stderr or res_inst_fail.output)
+
+    # 6. M25: layout remove raising exception -> exit 1.
+    monkeypatch.setattr(
+        "pdf_table_extractor.cli.remove_layout_models",
+        lambda **_kw: (_ for _ in ()).throw(PermissionError("read-only cache")),
+    )
+    res_rm_fail = runner.invoke(app, ["layout", "remove"])
+    assert res_rm_fail.exit_code == 1
+    assert "Failed to remove layout models" in (res_rm_fail.stderr or res_rm_fail.output)
+
+    # 7. M25: --strict VerificationError -> exit 3.
+    empty_res = ExtractionResult(
+        source_pdf=straight_pdf,
+        backend="opencv",
+        resolved_device="cpu",
+        execution_provider=CPU_EP,
+        total_pages=1,
+        processed_pages=[1],
+        raw_tables=[],
+        groups=[],
+    )
+
+    def _raise_verify(*_a: object, **_kw: object) -> ExtractionResult:
+        raise VerificationError(
+            "Strict verification failed: empty", result=empty_res, warnings=["empty"]
+        )
+
+    monkeypatch.setattr("pdf_table_extractor.cli.extract_tables", _raise_verify)
+    res_strict = runner.invoke(
+        app, ["extract", str(straight_pdf), "-o", str(tmp_path / "strict_out"), "--strict"]
+    )
+    assert res_strict.exit_code == 3
+
+    # 8. M25: Export write failure -> exit 1.
+    def _ok_extract(*_a: object, **_kw: object) -> ExtractionResult:
+        return empty_res
+
+    def _fail_export(*_a: object, **_kw: object) -> dict[str, object]:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("pdf_table_extractor.cli.extract_tables", _ok_extract)
+    monkeypatch.setattr(ExtractionResult, "export_csvs", _fail_export)
+    res_exp_fail = runner.invoke(
+        app, ["extract", str(straight_pdf), "-o", str(tmp_path / "exp_fail")]
+    )
+    assert res_exp_fail.exit_code == 1
+    assert "Error exporting" in (res_exp_fail.stderr or res_exp_fail.output)
+
+    # 9. M25: get_backend initialization failure -> exit 1.
+    monkeypatch.setattr(
+        "pdf_table_extractor.cli.get_backend",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("backend init boom")),
+    )
+    res_bk_fail = runner.invoke(
+        app, ["extract", str(straight_pdf), "-o", str(tmp_path / "bk_fail")]
+    )
+    assert res_bk_fail.exit_code == 1
+    assert "Failed to initialize backend" in (res_bk_fail.stderr or res_bk_fail.output)
+    _ = ExtractionConfig  # keep local import used cleanly

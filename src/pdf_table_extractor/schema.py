@@ -53,9 +53,6 @@ _DATE_RE = re.compile(
     re.IGNORECASE,
 )
 _YEAR_RE = re.compile(r"^(?:19\d{2}|20\d{2}|2100)$")
-# Unicode-aware punctuation stripper so Cyrillic, Hebrew, Arabic, CJK, and accented Latin
-# headers preserve their characters during fuzzy schema matching.
-_NON_WORD_RE = re.compile(r"[^\w]+", re.UNICODE)
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 _HEADER_KEYWORDS: frozenset[str] = frozenset(
@@ -168,9 +165,11 @@ def _is_year_label(value: str) -> bool:
 
 
 def normalize_header_text(value: str) -> str:
-    """Normalize a column header (Unicode-safe) for robust fuzzy comparison."""
+    """Normalize a column header (Unicode-safe, preserving combining marks) for fuzzy matching."""
     folded = unicodedata.normalize("NFKC", value).casefold()
-    cleaned = _NON_WORD_RE.sub(" ", folded).replace("_", " ").strip()
+    cleaned = "".join(
+        " " if unicodedata.category(ch)[0] in ("P", "S", "C", "Z") else ch for ch in folded
+    ).strip()
     return _WS_RUN_RE.sub(" ", cleaned)
 
 
@@ -282,8 +281,12 @@ def _normalize_table_grid_with_confs(
             keep_indices.append(col_idx)
             continue
         is_edge = col_idx == 0 or col_idx == width - 1
-        is_tiny_sliver = x_spans is not None and (x_spans[col_idx][1] - x_spans[col_idx][0]) < 0.025
-        if not is_edge and not is_tiny_sliver:
+        if x_spans is not None:
+            col_width = x_spans[col_idx][1] - x_spans[col_idx][0]
+            drop_col = (is_edge and col_width < 0.06) or (not is_edge and col_width < 0.025)
+        else:
+            drop_col = is_edge
+        if not drop_col:
             keep_indices.append(col_idx)
 
     if not keep_indices:
@@ -593,32 +596,35 @@ def headers_match(
 ) -> bool:
     """Fuzzy-compare two normalized header tuples (tolerating minor OCR typos)."""
     n = len(headers_a)
-    if n != len(headers_b) or n == 0:
+    if n != len(headers_b) or n == 0 or not any(headers_a) or not any(headers_b):
         return False
 
     score_sum = 0.0
+    non_empty_pairs = 0
     min_total = mean_threshold * n - 1e-12
     for idx, (col_a, col_b) in enumerate(zip(headers_a, headers_b, strict=True)):
         if not col_a and not col_b:
             sc = 1.0
         elif not col_a or not col_b:
             sc = 0.0
-        elif col_a == col_b:
-            sc = 1.0
         else:
-            ratio = fuzz.ratio(col_a, col_b) / 100.0
-            if ratio >= 1.0:
+            non_empty_pairs += 1
+            if col_a == col_b:
                 sc = 1.0
             else:
-                token_ratio = fuzz.token_sort_ratio(col_a, col_b) / 100.0
-                sc = ratio if ratio >= token_ratio else token_ratio
+                ratio = fuzz.ratio(col_a, col_b) / 100.0
+                if ratio >= 1.0:
+                    sc = 1.0
+                else:
+                    token_ratio = fuzz.token_sort_ratio(col_a, col_b) / 100.0
+                    sc = ratio if ratio >= token_ratio else token_ratio
         if sc < min_col_threshold:
             return False
         score_sum += sc
         if (score_sum + (n - idx - 1)) < min_total:
             return False
 
-    return (score_sum / n) >= mean_threshold
+    return non_empty_pairs > 0 and (score_sum / n) >= mean_threshold
 
 
 def _raw_row_matches_headers(
@@ -630,10 +636,11 @@ def _raw_row_matches_headers(
 ) -> bool:
     """Short-circuiting fuzzy header comparison with lazy per-column normalization."""
     n = len(norm_headers)
-    if n != len(raw_row) or n == 0:
+    if n != len(raw_row) or n == 0 or not any(norm_headers):
         return False
 
     score_sum = 0.0
+    non_empty_pairs = 0
     min_total = mean_threshold * n - 1e-12
     for idx, (col_a, raw_b) in enumerate(zip(norm_headers, raw_row, strict=True)):
         col_b = normalize_header_text(raw_b)
@@ -641,22 +648,24 @@ def _raw_row_matches_headers(
             sc = 1.0
         elif not col_a or not col_b:
             sc = 0.0
-        elif col_a == col_b:
-            sc = 1.0
         else:
-            ratio = fuzz.ratio(col_a, col_b) / 100.0
-            if ratio >= 1.0:
+            non_empty_pairs += 1
+            if col_a == col_b:
                 sc = 1.0
             else:
-                token_ratio = fuzz.token_sort_ratio(col_a, col_b) / 100.0
-                sc = ratio if ratio >= token_ratio else token_ratio
+                ratio = fuzz.ratio(col_a, col_b) / 100.0
+                if ratio >= 1.0:
+                    sc = 1.0
+                else:
+                    token_ratio = fuzz.token_sort_ratio(col_a, col_b) / 100.0
+                    sc = ratio if ratio >= token_ratio else token_ratio
         if sc < min_col_threshold:
             return False
         score_sum += sc
         if (score_sum + (n - idx - 1)) < min_total:
             return False
 
-    return (score_sum / n) >= mean_threshold
+    return non_empty_pairs > 0 and (score_sum / n) >= mean_threshold
 
 
 def column_x_iou(
