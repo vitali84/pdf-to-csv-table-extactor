@@ -2,6 +2,14 @@
 
 Full release history: [CHANGELOG.md on GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/CHANGELOG.md).
 
+## 1.1.9 — 2026-12-28
+
+- Hardened model downloads and offline execution with a shared `_download_utils.py` (`StrictHTTPSRedirectHandler`, streaming `max_bytes` + SHA-256 atomic `.part` installs, and unified `PDF2CSV_OFFLINE=1` enforcement across `languages.py`, `layout.py`, and `opencv_backend.py`), read-only `PDF2CSV_LANG_DIR` cached det/rec resolution, Arabic BOM `0xFEFC` fix, and `rec_img_shape`/path-traversal validation.
+- Hardened CSV exports, debug overlays, and logging against Unicode whitespace/control/BOM CWE-1236 formula bypasses, symlink/`O_NOFOLLOW` target attacks, path-containment and ZIP-member escapes, long UTF-8 filename stems, and PII leaks (`exporter.py`, `debug_viz.py`, `pipeline.py`).
+- Added memory/DoS bounds and ingestion/GPU fixes: `PP-LCNet` pre-resize center crops (`<= 196 KB`), bounded `deskew_image()` pixel budgets (`"L"` fast path), raw-box ligature preservation, 16-bit grayscale & `PA`/`RGBa` white compositing, anchored PDF sniffing, pre-downscale pixel/strip caps, and hardened `*_VISIBLE_DEVICES` / cached `ctypes` GPU probing (`layout.py`, `preprocess.py`, `pdf_loader.py`, `hardware.py`).
+- Improved CV table detection, OCR backend parity, and schema/CLI handling: dense/tilted grid clustering and horizontally padded `_KERNEL_V_PROJ_BAND`, zebra-table exemptions, consensus bands in `build_roi_scoped_table_grid()`, full-width invoice prose exemptions, RTL embedded-LTR run preservation, unified Category 3/4 orientation/zero-table fallback with cloned `AutoLangState` and thread-local diagnostic snapshots, GPU 1-worker clamping, parallel multi-strip debug drain and unique-page counters, stricter `schema.py` header/combining-mark/pruning rules, defensive `csv_rows()` copies, and `--lang-dir` / `--header-similarity` / case-insensitive CLI fixes (`cv_tables.py`, `opencv_backend.py`, `pipeline.py`, `schema.py`, `models.py`, `cli.py`).
+- Pinned all GitHub Actions workflows to exact commit SHAs with least-privilege permissions, added cross-platform security/CLI/edge-case/pipeline E2E tests and a `test-rtl` CI job, and expanded the test suite to `587` tests.
+
 ## 1.1.8 — 2026-12-27
 
 - Added a low-v6 median confidence floor (`_AUTO_CAND_LOW_V6_MIN_MEDIAN = 0.55` when `>= 4` probe crops score `< 0.70`) and gated early short-circuits on `qualifies == True` in `_auto_detect_and_recognize()`, preventing sparse foreign-script hallucinations on severely degraded/upside-down pages from prematurely locking `AutoLangState` or short-circuiting later valid script candidates (`opencv_backend.py`).
