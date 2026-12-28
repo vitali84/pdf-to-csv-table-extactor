@@ -400,14 +400,43 @@ def test_table_roi_crop_native_text_routing_and_parallel_extract_pages(
     assert _resolve_ocr_workers(ExtractionConfig(workers=4), cuda_acc, 4) == 1
     assert _resolve_ocr_workers(ExtractionConfig(workers=2), _cpu_acc(), 3) == 2
     assert _resolve_ocr_workers(ExtractionConfig(workers=1), _cpu_acc(), 5) == 1
-    # Pure native-text multi-page PDFs parallelize OpenCV grids even when GPU is configured.
-    assert _resolve_page_workers(ExtractionConfig(workers=4), cuda_acc, 8, 0) == 4
+    # Pure native-text multi-page PDFs parallelize OpenCV grids on GPU ONLY when GPU layout
+    # cannot run (`borderless_tables=False, layout="auto"`); `borderless_tables=True` or
+    # `layout="always"` clamps GPU workers to 1 to prevent concurrent GPU LayoutDetector calls.
+    assert (
+        _resolve_page_workers(
+            ExtractionConfig(workers=4, text_source="native", borderless_tables=False),
+            cuda_acc,
+            8,
+            0,
+        )
+        == 4
+    )
+    assert (
+        _resolve_page_workers(
+            ExtractionConfig(workers=4, text_source="native", borderless_tables=True),
+            cuda_acc,
+            8,
+            0,
+        )
+        == 1
+    )
+    assert (
+        _resolve_page_workers(
+            ExtractionConfig(
+                workers=4, text_source="native", borderless_tables=False, layout="always"
+            ),
+            cuda_acc,
+            8,
+            0,
+        )
+        == 1
+    )
     assert _resolve_page_workers(ExtractionConfig(workers=0), _cpu_acc(), 1, 1) == 1
 
     # 5. Parallel extract_pages preserves exact page order, reports progress for every page,
     #    and guarantees exclusive worker ownership (no two threads ever share one backend).
     import threading
-    import time
 
     pages = [
         PageImage(i, 0, Image.new("RGB", (100, 100), (255, 255, 255)), 100, 100, "image")
@@ -415,8 +444,10 @@ def test_table_roi_crop_native_text_routing_and_parallel_extract_pages(
     ]
     progress_hits: list[tuple[int, int, str]] = []
     active_ids: set[int] = set()
+    seen_ids: set[int] = set()
     active_lock = threading.Lock()
     concurrent_collision = False
+    wave_barrier = threading.Barrier(3)
 
     def _fake_extract_meta(
         self: OpenCVBackend, pg: PageImage, cfg: ExtractionConfig, acc: ResolvedAccelerator
@@ -428,9 +459,13 @@ def test_table_roi_crop_native_text_routing_and_parallel_extract_pages(
             if bid in active_ids:
                 concurrent_collision = True
             active_ids.add(bid)
-        time.sleep(0.01)
-        with active_lock:
-            active_ids.discard(bid)
+            seen_ids.add(bid)
+        try:
+            if pg.page_number <= 3:
+                wave_barrier.wait(timeout=5.0)
+        finally:
+            with active_lock:
+                active_ids.discard(bid)
         return ([pg.page_number], False)
 
     monkeypatch.setattr(OpenCVBackend, "extract_with_metadata", _fake_extract_meta)
@@ -444,6 +479,7 @@ def test_table_roi_crop_native_text_routing_and_parallel_extract_pages(
         keep_debug_images=True,
     )
     assert concurrent_collision is False
+    assert len(seen_ids) == 3
     assert [tbls for tbls, _, _ in out] == [[1], [2], [3], [4], [5], [6]]
     assert all(kept is not None for _, _, kept in out)
     assert len(progress_hits) == 6
@@ -577,11 +613,11 @@ def test_cold_cache_parallel_ocr_init_is_serialized_and_pool_reuses_warm_workers
     and reuse warm worker pool across varying worker counts.
     """
     import threading
-    import time
     from concurrent.futures import ThreadPoolExecutor
 
     from PIL import Image
 
+    from pdf_table_extractor.backends import opencv_backend as ob
     from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
     from pdf_table_extractor.cv_tables import DetectedGrid, OcrToken
     from pdf_table_extractor.languages import resolve_rapidocr_config
@@ -593,6 +629,9 @@ def test_cold_cache_parallel_ocr_init_is_serialized_and_pool_reuses_warm_workers
     active_inits = 0
     max_concurrent_inits = 0
     eager_loads = 0
+    init_start_barrier = threading.Barrier(4)
+    init_entered = threading.Event()
+    init_release = threading.Event()
 
     class _SlowDownloadFakeRapidOCR:
         use_det = True
@@ -604,32 +643,44 @@ def test_cold_cache_parallel_ocr_init_is_serialized_and_pool_reuses_warm_workers
 
         def _load_det_model(self) -> None:
             nonlocal active_inits, max_concurrent_inits, eager_loads
+            assert ob._RAPIDOCR_INIT_LOCK.locked()
             with counter_lock:
                 active_inits += 1
                 max_concurrent_inits = max(max_concurrent_inits, active_inits)
                 eager_loads += 1
-            time.sleep(0.02)
+                first_hit = eager_loads == 1
+            if first_hit:
+                init_entered.set()
+                assert init_release.wait(timeout=5.0)
             with counter_lock:
                 active_inits -= 1
 
         def _load_rec_model(self) -> None:
             nonlocal active_inits, max_concurrent_inits, eager_loads
+            assert ob._RAPIDOCR_INIT_LOCK.locked()
             with counter_lock:
                 active_inits += 1
                 max_concurrent_inits = max(max_concurrent_inits, active_inits)
                 eager_loads += 1
-            time.sleep(0.02)
             with counter_lock:
                 active_inits -= 1
 
     monkeypatch.setattr("rapidocr.RapidOCR", _SlowDownloadFakeRapidOCR)
     resolved_en = resolve_rapidocr_config("en")
     backends = [OpenCVBackend() for _ in range(4)]
+
+    def _run_get_ocr(b: OpenCVBackend) -> Any:
+        init_start_barrier.wait(timeout=5.0)
+        return b._get_ocr(ExtractionConfig(device="cpu"), _cpu_acc(), resolved_en)
+
     with ThreadPoolExecutor(max_workers=4) as ex:
-        futs = [
-            ex.submit(b._get_ocr, ExtractionConfig(device="cpu"), _cpu_acc(), resolved_en)
-            for b in backends
-        ]
+        futs = [ex.submit(_run_get_ocr, b) for b in backends]
+        try:
+            assert init_entered.wait(timeout=5.0)
+            assert not ob._RAPIDOCR_INIT_LOCK.acquire(blocking=False)
+            assert active_inits == 1
+        finally:
+            init_release.set()
         for f in futs:
             f.result()
     assert max_concurrent_inits == 1
@@ -700,27 +751,41 @@ def test_cold_cache_parallel_ocr_init_is_serialized_and_pool_reuses_warm_workers
 
     ocr_active = 0
     ocr_max_active = 0
+    ocr_calls = 0
     ocr_counter_lock = threading.Lock()
+    ocr_start_barrier = threading.Barrier(4)
+    ocr_entered = threading.Event()
+    ocr_release = threading.Event()
 
     def _serial_fake_ocr(_img: Any) -> Any:
-        nonlocal ocr_active, ocr_max_active
+        nonlocal ocr_active, ocr_max_active, ocr_calls
         with ocr_counter_lock:
             ocr_active += 1
             ocr_max_active = max(ocr_max_active, ocr_active)
-        time.sleep(0.015)
+            ocr_calls += 1
+            first_hit = ocr_calls == 1
+        if first_hit:
+            ocr_entered.set()
+            assert ocr_release.wait(timeout=5.0)
         with ocr_counter_lock:
             ocr_active -= 1
         return SimpleNamespace(txts=(), scores=(), boxes=())
 
     shared_direct = OpenCVBackend()
     monkeypatch.setattr(shared_direct, "_get_ocr", lambda _c, _a, _r: _serial_fake_ocr)
+
+    def _run_direct_ocr() -> Any:
+        ocr_start_barrier.wait(timeout=5.0)
+        return shared_direct._run_page_ocr(native_pg, ExtractionConfig(), _cpu_acc(), resolved_en)
+
     with ThreadPoolExecutor(max_workers=4) as ex:
-        futs = [
-            ex.submit(
-                shared_direct._run_page_ocr, native_pg, ExtractionConfig(), _cpu_acc(), resolved_en
-            )
-            for _ in range(4)
-        ]
+        futs = [ex.submit(_run_direct_ocr) for _ in range(4)]
+        try:
+            assert ocr_entered.wait(timeout=5.0)
+            assert not shared_direct._lock.acquire(blocking=False)
+            assert ocr_active == 1
+        finally:
+            ocr_release.set()
         for f in futs:
             f.result()
     assert ocr_max_active == 1
@@ -2263,7 +2328,6 @@ def test_adjacent_grids_6px_boundary_dedup_det_fallback_lock_and_reg_sig(
     - Registered language pack cache invalidates when `model_path` appears on disk later.
     """
     import threading
-    import time
     from concurrent.futures import ThreadPoolExecutor
     from types import SimpleNamespace
 
@@ -2352,7 +2416,11 @@ def test_adjacent_grids_6px_boundary_dedup_det_fallback_lock_and_reg_sig(
     # 2. Important #3: Non-direct Det fallback serializes shared `det_ocr` via det_fallback_lock.
     active = 0
     max_active = 0
+    det_calls = 0
     cnt_lock = threading.Lock()
+    det_start_barrier = threading.Barrier(4)
+    det_entered = threading.Event()
+    det_release = threading.Event()
 
     class _NonDirectSharedDet:
         use_rec = True
@@ -2365,13 +2433,17 @@ def test_adjacent_grids_6px_boundary_dedup_det_fallback_lock_and_reg_sig(
             use_cls: bool = False,
             use_rec: bool = False,
         ) -> Any:
-            nonlocal active, max_active
+            nonlocal active, max_active, det_calls
             _ = (use_det, use_cls)
             self.use_rec = use_rec
             with cnt_lock:
                 active += 1
                 max_active = max(max_active, active)
-            time.sleep(0.015)
+                det_calls += 1
+                first_hit = det_calls == 1
+            if first_hit:
+                det_entered.set()
+                assert det_release.wait(timeout=5.0)
             assert self.use_rec is False
             with cnt_lock:
                 active -= 1
@@ -2392,19 +2464,27 @@ def test_adjacent_grids_6px_boundary_dedup_det_fallback_lock_and_reg_sig(
     non_blank_page = PageImage(1, 0, Image.fromarray(non_blank_arr), 600, 400, "image")
     en_cfg = resolve_rapidocr_config("en")
 
+    def _run_worker_det(worker: ob.OpenCVBackend) -> list[OcrToken]:
+        det_start_barrier.wait(timeout=5.0)
+        return worker._run_selective_page_ocr(
+            non_blank_page,
+            ExtractionConfig(device="cpu", text_source="ocr"),
+            _cpu_acc(),
+            en_cfg,
+            bordered_grids=[DetectedGrid(20, 20, 300, 200, (20, 110, 200), (20, 160, 300))],
+            detect_borderless=False,
+        )
+
     with ThreadPoolExecutor(max_workers=4) as ex:
-        futs = [
-            ex.submit(
-                w._run_selective_page_ocr,
-                non_blank_page,
-                ExtractionConfig(device="cpu", text_source="ocr"),
-                _cpu_acc(),
-                en_cfg,
-                bordered_grids=[DetectedGrid(20, 20, 300, 200, (20, 110, 200), (20, 160, 300))],
-                detect_borderless=False,
-            )
-            for w in workers
-        ]
+        futs = [ex.submit(_run_worker_det, w) for w in workers]
+        try:
+            assert det_entered.wait(timeout=5.0)
+            assert owner._shared_models.det_fallback_lock.locked()
+            assert not owner._shared_models.det_fallback_lock.acquire(blocking=False)
+            assert active == 1
+            assert shared_non_direct.use_rec is False
+        finally:
+            det_release.set()
         for f in futs:
             f.result()
     assert max_active == 1
@@ -3416,7 +3496,7 @@ def test_auto_lang_uncertain_flagged_on_failed_detection_and_cleared_on_success(
     from pdf_table_extractor.backends.opencv_backend import AutoLangState, OpenCVBackend
     from pdf_table_extractor.languages import resolve_rapidocr_config
     from pdf_table_extractor.layout import LayoutRegion, OrientationPrediction, PageLayoutResult
-    from pdf_table_extractor.models import OcrToken, PageImage
+    from pdf_table_extractor.models import PageImage
     from pdf_table_extractor.pdf_loader import OpenedInputPages
     from pdf_table_extractor.pipeline import extract_tables
 
@@ -3464,15 +3544,47 @@ def test_auto_lang_uncertain_flagged_on_failed_detection_and_cleared_on_success(
     assert fail_state.locked is True
     assert fail_state.uncertain is True
 
-    # 3. Offline fallback (no candidate models installed) with non-credible v6 -> uncertain=True.
+    # 3. Offline / minimal install (no extra script packs) with non-credible Page 1 defers locking
+    #    up to _AUTO_MAX_DEFERRED_PROBE_PAGES so a clean Page 2 (e.g. Japanese) can clear uncertain,
+    #    while 3 consecutive degraded pages still lock with uncertain=True.
     monkeypatch.setattr(
         "pdf_table_extractor.backends.opencv_backend.list_installed_auto_probe_candidates",
         lambda **_kw: ([], []),
     )
     offline_state = AutoLangState()
     backend._auto_detect_and_recognize(crops, cfg, acc, v6_cfg, None, offline_state)
-    assert offline_state.locked is True
+    assert offline_state.locked is False
     assert offline_state.uncertain is True
+    assert offline_state.failed_probe_pages == 1
+
+    # Clean Page 2 (Japanese with Kana) clears uncertain and locks `ja` even with zero extra packs.
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda *_a, **_kw: (
+            ["合計です", "単価データ", "数量リスト", "備考メモ"],
+            [0.96, 0.95, 0.97, 0.95],
+        ),
+    )
+    backend._auto_detect_and_recognize(crops, cfg, acc, v6_cfg, None, offline_state)
+    assert offline_state.locked is True
+    assert offline_state.uncertain is False
+    assert offline_state.detected_code == "ja"
+
+    # Exhausting 3 degraded pages with no extra packs locks fallback v6 with uncertain=True.
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda *_a, **_kw: (["??", "x", "1", ""], [0.35, 0.30, 0.42, 0.20]),
+    )
+    offline_exhausted = AutoLangState()
+    backend._auto_detect_and_recognize(crops, cfg, acc, v6_cfg, None, offline_exhausted)
+    backend._auto_detect_and_recognize(crops, cfg, acc, v6_cfg, None, offline_exhausted)
+    assert offline_exhausted.locked is False
+    assert offline_exhausted.uncertain is True
+    backend._auto_detect_and_recognize(crops, cfg, acc, v6_cfg, None, offline_exhausted)
+    assert offline_exhausted.locked is True
+    assert offline_exhausted.uncertain is True
 
     # 4. Page 1 uncertain -> Page 2 confidently detects Arabic -> uncertain resets to False!
     monkeypatch.setattr(
@@ -3499,7 +3611,10 @@ def test_auto_lang_uncertain_flagged_on_failed_detection_and_cleared_on_success(
     assert multi_state.detected_code == "ar"
     assert multi_state.uncertain is False
 
-    # 5. End-to-end ExtractionResult surfaces `ocr_lang_uncertain=True` and adds it to to_dict().
+    # 5. End-to-end ExtractionResult surfaces `ocr_lang_uncertain=True` via REAL
+    #    `_run_selective_page_ocr` -> `_auto_detect_and_recognize` (mocked only at ONNX boundary).
+    from pdf_table_extractor.backends import opencv_backend as ob
+
     img = Image.new("RGB", (600, 400), (255, 255, 255))
     px = img.load()
     assert px is not None
@@ -3507,25 +3622,31 @@ def test_auto_lang_uncertain_flagged_on_failed_detection_and_cleared_on_success(
         for x in range(60, 540, 4):
             px[x, y] = (20, 20, 20)
 
-    def _fake_sel_uncertain(
-        _self: OpenCVBackend,
-        _page: PageImage,
-        *_args: object,
-        auto_state: AutoLangState | None = None,
-        **_kwargs: object,
-    ) -> list[OcrToken]:
-        if auto_state is not None:
-            auto_state.failed_probe_pages += 1
-            auto_state.uncertain = True
-        return []
-
+    e2e_backend = OpenCVBackend()
+    fake_det = SimpleNamespace(
+        text_det=SimpleNamespace(
+            session=lambda _b: None,
+            postprocess_op=lambda _p, _s: (np.empty((0, 4, 2)), []),
+            sorted_boxes=lambda b: b,
+        ),
+        crop_text_regions=lambda bgr, boxes: [bgr[0:24, 0:80] for _ in range(len(boxes))],
+    )
+    det_boxes = np.array(
+        [
+            [[20, 20], [160, 20], [160, 44], [20, 44]],
+            [[220, 20], [360, 20], [360, 44], [220, 44]],
+            [[20, 80], [160, 80], [160, 104], [20, 104]],
+            [[220, 80], [360, 80], [360, 104], [220, 104]],
+        ],
+        dtype=np.float32,
+    )
     monkeypatch.setattr(
-        OpenCVBackend,
+        e2e_backend,
         "_get_orientation_classifier",
         lambda *_a, **_kw: SimpleNamespace(predict=lambda *_p: OrientationPrediction(0, 0, 0.99)),
     )
     monkeypatch.setattr(
-        OpenCVBackend,
+        e2e_backend,
         "_get_layout_detector",
         lambda *_a, **_kw: SimpleNamespace(
             detect=lambda *_a, **_kw: PageLayoutResult(
@@ -3536,7 +3657,21 @@ def test_auto_lang_uncertain_flagged_on_failed_detection_and_cleared_on_success(
             )
         ),
     )
-    monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _fake_sel_uncertain)
+    monkeypatch.setattr(e2e_backend, "_get_det_ocr", lambda *_a, **_kw: fake_det)
+    monkeypatch.setattr(ob, "_run_direct_text_det", lambda *_a, **_kw: det_boxes)
+    monkeypatch.setattr(
+        ob,
+        "list_installed_auto_probe_candidates",
+        lambda **_kw: ([], []),
+    )
+    monkeypatch.setattr(
+        e2e_backend,
+        "_recognize_crops_with_lang",
+        lambda crop_list, *_a, **_kw: (
+            ["??", "x", "1", ""][: len(crop_list)],
+            [0.32, 0.28, 0.40, 0.15][: len(crop_list)],
+        ),
+    )
     monkeypatch.setattr(
         "pdf_table_extractor.pipeline.open_input_pages",
         lambda *_a, **_kw: OpenedInputPages(
@@ -3551,7 +3686,7 @@ def test_auto_lang_uncertain_flagged_on_failed_detection_and_cleared_on_success(
     res_uncertain = extract_tables(
         "unknown_script.pdf",
         ExtractionConfig(device="cpu", ocr_lang="auto", deskew=False, workers=1),
-        backend=OpenCVBackend(),
+        backend=e2e_backend,
     )
     assert res_uncertain.ocr_lang_uncertain is True
     assert res_uncertain.to_dict()["ocr_lang_uncertain"] is True
@@ -4110,17 +4245,19 @@ def test_auto_lang_rejects_sparse_candidate_hallucination_on_degraded_crops(
 def test_probe_can_fallback_zero_tables_does_not_rerun_superseded_orientation_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When moderate-confidence doc_ori (90°) triggers probe_can_fallback (180°) yielding 0 tables
-    and upright 0° also yields 0 tables, zero-table fallback must NOT re-run on the superseded 90°
-    orientation or double-count OCR diagnostics.
+    """When moderate-confidence doc_ori (90°) triggers real probe_can_fallback (180°) yielding 0
+    tables and upright 0° also yields 0 tables, zero-table fallback must NOT re-run on the
+    superseded 90° orientation or double-count real OCR diagnostics.
     """
     from types import SimpleNamespace
 
+    import numpy as np
     from PIL import Image
 
+    from pdf_table_extractor.backends import opencv_backend as ob
     from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
     from pdf_table_extractor.layout import LayoutRegion, OrientationPrediction, PageLayoutResult
-    from pdf_table_extractor.models import OcrToken, PageImage
+    from pdf_table_extractor.models import PageImage
     from pdf_table_extractor.pdf_loader import OpenedInputPages
     from pdf_table_extractor.pipeline import extract_tables
 
@@ -4128,11 +4265,20 @@ def test_probe_can_fallback_zero_tables_does_not_rerun_superseded_orientation_fa
     img = Image.new("RGB", (600, 800), (255, 255, 255))
     px = img.load()
     assert px is not None
+    # Draw asymmetric ink markers so 90° (landscape 800x600) vs 180°/0° (portrait 600x800) are
+    # non-blank and have distinct crop pixel values for boundary-level recognition.
     for y in range(100, 320, 4):
         for x in range(80, 520, 4):
             px[x, y] = (20, 20, 20)
-    ocr_angles: list[int] = []
 
+    fallback_angles: list[int] = []
+    orig_zero_fb = backend._extract_zero_table_borderless_fallback
+
+    def _spy_zero_fb(work_page: PageImage, *args: Any, **kwargs: Any) -> list[Any]:
+        fallback_angles.append(work_page.rotation_angle)
+        return orig_zero_fb(work_page, *args, **kwargs)
+
+    monkeypatch.setattr(backend, "_extract_zero_table_borderless_fallback", _spy_zero_fb)
     monkeypatch.setattr(
         backend,
         "_get_orientation_classifier",
@@ -4140,52 +4286,80 @@ def test_probe_can_fallback_zero_tables_does_not_rerun_superseded_orientation_fa
             predict=lambda *_p: OrientationPrediction(270, 90, 0.72)
         ),
     )
+
+    # Landscape (800x600, i.e. 90° CW): emit a Table ROI so real `_extract_layout_regions_and_grids`
+    # -> real `_dispatch_selective_ocr` -> real `_run_selective_page_ocr` -> real sideways probe
+    # detects another 90° CW rotation (total 180°, `probe_can_fallback=True`).
+    # Portrait (600x800, i.e. 180° and 0°): emit a large `code` ROI so zero-table fallback runs.
+    def _fake_layout_detect(rgb: np.ndarray, **_kw: Any) -> PageLayoutResult:
+        h, w = rgb.shape[:2]
+        if w > h:
+            reg = LayoutRegion("table", 0.85, 40.0, 40.0, float(w - 40), float(h - 40))
+            return PageLayoutResult((reg,), (reg,), (), ())
+        reg = LayoutRegion("code", 0.85, 40.0, 40.0, float(w - 40), float(h - 40))
+        return PageLayoutResult((reg,), (), (), ())
+
     monkeypatch.setattr(
         backend,
         "_get_layout_detector",
-        lambda *_a, **_kw: SimpleNamespace(
-            detect=lambda rgb, **_kw: PageLayoutResult(
-                (
-                    LayoutRegion(
-                        "code",
-                        0.85,
-                        40.0,
-                        40.0,
-                        float(rgb.shape[1] - 40),
-                        float(rgb.shape[0] - 40),
-                    ),
-                ),
-                (),
-                (),
-                (),
-            )
-        ),
+        lambda *_a, **_kw: SimpleNamespace(detect=_fake_layout_detect),
     )
 
-    def _fake_extract_regions(
-        work_page: PageImage,
-        *_args: object,
-        orientation_probe: dict[str, object] | None = None,
-        **_kwargs: object,
-    ) -> tuple[list[object], bool, int | None]:
-        if work_page.rotation_angle == 90 and orientation_probe is not None:
-            return [], True, 90
-        return [], False, None
+    fake_det = SimpleNamespace(
+        text_det=SimpleNamespace(
+            session=lambda _b: None,
+            postprocess_op=lambda _p, _s: (np.empty((0, 4, 2)), []),
+            sorted_boxes=lambda b: b,
+        ),
+        crop_text_regions=lambda bgr, boxes: [
+            bgr[
+                int(min(pt[1] for pt in bx)) : int(max(pt[1] for pt in bx)),
+                int(min(pt[0] for pt in bx)) : int(max(pt[0] for pt in bx)),
+            ]
+            for bx in boxes
+        ],
+    )
+    monkeypatch.setattr(backend, "_get_det_ocr", lambda *_a, **_kw: fake_det)
 
-    def _fake_dispatch_ocr(
-        work_page: PageImage, *_args: object, **_kwargs: object
-    ) -> list[OcrToken]:
-        ocr_angles.append(work_page.rotation_angle)
-        backend._record_ocr_invoked()
-        backend._record_page_diag_delta("ocr_token_count", 3)
-        return [
-            OcrToken("A", 100.0, 100.0, 140.0, 120.0, 0.99),
-            OcrToken("B", 200.0, 100.0, 240.0, 120.0, 0.99),
-            OcrToken("C", 300.0, 100.0, 340.0, 120.0, 0.99),
-        ]
+    def _fake_direct_det(_det_ocr: Any, bgr: np.ndarray, **_kw: Any) -> np.ndarray:
+        rh, rw = bgr.shape[:2]
+        if rw > rh:
+            # 4 vertical boxes (bh > 1.35 * bw) on landscape 90° -> triggers sideways probe!
+            return np.array(
+                [
+                    [[40, 30], [70, 30], [70, 210], [40, 210]],
+                    [[110, 30], [140, 30], [140, 210], [110, 210]],
+                    [[180, 30], [210, 30], [210, 210], [180, 210]],
+                    [[250, 30], [280, 30], [280, 210], [250, 210]],
+                ],
+                dtype=np.float32,
+            )
+        # 3 horizontal boxes on portrait 180° / 0° -> < 4 tokens so zero-table fallback yields [].
+        return np.array(
+            [
+                [[40, 40], [120, 40], [120, 68], [40, 68]],
+                [[160, 40], [240, 40], [240, 68], [160, 68]],
+                [[280, 40], [360, 40], [360, 68], [280, 68]],
+            ],
+            dtype=np.float32,
+        )
 
-    monkeypatch.setattr(backend, "_extract_layout_regions_and_grids", _fake_extract_regions)
-    monkeypatch.setattr(backend, "_dispatch_selective_ocr", _fake_dispatch_ocr)
+    monkeypatch.setattr(ob, "_run_direct_text_det", _fake_direct_det)
+
+    sideways_calls = [0]
+
+    def _fake_rec(
+        crop_list: list[np.ndarray], *_a: Any, **_kw: Any
+    ) -> tuple[list[str], list[float]]:
+        if len(crop_list) == 4:
+            sideways_calls[0] += 1
+            # First call is crops_90 (high score -> picks rotate_cw=90), second is crops_270 (low).
+            if sideways_calls[0] == 1:
+                return ["Header", "Amount", "Widget", "42.00"], [0.95, 0.94, 0.93, 0.96]
+            return ["x", "?", "", ""], [0.20, 0.25, 0.0, 0.0]
+        return ["A", "B", "C"][: len(crop_list)], [0.99, 0.99, 0.99][: len(crop_list)]
+
+    monkeypatch.setattr(backend, "_recognize_crops_with_lang", _fake_rec)
     monkeypatch.setattr(
         "pdf_table_extractor.pipeline.open_input_pages",
         lambda *_a, **_kw: OpenedInputPages(
@@ -4201,6 +4375,7 @@ def test_probe_can_fallback_zero_tables_does_not_rerun_superseded_orientation_fa
         "probe_zero_fb.pdf",
         ExtractionConfig(
             device="cpu",
+            ocr_lang="en",
             layout="auto",
             borderless_tables=True,
             auto_rotate=True,
@@ -4210,9 +4385,1806 @@ def test_probe_can_fallback_zero_tables_does_not_rerun_superseded_orientation_fa
         backend=backend,
     )
     assert res.groups == []
-    assert ocr_angles == [180, 0]
+    assert fallback_angles == [180, 0]
     assert res.rotated_pages == {}
     assert res.ocr_invoked_pages == 1
     assert res.ocr_token_count == 3
     assert res.zero_table_fallback_pages == 1
     assert res.layout_label_counts == {"code": 1}
+
+
+def test_real_orientation_probing_sideways_180_auto_probe_and_hybrid_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise real `_maybe_detect_sideways_rotation`, `_score_orientation_crops` auto-probe,
+    `_weighted_rec_score` empty-crop penalty (Medium #20), `_run_selective_page_ocr` 180° probe
+    (both inside and outside `auto_state.lock`), and Category 3 hybrid `probe_can_fallback`.
+    """
+    from types import SimpleNamespace
+
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+    from pdf_table_extractor.backends.opencv_backend import (
+        AutoLangState,
+        OpenCVBackend,
+        _weighted_rec_score,
+    )
+    from pdf_table_extractor.cv_tables import DetectedGrid, OcrToken
+    from pdf_table_extractor.languages import resolve_rapidocr_config
+    from pdf_table_extractor.layout import LayoutRegion, OrientationPrediction, PageLayoutResult
+    from pdf_table_extractor.models import PageImage
+    from pdf_table_extractor.pdf_loader import OpenedInputPages
+    from pdf_table_extractor.pipeline import extract_tables
+
+    backend = OpenCVBackend()
+    acc = _cpu_acc()
+    v6_cfg = resolve_rapidocr_config("en")
+    ar_cfg = resolve_rapidocr_config("ar")
+    cfg_auto = ExtractionConfig(device="cpu", ocr_lang="auto", auto_rotate=True, deskew=False)
+    cfg_en = ExtractionConfig(device="cpu", ocr_lang="en", auto_rotate=True, deskew=False)
+
+    # 1. Medium #20: `_weighted_rec_score` penalizes empty crops so 2 symmetric numeric tokens +
+    #    10 dropped crops CANNOT outscore 12 readable upright crops.
+    upright_score = _weighted_rec_score(["Amount"] * 12, [0.783] * 12)
+    inverted_sparse = _weighted_rec_score(
+        ["8008", "1001", *([""] * 10)],
+        [0.95, 0.94, *([0.0] * 10)],
+    )
+    assert upright_score == pytest.approx(0.783, abs=1e-4)
+    assert inverted_sparse < 0.35
+    assert inverted_sparse < upright_score
+
+    # 2. Real `_maybe_detect_sideways_rotation`: 90° vs 270°, min-score rejection, horizontal veto,
+    #    and `_score_orientation_crops` auto-probe winner branch (candidate breaks at >= 0.90).
+    work_rgb = np.full((600, 800, 3), 255, dtype=np.uint8)
+    # Paint distinctive marker at top of each vertical box so 90° CW vs 270° CW crops differ!
+    vert_boxes = [
+        np.array([[40, 30], [70, 30], [70, 210], [40, 210]], dtype=np.float32),
+        np.array([[120, 30], [150, 30], [150, 210], [120, 210]], dtype=np.float32),
+        np.array([[200, 30], [230, 30], [230, 210], [200, 210]], dtype=np.float32),
+        np.array([[280, 30], [310, 30], [310, 210], [280, 210]], dtype=np.float32),
+    ]
+    for x1 in (40, 120, 200, 280):
+        work_rgb[30:55, x1 : x1 + 30] = (10, 10, 10)  # dark band at top (y=30..55)
+    bgr = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2BGR)
+
+    # After ROTATE_90_CLOCKWISE, top band moves to right edge (col >= -25);
+    # after ROTATE_90_COUNTERCLOCKWISE, top band moves to left edge (col < 25).
+    def _is_90_cw(crop: np.ndarray) -> bool:
+        return float(crop[:, -20:].mean()) < float(crop[:, :20].mean())
+
+    # 2a. 90° wins over 270°.
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda crops, *_a, **_kw: (
+            (["Header"] * len(crops), [0.91] * len(crops))
+            if _is_90_cw(crops[0])
+            else (["?"] * len(crops), [0.22] * len(crops))
+        ),
+    )
+    probe_90: dict[str, Any] = {}
+    assert (
+        backend._maybe_detect_sideways_rotation(
+            vert_boxes, work_rgb, bgr, cfg_en, acc, v6_cfg, None, probe_90
+        )
+        is True
+    )
+    assert probe_90 == {"rotate_cw": 90}
+
+    # 2b. 270° wins over 90° (including auto-probe candidate branch breaking at >= 0.90!).
+    probed_cands: list[str] = []
+    monkeypatch.setattr(
+        ob,
+        "list_installed_auto_probe_candidates",
+        lambda **_kw: (["ar", "cyrillic"], []),
+    )
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda crops, *_a, **_kw: (["?"] * len(crops), [0.20] * len(crops)),
+    )
+
+    def _fake_cand_probe(
+        crops: list[np.ndarray], cand_code: str, *_a: Any, **_kw: Any
+    ) -> tuple[float, int, Any, str, list[str], list[float], Any, list[int]]:
+        probed_cands.append(cand_code)
+        if cand_code == "ar" and not _is_90_cw(crops[0]):
+            return (
+                0.94,
+                20,
+                ar_cfg,
+                "المنتج",
+                ["المنتج"] * len(crops),
+                [0.94] * len(crops),
+                None,
+                list(range(len(crops))),
+            )
+        return 0.15, 0, ar_cfg, "", [""] * len(crops), [0.15] * len(crops), None, []
+
+    monkeypatch.setattr(backend, "_probe_candidate_rec", _fake_cand_probe)
+    probe_270: dict[str, Any] = {}
+    auto_unlocked = AutoLangState()
+    assert (
+        backend._maybe_detect_sideways_rotation(
+            vert_boxes, work_rgb, bgr, cfg_auto, acc, v6_cfg, auto_unlocked, probe_270
+        )
+        is True
+    )
+    assert probe_270 == {"rotate_cw": 270}
+    # For 270° crops, "ar" scored 0.94 >= 0.90 and broke before probing "cyrillic";
+    # auto_state remains completely untainted.
+    assert probed_cands == ["ar", "cyrillic", "ar"]
+    assert auto_unlocked.locked is False
+    assert auto_unlocked.detected_code is None
+
+    # 2c. Min-score rejection when both 90° and 270° are < _ORIENT_SIDEWAYS_MIN_SCORE (0.45).
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda crops, *_a, **_kw: (["x"] * len(crops), [0.30] * len(crops)),
+    )
+    probe_reject: dict[str, Any] = {}
+    assert (
+        backend._maybe_detect_sideways_rotation(
+            vert_boxes, work_rgb, bgr, cfg_en, acc, v6_cfg, None, probe_reject
+        )
+        is False
+    )
+    assert probe_reject == {}
+
+    # 2d. Horizontal-dominant boxes veto sideways detection immediately.
+    horiz_boxes = [
+        np.array(
+            [[40, 40 + i * 60], [260, 40 + i * 60], [260, 72 + i * 60], [40, 72 + i * 60]],
+            dtype=np.float32,
+        )
+        for i in range(4)
+    ]
+    probe_horiz: dict[str, Any] = {}
+    assert (
+        backend._maybe_detect_sideways_rotation(
+            horiz_boxes, work_rgb, bgr, cfg_en, acc, v6_cfg, None, probe_horiz
+        )
+        is False
+    )
+    assert probe_horiz == {}
+
+    # 3. Real `_run_selective_page_ocr(..., orientation_probe={})` 180° probe:
+    #    paint dark band at bottom of each horizontal box so upright vs 180°-rotated crops differ!
+    h_img = np.full((600, 800, 3), 255, dtype=np.uint8)
+    for i in range(4):
+        y1 = 40 + i * 60
+        h_img[y1 + 20 : y1 + 32, 40:260] = (15, 15, 15)  # dark strip along bottom edge
+    h_page = PageImage(1, 0, Image.fromarray(h_img), 800, 600, "image")
+    grid = DetectedGrid(20, 20, 400, 340, (20, 100, 180, 260, 340), (20, 400))
+
+    def _is_rotated_180(crop: np.ndarray) -> bool:
+        return float(crop[:10, :].mean()) < float(crop[-10:, :].mean())
+
+    fake_det = SimpleNamespace(
+        text_det=SimpleNamespace(
+            session=lambda _b: None,
+            postprocess_op=lambda _p, _s: (np.empty((0, 4, 2)), []),
+            sorted_boxes=lambda b: b,
+        ),
+        crop_text_regions=lambda bgr_arr, boxes: [
+            bgr_arr[
+                int(min(pt[1] for pt in bx)) : int(max(pt[1] for pt in bx)),
+                int(min(pt[0] for pt in bx)) : int(max(pt[0] for pt in bx)),
+            ]
+            for bx in boxes
+        ],
+    )
+    monkeypatch.setattr(backend, "_get_det_ocr", lambda *_a, **_kw: fake_det)
+    monkeypatch.setattr(
+        ob,
+        "_run_direct_text_det",
+        lambda *_a, **_kw: np.array(horiz_boxes, dtype=np.float32),
+    )
+    monkeypatch.setattr(ob, "list_installed_auto_probe_candidates", lambda **_kw: ([], []))
+
+    # 3a. Inside `auto_state.lock`: upside-down crops score low, 180° scores 0.94 -> sets 180 and
+    #     returns [] WITHOUT tainting `auto_state`!
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda crops, *_a, **_kw: (
+            (["Invoice", "Amount", "Widget", "42.00"][: len(crops)], [0.94] * len(crops))
+            if _is_rotated_180(crops[0])
+            else (["?x", "??", "", ""][: len(crops)], [0.35, 0.30, 0.0, 0.0][: len(crops)])
+        ),
+    )
+    probe_180_lock: dict[str, Any] = {}
+    untainted_auto = AutoLangState()
+    toks_180_lock = backend._run_selective_page_ocr(
+        h_page,
+        cfg_auto,
+        acc,
+        v6_cfg,
+        bordered_grids=[grid],
+        detect_borderless=False,
+        auto_state=untainted_auto,
+        orientation_probe=probe_180_lock,
+    )
+    assert toks_180_lock == []
+    assert probe_180_lock == {"rotate_cw": 180}
+    assert untainted_auto.locked is False
+    assert untainted_auto.uncertain is False
+    assert untainted_auto.failed_probe_pages == 0
+    assert untainted_auto.detected_code is None
+
+    # 3b. Outside `auto_state.lock` (locked `auto_state`): enforces 180° margin & min-score AND
+    #     rejects sparse numeric flips (Medium #20).
+    locked_auto = AutoLangState(resolved=v6_cfg, detected_code="en", locked=True, uncertain=False)
+    # Margin too narrow (sa=0.72, sb=0.80 -> diff 0.08 <= 0.10): must NOT flip.
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda crops, *_a, **_kw: (
+            (["Invoice"] * len(crops), [0.80] * len(crops))
+            if _is_rotated_180(crops[0])
+            else (["Invoice"] * len(crops), [0.72] * len(crops))
+        ),
+    )
+    probe_narrow: dict[str, Any] = {}
+    toks_narrow = backend._run_selective_page_ocr(
+        h_page,
+        cfg_auto,
+        acc,
+        v6_cfg,
+        bordered_grids=[grid],
+        detect_borderless=False,
+        auto_state=locked_auto,
+        orientation_probe=probe_narrow,
+    )
+    assert probe_narrow == {}
+    assert len(toks_narrow) == 4
+
+    # Medium #20 live through `_run_selective_page_ocr`: upright reads 4/4 @ 0.78 while 180° reads
+    # only 1/4 symmetric token ("8008") @ 0.96 + 3 empty crops -> must NOT flip!
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda crops, *_a, **_kw: (
+            (["8008", "", "", ""][: len(crops)], [0.96, 0.0, 0.0, 0.0][: len(crops)])
+            if _is_rotated_180(crops[0])
+            else (["Invoice", "Amount", "Widget", "42.00"][: len(crops)], [0.78] * len(crops))
+        ),
+    )
+    probe_sparse_reject: dict[str, Any] = {}
+    toks_sparse = backend._run_selective_page_ocr(
+        h_page,
+        cfg_auto,
+        acc,
+        v6_cfg,
+        bordered_grids=[grid],
+        detect_borderless=False,
+        auto_state=locked_auto,
+        orientation_probe=probe_sparse_reject,
+    )
+    assert probe_sparse_reject == {}
+    assert len(toks_sparse) == 4
+
+    # Clear margin outside lock (sa=0.35, sb=0.93): flips 180° cleanly.
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda crops, *_a, **_kw: (
+            (["Invoice"] * len(crops), [0.93] * len(crops))
+            if _is_rotated_180(crops[0])
+            else (["??"] * len(crops), [0.35] * len(crops))
+        ),
+    )
+    probe_180_out: dict[str, Any] = {}
+    toks_180_out = backend._run_selective_page_ocr(
+        h_page,
+        cfg_auto,
+        acc,
+        v6_cfg,
+        bordered_grids=[grid],
+        detect_borderless=False,
+        auto_state=locked_auto,
+        orientation_probe=probe_180_out,
+    )
+    assert toks_180_out == []
+    assert probe_180_out == {"rotate_cw": 180}
+
+    # 4. Hybrid Category 3 `probe_can_fallback`: moderate doc_ori rotates 90°, OCR probe rotates
+    #    another 90° (-> 180°, 0 tables), then 0° verification recovers the original hybrid table.
+    hyb_backend = OpenCVBackend()
+    hyb_img = Image.new("RGB", (600, 800), (255, 255, 255))
+    hpx = hyb_img.load()
+    assert hpx is not None
+    for y in range(100, 320, 4):
+        for x in range(80, 520, 4):
+            hpx[x, y] = (20, 20, 20)
+    hyb_page = PageImage(
+        page_number=1,
+        image_index=0,
+        image=hyb_img,
+        width=600,
+        height=800,
+        source_mode="render",
+        has_native_text=True,
+        native_tokens=(OcrToken("BATES-001", 40.0, 740.0, 160.0, 765.0, 1.0),),
+        has_raster_scan=True,
+    )
+    monkeypatch.setattr(
+        hyb_backend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(
+            predict=lambda *_p: OrientationPrediction(270, 90, 0.72)
+        ),
+    )
+
+    def _hyb_layout_detect(rgb: np.ndarray, **_kw: Any) -> PageLayoutResult:
+        rh, rw = rgb.shape[:2]
+        if rw > rh:
+            # 90° landscape: table ROI triggers sideways probe -> +90° (total 180°).
+            reg = LayoutRegion("table", 0.85, 50.0, 50.0, float(rw - 50), float(rh - 50))
+            return PageLayoutResult((reg,), (reg,), (), ())
+        # Initial 0° & rotated 180°: table ROI; 0° succeeds on fallback while 180° yields 0 tables.
+        reg = LayoutRegion("table", 0.90, 60.0, 90.0, 520.0, 320.0)
+        return PageLayoutResult((reg,), (reg,), (), ())
+
+    monkeypatch.setattr(
+        hyb_backend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(detect=_hyb_layout_detect),
+    )
+    monkeypatch.setattr(hyb_backend, "_get_det_ocr", lambda *_a, **_kw: fake_det)
+
+    det_calls_hyb = [0]
+
+    def _hyb_direct_det(_det: Any, bgr_arr: np.ndarray, **_kw: Any) -> np.ndarray:
+        _ = bgr_arr
+        det_calls_hyb[0] += 1
+        if det_calls_hyb[0] == 1:
+            # 90° rotated pass: 4 vertical boxes -> sideways probe chooses +90° (total 180°).
+            return np.array(
+                [
+                    [[40, 30], [70, 30], [70, 210], [40, 210]],
+                    [[110, 30], [140, 30], [140, 210], [110, 210]],
+                    [[180, 30], [210, 30], [210, 210], [180, 210]],
+                    [[250, 30], [280, 30], [280, 210], [250, 210]],
+                ],
+                dtype=np.float32,
+            )
+        if det_calls_hyb[0] == 2:
+            # 180° post-probe pass yields 0 boxes -> triggers `probe_can_fallback` to 0°!
+            return np.empty((0, 4, 2), dtype=np.float32)
+        # 0° verification pass extracts a clean 2x2 table inside the padded ROI.
+        return np.array(
+            [
+                [[30, 20], [140, 20], [140, 50], [30, 50]],
+                [[260, 20], [380, 20], [380, 50], [260, 50]],
+                [[30, 120], [150, 120], [150, 150], [30, 150]],
+                [[260, 120], [380, 120], [380, 150], [260, 150]],
+            ],
+            dtype=np.float32,
+        )
+
+    monkeypatch.setattr(ob, "_run_direct_text_det", _hyb_direct_det)
+
+    hyb_rec_calls = [0]
+
+    def _hyb_rec(
+        crop_list: list[np.ndarray], *_a: Any, **_kw: Any
+    ) -> tuple[list[str], list[float]]:
+        hyb_rec_calls[0] += 1
+        if hyb_rec_calls[0] == 1:
+            return ["Header", "Total", "Item", "99.00"], [0.95, 0.94, 0.93, 0.96]
+        if hyb_rec_calls[0] == 2:
+            return ["?", "", "", ""], [0.15, 0.0, 0.0, 0.0]
+        return ["Item", "Total", "Widget", "42.00"][: len(crop_list)], [0.98] * len(crop_list)
+
+    monkeypatch.setattr(hyb_backend, "_recognize_crops_with_lang", _hyb_rec)
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages",
+        lambda *_a, **_kw: OpenedInputPages(
+            total_pages=1,
+            selected_count=1,
+            estimated_ocr_pages=1,
+            source_path=Path("hybrid_probe_fb.pdf"),
+            warnings=[],
+            pages=iter([hyb_page]),
+        ),
+    )
+    res_hyb = extract_tables(
+        "hybrid_probe_fb.pdf",
+        ExtractionConfig(
+            device="cpu",
+            ocr_lang="en",
+            layout="auto",
+            auto_rotate=True,
+            deskew=False,
+            workers=1,
+        ),
+        backend=hyb_backend,
+    )
+    assert res_hyb.rotated_pages == {}
+    assert len(res_hyb.groups) == 1
+    assert res_hyb.groups[0].csv_rows() == [["Item", "Total"], ["Widget", "42.00"]]
+
+
+def test_uncertain_orientation_180_probe_on_empty_borderless_and_upright_zero_table_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """High #12:
+    (a) `_run_selective_page_ocr` runs the 180° probe on `all_det_boxes` (>= 3 horizontal boxes)
+        BEFORE returning `[]` when uncropped `detect_borderless_tables` returns `[]`.
+    (b) `_run_ocr_orientation_fallback` invokes `_extract_zero_table_borderless_fallback` when
+        `doc_ori < 0.70`, `rot_cw is None`, and full-page borderless detection yields `[]`.
+    """
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+    from pdf_table_extractor.backends.opencv_backend import AutoLangState, OpenCVBackend
+    from pdf_table_extractor.languages import resolve_rapidocr_config
+    from pdf_table_extractor.layout import LayoutRegion, OrientationPrediction, PageLayoutResult
+    from pdf_table_extractor.models import PageImage
+    from pdf_table_extractor.pdf_loader import OpenedInputPages
+    from pdf_table_extractor.pipeline import extract_tables
+
+    # Part (a): Upside-down borderless scan where uncropped `detect_borderless_tables` returns [].
+    backend = OpenCVBackend()
+    h_img = np.full((600, 800, 3), 255, dtype=np.uint8)
+    for i in range(4):
+        y1 = 40 + i * 70
+        h_img[y1 + 20 : y1 + 32, 60:320] = (15, 15, 15)
+    page = PageImage(1, 0, Image.fromarray(h_img), 800, 600, "image")
+    horiz_boxes = np.array(
+        [
+            [[60, 40 + i * 70], [320, 40 + i * 70], [320, 72 + i * 70], [60, 72 + i * 70]]
+            for i in range(4)
+        ],
+        dtype=np.float32,
+    )
+
+    def _is_rot180(crop: np.ndarray) -> bool:
+        return float(crop[:10, :].mean()) < float(crop[-10:, :].mean())
+
+    fake_det = SimpleNamespace(
+        text_det=SimpleNamespace(
+            session=lambda _b: None,
+            postprocess_op=lambda _p, _s: (np.empty((0, 4, 2)), []),
+            sorted_boxes=lambda b: b,
+        ),
+        crop_text_regions=lambda bgr_arr, boxes: [
+            bgr_arr[
+                int(min(pt[1] for pt in bx)) : int(max(pt[1] for pt in bx)),
+                int(min(pt[0] for pt in bx)) : int(max(pt[0] for pt in bx)),
+            ]
+            for bx in boxes
+        ],
+    )
+    monkeypatch.setattr(backend, "_get_det_ocr", lambda *_a, **_kw: fake_det)
+    monkeypatch.setattr(ob, "_run_direct_text_det", lambda *_a, **_kw: horiz_boxes)
+    monkeypatch.setattr(ob, "detect_borderless_tables", lambda *_a, **_kw: [])
+    monkeypatch.setattr(ob, "list_installed_auto_probe_candidates", lambda **_kw: ([], []))
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda crops, *_a, **_kw: (
+            (["Receipt", "Coffee", "Total", "$12.50"][: len(crops)], [0.95] * len(crops))
+            if _is_rot180(crops[0])
+            else (["?x", "", "?", ""][: len(crops)], [0.30, 0.0, 0.25, 0.0][: len(crops)])
+        ),
+    )
+
+    probe_a: dict[str, Any] = {}
+    auto_a = AutoLangState()
+    toks_a = backend._run_selective_page_ocr(
+        page,
+        ExtractionConfig(device="cpu", ocr_lang="auto", borderless_tables=True, auto_rotate=True),
+        _cpu_acc(),
+        resolve_rapidocr_config("auto"),
+        bordered_grids=[],
+        detect_borderless=True,
+        auto_state=auto_a,
+        orientation_probe=probe_a,
+    )
+    assert toks_a == []
+    assert probe_a == {"rotate_cw": 180}
+    assert auto_a.locked is False
+
+    # Upright page where uncropped `detect_borderless_tables` returns [] short-circuits cleanly.
+    rec_calls_upright = [0]
+
+    def _upright_rec(
+        crops: list[np.ndarray], *_a: Any, **_kw: Any
+    ) -> tuple[list[str], list[float]]:
+        rec_calls_upright[0] += 1
+        return ["Receipt", "Coffee", "Total", "$12.50"][: len(crops)], [0.95] * len(crops)
+
+    monkeypatch.setattr(backend, "_recognize_crops_with_lang", _upright_rec)
+    probe_upright: dict[str, Any] = {}
+    assert (
+        backend._run_selective_page_ocr(
+            page,
+            ExtractionConfig(device="cpu", ocr_lang="en", borderless_tables=True, auto_rotate=True),
+            _cpu_acc(),
+            resolve_rapidocr_config("en"),
+            bordered_grids=[],
+            detect_borderless=True,
+            orientation_probe=probe_upright,
+        )
+        == []
+    )
+    assert probe_upright == {}
+    assert rec_calls_upright[0] == 1  # short-circuited after sa >= 0.82 without scoring 180°
+
+    # Part (b): Upright 0° borderless receipt with doc_ori confidence 0.69 (< 0.70) and
+    #           layout_res.tables == [] extracts via `_extract_zero_table_borderless_fallback`.
+    fb_backend = OpenCVBackend()
+    # Restore real detect_borderless_tables from cv_tables for Part (b).
+    from pdf_table_extractor.cv_tables import detect_borderless_tables as real_detect_borderless
+
+    monkeypatch.setattr(ob, "detect_borderless_tables", real_detect_borderless)
+    receipt_img = Image.new("RGB", (600, 800), (255, 255, 255))
+    rpx = receipt_img.load()
+    assert rpx is not None
+    for y in range(100, 420, 4):
+        for x in range(80, 520, 4):
+            rpx[x, y] = (20, 20, 20)
+    receipt_page = PageImage(1, 0, receipt_img, 600, 800, "image")
+
+    monkeypatch.setattr(
+        fb_backend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(predict=lambda *_p: OrientationPrediction(0, 0, 0.69)),
+    )
+    monkeypatch.setattr(
+        fb_backend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda *_a, **_kw: PageLayoutResult(
+                (LayoutRegion("code", 0.88, 50.0, 80.0, 550.0, 480.0),),
+                (),
+                (),
+                (),
+            )
+        ),
+    )
+    monkeypatch.setattr(fb_backend, "_get_det_ocr", lambda *_a, **_kw: fake_det)
+
+    # Full-page OCR (crop_box=None, shape 800x600) finds 3 horizontal non-tabular boxes (no
+    # full-page borderless table, upright sa=0.95 -> rot_cw=None), whereas zero-table fallback's
+    # cropped ROI (crop_box around `code` block) extracts a clean 4-row 2-col receipt!
+    def _receipt_det(_det: Any, bgr_arr: np.ndarray, **_kw: Any) -> np.ndarray:
+        rh, rw = bgr_arr.shape[:2]
+        if rw == 600 and rh == 800:
+            return np.array(
+                [
+                    [[60, 40], [320, 40], [320, 70], [60, 70]],
+                    [[60, 120], [320, 120], [320, 150], [60, 150]],
+                    [[60, 200], [320, 200], [320, 230], [60, 230]],
+                ],
+                dtype=np.float32,
+            )
+        return np.array(
+            [
+                [[30, 30], [180, 30], [180, 55], [30, 55]],
+                [[340, 30], [450, 30], [450, 55], [340, 55]],
+                [[30, 100], [190, 100], [190, 125], [30, 125]],
+                [[340, 100], [450, 100], [450, 125], [340, 125]],
+                [[30, 170], [180, 170], [180, 195], [30, 195]],
+                [[340, 170], [450, 170], [450, 195], [340, 195]],
+                [[30, 240], [170, 240], [170, 265], [30, 265]],
+                [[340, 240], [450, 240], [450, 265], [340, 265]],
+            ],
+            dtype=np.float32,
+        )
+
+    monkeypatch.setattr(ob, "_run_direct_text_det", _receipt_det)
+    monkeypatch.setattr(
+        fb_backend,
+        "_recognize_crops_with_lang",
+        lambda crops, *_a, **_kw: (
+            ["Item", "Price", "Coffee", "$4.50", "Muffin", "$3.25", "Total", "$7.75"][: len(crops)],
+            [0.97] * len(crops),
+        ),
+    )
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages",
+        lambda *_a, **_kw: OpenedInputPages(
+            total_pages=1,
+            selected_count=1,
+            estimated_ocr_pages=1,
+            source_path=Path("low_ori_receipt.pdf"),
+            warnings=[],
+            pages=iter([receipt_page]),
+        ),
+    )
+    res_fb = extract_tables(
+        "low_ori_receipt.pdf",
+        ExtractionConfig(
+            device="cpu",
+            ocr_lang="en",
+            layout="auto",
+            borderless_tables=True,
+            auto_rotate=True,
+            deskew=False,
+            workers=1,
+        ),
+        backend=fb_backend,
+    )
+    assert res_fb.rotated_pages == {}
+    assert res_fb.zero_table_fallback_pages == 1
+    assert len(res_fb.groups) == 1
+    assert res_fb.groups[0].csv_rows() == [
+        ["Item", "Price"],
+        ["Coffee", "$4.50"],
+        ["Muffin", "$3.25"],
+        ["Total", "$7.75"],
+    ]
+
+
+def test_signal0_native_text_hint_requires_dominant_ratio_and_prioritizes_low_ratio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """High #13: Signal 0 (`native_text_hint`) requires dominant non-v6 alpha ratio >= 0.35
+    before hard-locking; low-ratio hits (4 Greek SI symbols or BOMs or a short foreign name)
+    never hard-lock English/European/CJK pages and instead only prioritize `core_cands`.
+    """
+    import numpy as np
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+    from pdf_table_extractor.backends.opencv_backend import AutoLangState, OpenCVBackend
+    from pdf_table_extractor.languages import resolve_rapidocr_config
+
+    backend = OpenCVBackend()
+    acc = _cpu_acc()
+    cfg = ExtractionConfig(device="cpu", ocr_lang="auto")
+    v6_cfg = resolve_rapidocr_config("en")
+    el_cfg = resolve_rapidocr_config("el")
+    ru_cfg = resolve_rapidocr_config("ru")
+    crops = [np.full((32, 120, 3), 255, dtype=np.uint8) for _ in range(4)]
+
+    monkeypatch.setattr(
+        ob,
+        "list_installed_auto_probe_candidates",
+        lambda **_kw: (["ar", "cyrillic", "el"], []),
+    )
+
+    # 1. English engineering text with 4 Greek SI symbols must NOT hard-lock "el"!
+    used_langs: list[Any] = []
+
+    def _rec_en_v6(
+        crop_list: list[np.ndarray], _c: Any, _a: Any, resolved: Any, **_kw: Any
+    ) -> tuple[list[str], list[float]]:
+        used_langs.append(resolved.lang_rec)
+        return ["Voltage", "Current", "Power", "42.5 W"][: len(crop_list)], [0.96] * len(crop_list)
+
+    monkeypatch.setattr(backend, "_recognize_crops_with_lang", _rec_en_v6)
+    st_si = AutoLangState()
+    backend._auto_detect_and_recognize(
+        crops,
+        cfg,
+        acc,
+        v6_cfg,
+        None,
+        st_si,
+        native_text_hint=(
+            "Voltage drop ΔV across load R1 = 4.7 MΩ with leakage current 12 μA "
+            "and total sum ΣP = 42.5 W"
+        ),
+    )
+    assert st_si.locked is True
+    assert st_si.detected_code == "en"
+    assert used_langs == [v6_cfg.lang_rec]
+
+    # 2. Text containing 4 UTF-8 BOMs (`\ufeff`) must NOT lock "ar"!
+    st_bom = AutoLangState()
+    backend._auto_detect_and_recognize(
+        crops,
+        cfg,
+        acc,
+        v6_cfg,
+        None,
+        st_bom,
+        native_text_hint="AB \ufeff\ufeff\ufeff\ufeff",
+    )
+    assert st_bom.locked is True
+    assert st_bom.detected_code == "en"
+
+    # 3. Low-ratio non-v6 name in English boilerplate promotes that script to core_cands[0] when
+    #    v6 scores low on the actual raster table crops (Case C probing).
+    probed_order: list[str] = []
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda crop_list, _c, _a, _r, **_kw: (
+            ["?", "x", "", "1"][: len(crop_list)],
+            [0.30, 0.25, 0.0, 0.40][: len(crop_list)],
+        ),
+    )
+
+    def _probe_order(
+        crop_list: list[np.ndarray], cand_code: str, *_a: Any, **_kw: Any
+    ) -> tuple[float, int, Any, str, list[str], list[float], Any, list[int]]:
+        probed_order.append(cand_code)
+        if cand_code == "el":
+            return (
+                0.95,
+                20,
+                el_cfg,
+                "Τιμή Ποσότητα Σύνολο",
+                ["Τιμή", "Ποσότητα", "Σύνολο", "100"][: len(crop_list)],
+                [0.95] * len(crop_list),
+                None,
+                [0, 1, 2],
+            )
+        return 0.20, 0, ru_cfg, "", [""] * len(crop_list), [0.2] * len(crop_list), None, []
+
+    monkeypatch.setattr(backend, "_probe_candidate_rec", _probe_order)
+    st_prio = AutoLangState()
+    backend._auto_detect_and_recognize(
+        crops,
+        cfg,
+        acc,
+        v6_cfg,
+        None,
+        st_prio,
+        native_text_hint="Quarterly Financial Report Prepared By Νίκος For Board Review",
+    )
+    assert probed_order == ["el"]  # promoted ahead of "ar" and "cyrillic" and short-circuited!
+    assert st_prio.locked is True
+    assert st_prio.detected_code == "el"
+
+    # 4. Dominant non-v6 native text (>= 35% alpha ratio, ignoring digits) STILL hard-locks at 0 ms!
+    s0_langs: list[Any] = []
+
+    def _rec_dom(
+        crop_list: list[np.ndarray], _c: Any, _a: Any, resolved: Any, **_kw: Any
+    ) -> tuple[list[str], list[float]]:
+        s0_langs.append(resolved.lang_rec)
+        return ["Сумма"] * len(crop_list), [0.96] * len(crop_list)
+
+    monkeypatch.setattr(backend, "_recognize_crops_with_lang", _rec_dom)
+    st_dom = AutoLangState()
+    backend._auto_detect_and_recognize(
+        crops,
+        cfg,
+        acc,
+        v6_cfg,
+        None,
+        st_dom,
+        native_text_hint="2026-01-01 100.00 200.00 Сумма Итого",
+    )
+    assert st_dom.locked is True
+    assert st_dom.detected_code == "ru"
+    assert s0_langs == [ru_cfg.lang_rec]
+
+
+def test_orig_page_verification_clones_auto_state_and_cannot_poison_rot_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """High #14: 0° verification of a `doc_ori`-rotated page clones `effective_auto` so OCR on
+    mis-oriented `orig_page` can never poison or override `rot_fallback`'s true script lock.
+    """
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image
+
+    from pdf_table_extractor.backends.opencv_backend import AutoLangState, OpenCVBackend
+    from pdf_table_extractor.languages import resolve_rapidocr_config
+    from pdf_table_extractor.layout import LayoutRegion, OrientationPrediction, PageLayoutResult
+    from pdf_table_extractor.models import ExtractedTable, PageImage
+
+    backend = OpenCVBackend()
+    acc = _cpu_acc()
+    cfg = ExtractionConfig(
+        device="cpu",
+        ocr_lang="auto",
+        auto_rotate=True,
+        borderless_tables=True,
+        deskew=False,
+    )
+    en_cfg = resolve_rapidocr_config("en")
+    he_cfg = resolve_rapidocr_config("he")
+
+    img = Image.new("RGB", (600, 800), (255, 255, 255))
+    px = img.load()
+    assert px is not None
+    for y in range(100, 320, 4):
+        for x in range(80, 520, 4):
+            px[x, y] = (20, 20, 20)
+    page = PageImage(1, 0, img, 600, 800, "image")
+
+    monkeypatch.setattr(
+        backend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(
+            predict=lambda *_p: OrientationPrediction(90, 270, 0.92)
+        ),
+    )
+    monkeypatch.setattr(
+        backend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda rgb, **_kw: PageLayoutResult(
+                (
+                    LayoutRegion(
+                        "text", 0.85, 40.0, 40.0, float(rgb.shape[1] - 40), float(rgb.shape[0] - 40)
+                    ),
+                ),
+                (),
+                (),
+                (),
+            )
+        ),
+    )
+
+    # Mis-oriented `orig_page` (angle 0) locks its passed `effective_auto` to "en" (uncertain=True)
+    # and returns [] (0 tables). Upright `work_page` (angle 270) then runs `rot_fallback` and
+    # locks its tentative auto_state to "he" (uncertain=False) while extracting the real table!
+    def _fake_extract_regions(
+        work_page: PageImage,
+        *_a: Any,
+        effective_auto: AutoLangState | None = None,
+        **_kw: Any,
+    ) -> tuple[list[ExtractedTable], bool, int | None]:
+        if work_page.rotation_angle == 0 and effective_auto is not None:
+            effective_auto.resolved = en_cfg
+            effective_auto.detected_code = "en"
+            effective_auto.locked = True
+            effective_auto.uncertain = True
+            effective_auto.failed_probe_pages = 3
+            return [], True, None
+        return [], False, None
+
+    def _fake_zero_fallback(
+        work_page: PageImage,
+        *_a: Any,
+        effective_auto: AutoLangState | None = None,
+        **_kw: Any,
+    ) -> list[ExtractedTable]:
+        if work_page.rotation_angle == 270:
+            assert effective_auto is not None
+            assert effective_auto.locked is False
+            effective_auto.resolved = he_cfg
+            effective_auto.detected_code = "he"
+            effective_auto.locked = True
+            effective_auto.uncertain = False
+            return [
+                ExtractedTable(
+                    page_number=1,
+                    table_index_on_page=1,
+                    rows=[["פריט", "סכום"], ["מחשב", "1200"]],
+                )
+            ]
+        return []
+
+    monkeypatch.setattr(backend, "_extract_layout_regions_and_grids", _fake_extract_regions)
+    monkeypatch.setattr(backend, "_extract_zero_table_borderless_fallback", _fake_zero_fallback)
+
+    shared_auto = AutoLangState()
+    tables, used_native = backend._extract_scanned_with_layout(
+        page,
+        cfg,
+        acc,
+        allow_ocr=True,
+        resolved_lang=None,
+        is_rtl=None,
+        effective_auto=shared_auto,
+        preprocess=False,
+        layout_used=[False],
+    )
+    assert used_native is False
+    assert len(tables) == 1
+    assert tables[0].rows == [["פריט", "סכום"], ["מחשב", "1200"]]
+    assert shared_auto.locked is True
+    assert shared_auto.detected_code == "he"
+    assert shared_auto.uncertain is False
+
+    # Mirror check: when `orig_page` DOES extract a table, its cloned `orig_auto` IS committed.
+    def _fake_extract_orig_wins(
+        work_page: PageImage,
+        *_a: Any,
+        effective_auto: AutoLangState | None = None,
+        **_kw: Any,
+    ) -> tuple[list[ExtractedTable], bool, int | None]:
+        if work_page.rotation_angle == 0 and effective_auto is not None:
+            effective_auto.resolved = he_cfg
+            effective_auto.detected_code = "he"
+            effective_auto.locked = True
+            effective_auto.uncertain = False
+            return (
+                [
+                    ExtractedTable(
+                        page_number=1, table_index_on_page=1, rows=[["א", "ב"], ["1", "2"]]
+                    )
+                ],
+                True,
+                None,
+            )
+        return [], False, None
+
+    monkeypatch.setattr(backend, "_extract_layout_regions_and_grids", _fake_extract_orig_wins)
+    shared_auto_orig = AutoLangState()
+    orig_tables, _ = backend._extract_scanned_with_layout(
+        page,
+        cfg,
+        acc,
+        allow_ocr=True,
+        resolved_lang=None,
+        is_rtl=None,
+        effective_auto=shared_auto_orig,
+        preprocess=False,
+        layout_used=[False],
+    )
+    assert len(orig_tables) == 1
+    assert shared_auto_orig.locked is True
+    assert shared_auto_orig.detected_code == "he"
+    assert shared_auto_orig.uncertain is False
+    _ = np  # keep import symmetry explicit
+
+
+def test_category3_hybrid_zero_table_fallback_diagnostics_and_native_deskew_shortcircuit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """High #15 & Low #14:
+    - (a) Category 3 hybrid page with sparse native Bates stamp + scanned borderless receipt runs
+          `_extract_zero_table_borderless_fallback` and reports `ocr_pages == 1`.
+    - (b) Category 3 0° fallback succeeding via native text restores `orig_layout` diagnostics,
+          clears discarded rotated `ocr_invoked`/`ocr_token_count`/`rotated_pages`, and counts as
+          `native_text_pages == 1`.
+    - (c) Category 3 0° fallback running OCR with 0 tables clears stale `rotated_pages`.
+    - (d) Low #14: `text_source="native"` on a deskewed hybrid scan short-circuits without calling
+          `doc_ori` or `LayoutDetector` and reports `native_text_pages == 1`, `ocr_pages == 0`.
+    """
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+    from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
+    from pdf_table_extractor.cv_tables import OcrToken
+    from pdf_table_extractor.layout import LayoutRegion, OrientationPrediction, PageLayoutResult
+    from pdf_table_extractor.models import PageImage
+    from pdf_table_extractor.pdf_loader import OpenedInputPages
+    from pdf_table_extractor.pipeline import extract_tables
+
+    def _make_ink_img(w: int = 600, h: int = 800) -> Image.Image:
+        im = Image.new("RGB", (w, h), (255, 255, 255))
+        p = im.load()
+        assert p is not None
+        for y in range(100, 320, 4):
+            for x in range(80, 520, 4):
+                p[x, y] = (20, 20, 20)
+        return im
+
+    fake_det = SimpleNamespace(
+        text_det=SimpleNamespace(
+            session=lambda _b: None,
+            postprocess_op=lambda _p, _s: (np.empty((0, 4, 2)), []),
+            sorted_boxes=lambda b: b,
+        ),
+        crop_text_regions=lambda bgr_arr, boxes: [bgr_arr[0:24, 0:80] for _ in range(len(boxes))],
+    )
+
+    # (a) Category 3 hybrid page with 1 Bates stamp + scanned 2-col receipt (layout_res.tables==[])
+    #     invokes `_extract_zero_table_borderless_fallback` and sets `used_native=False`.
+    b_a = OpenCVBackend()
+    hyb_receipt = PageImage(
+        page_number=1,
+        image_index=0,
+        image=_make_ink_img(600, 800),
+        width=600,
+        height=800,
+        source_mode="render",
+        has_native_text=True,
+        native_tokens=(OcrToken("BATES-0042", 20.0, 750.0, 140.0, 775.0, 1.0),),
+        has_raster_scan=True,
+    )
+    monkeypatch.setattr(
+        b_a,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(predict=lambda *_p: OrientationPrediction(0, 0, 0.96)),
+    )
+    monkeypatch.setattr(
+        b_a,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda *_a, **_kw: PageLayoutResult(
+                (LayoutRegion("code", 0.90, 50.0, 80.0, 550.0, 460.0),),
+                (),
+                (),
+                (),
+            )
+        ),
+    )
+    monkeypatch.setattr(b_a, "_get_det_ocr", lambda *_a, **_kw: fake_det)
+    monkeypatch.setattr(
+        ob,
+        "_run_direct_text_det",
+        lambda *_a, **_kw: np.array(
+            [
+                [[30, 30], [180, 30], [180, 55], [30, 55]],
+                [[340, 30], [450, 30], [450, 55], [340, 55]],
+                [[30, 100], [190, 100], [190, 125], [30, 125]],
+                [[340, 100], [450, 100], [450, 125], [340, 125]],
+                [[30, 170], [180, 170], [180, 195], [30, 195]],
+                [[340, 170], [450, 170], [450, 195], [340, 195]],
+            ],
+            dtype=np.float32,
+        ),
+    )
+    monkeypatch.setattr(
+        b_a,
+        "_recognize_crops_with_lang",
+        lambda crops, *_a, **_kw: (
+            ["Item", "Price", "Tea", "$3.00", "Cake", "$5.50"][: len(crops)],
+            [0.97] * len(crops),
+        ),
+    )
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages",
+        lambda *_a, **_kw: OpenedInputPages(
+            total_pages=1,
+            selected_count=1,
+            estimated_ocr_pages=1,
+            source_path=Path("cat3_receipt.pdf"),
+            warnings=[],
+            pages=iter([hyb_receipt]),
+        ),
+    )
+    res_a = extract_tables(
+        "cat3_receipt.pdf",
+        ExtractionConfig(
+            device="cpu",
+            ocr_lang="en",
+            layout="auto",
+            borderless_tables=True,
+            deskew=False,
+            workers=1,
+        ),
+        backend=b_a,
+    )
+    assert len(res_a.groups) == 1
+    assert res_a.groups[0].csv_rows() == [["Item", "Price"], ["Tea", "$3.00"], ["Cake", "$5.50"]]
+    assert res_a.ocr_pages == 1
+    assert res_a.native_text_pages == 0
+    assert res_a.zero_table_fallback_pages == 1
+    assert res_a.ocr_invoked_pages == 1
+
+    # (b) Category 3 misrotated by doc_ori where rotated pass ran OCR (0 tables) and 0° fallback
+    #     succeeds via native text: diagnostics & layout_label_counts reflect ONLY orig_page!
+    b_b = OpenCVBackend()
+    # Native tokens form a 3-col 2-row table inside orig_layout's `table` region, while we make
+    # `_roi_has_native_population` False only for initial check? Even cleaner: 2x2 table with 4
+    # native tokens inside a promoted text ROI (`layout_res.tables == ()` on 0° -> so
+    # `has_native_populated_table=False`, doc_ori rotates 270°, rotated pass runs OCR on a `table`
+    # region returning 0 tables, then 0° verification extracts via native text on promoted ROI!).
+    native_tbl_tokens = (
+        OcrToken("Col1", 80.0, 120.0, 160.0, 145.0, 1.0),
+        OcrToken("Col2", 260.0, 120.0, 340.0, 145.0, 1.0),
+        OcrToken("Col3", 440.0, 120.0, 520.0, 145.0, 1.0),
+        OcrToken("A1", 80.0, 190.0, 160.0, 215.0, 1.0),
+        OcrToken("B1", 260.0, 190.0, 340.0, 215.0, 1.0),
+        OcrToken("C1", 440.0, 190.0, 520.0, 215.0, 1.0),
+        OcrToken("A2", 80.0, 260.0, 160.0, 285.0, 1.0),
+        OcrToken("B2", 260.0, 260.0, 340.0, 285.0, 1.0),
+        OcrToken("C2", 440.0, 260.0, 520.0, 285.0, 1.0),
+    )
+    hyb_native_recover = PageImage(
+        page_number=1,
+        image_index=0,
+        image=_make_ink_img(600, 800),
+        width=600,
+        height=800,
+        source_mode="render",
+        has_native_text=True,
+        native_tokens=native_tbl_tokens,
+        has_raster_scan=True,
+    )
+    monkeypatch.setattr(
+        b_b,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(
+            predict=lambda *_p: OrientationPrediction(90, 270, 0.92)
+        ),
+    )
+    orig_text_reg = LayoutRegion("text", 0.85, 60.0, 100.0, 540.0, 310.0)
+    rot_table_reg = LayoutRegion("table", 0.88, 60.0, 60.0, 740.0, 540.0)
+    monkeypatch.setattr(
+        b_b,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda rgb, **_kw: (
+                PageLayoutResult((rot_table_reg,), (rot_table_reg,), (), ())
+                if rgb.shape[1] > rgb.shape[0]
+                else PageLayoutResult((orig_text_reg,), (), (), ())
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        ob,
+        "_find_promoted_borderless_rois",
+        lambda gray, lres, _pics: [orig_text_reg] if not lres.tables else [],
+    )
+    monkeypatch.setattr(b_b, "_get_det_ocr", lambda *_a, **_kw: fake_det)
+    monkeypatch.setattr(
+        ob,
+        "_run_direct_text_det",
+        lambda *_a, **_kw: np.array([[[30, 30], [100, 30], [100, 55], [30, 55]]], dtype=np.float32),
+    )
+    monkeypatch.setattr(
+        b_b,
+        "_recognize_crops_with_lang",
+        lambda crops, *_a, **_kw: (["Noise"][: len(crops)], [0.90] * len(crops)),
+    )
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages",
+        lambda *_a, **_kw: OpenedInputPages(
+            total_pages=1,
+            selected_count=1,
+            estimated_ocr_pages=1,
+            source_path=Path("cat3_diag_reset.pdf"),
+            warnings=[],
+            pages=iter([hyb_native_recover]),
+        ),
+    )
+    res_b = extract_tables(
+        "cat3_diag_reset.pdf",
+        ExtractionConfig(
+            device="cpu",
+            ocr_lang="en",
+            layout="auto",
+            borderless_tables=True,
+            auto_rotate=True,
+            deskew=False,
+            workers=1,
+        ),
+        backend=b_b,
+    )
+    assert len(res_b.groups) == 1
+    assert res_b.groups[0].csv_rows() == [
+        ["Col1", "Col2", "Col3"],
+        ["A1", "B1", "C1"],
+        ["A2", "B2", "C2"],
+    ]
+    assert res_b.rotated_pages == {}
+    assert res_b.native_text_pages == 1
+    assert res_b.ocr_pages == 0
+    assert res_b.ocr_invoked_pages == 0
+    assert res_b.ocr_token_count == 0
+    assert res_b.layout_label_counts == {"text": 1}
+
+    # (c) Category 3 misrotated by doc_ori where orig_page runs OCR and returns 0 tables must
+    #     reset `rotated_pages == {}` (never leaving stale 270° rotation metadata).
+    b_c = OpenCVBackend()
+    hyb_empty_ocr = PageImage(
+        page_number=1,
+        image_index=0,
+        image=_make_ink_img(600, 800),
+        width=600,
+        height=800,
+        source_mode="render",
+        has_native_text=True,
+        native_tokens=(OcrToken("STAMP", 20.0, 750.0, 90.0, 775.0, 1.0),),
+        has_raster_scan=True,
+    )
+    monkeypatch.setattr(
+        b_c,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(
+            predict=lambda *_p: OrientationPrediction(90, 270, 0.92)
+        ),
+    )
+    monkeypatch.setattr(
+        b_c,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda rgb, **_kw: PageLayoutResult(
+                (LayoutRegion("table", 0.85, 50.0, 50.0, float(rgb.shape[1] - 50), 250.0),),
+                (LayoutRegion("table", 0.85, 50.0, 50.0, float(rgb.shape[1] - 50), 250.0),),
+                (),
+                (),
+            )
+        ),
+    )
+    monkeypatch.setattr(b_c, "_get_det_ocr", lambda *_a, **_kw: fake_det)
+    monkeypatch.setattr(
+        ob,
+        "_run_direct_text_det",
+        lambda *_a, **_kw: np.array([[[30, 30], [100, 30], [100, 55], [30, 55]]], dtype=np.float32),
+    )
+    monkeypatch.setattr(
+        b_c,
+        "_recognize_crops_with_lang",
+        lambda crops, *_a, **_kw: (["OnlyOne"][: len(crops)], [0.95] * len(crops)),
+    )
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages",
+        lambda *_a, **_kw: OpenedInputPages(
+            total_pages=1,
+            selected_count=1,
+            estimated_ocr_pages=1,
+            source_path=Path("cat3_stale_rot.pdf"),
+            warnings=[],
+            pages=iter([hyb_empty_ocr]),
+        ),
+    )
+    res_c = extract_tables(
+        "cat3_stale_rot.pdf",
+        ExtractionConfig(
+            device="cpu", ocr_lang="en", layout="auto", auto_rotate=True, deskew=False, workers=1
+        ),
+        backend=b_c,
+    )
+    assert res_c.groups == []
+    assert res_c.rotated_pages == {}
+    assert res_c.ocr_pages == 1
+
+    # (d) Low #14: `text_source="native"` on a deskewed hybrid scan (deskew clears native_tokens)
+    #     short-circuits without calling doc_ori/LayoutDetector and reports native_text_pages=1.
+    b_d = OpenCVBackend()
+    monkeypatch.setattr(
+        ob,
+        "preprocess_page",
+        lambda pg, **_kw: PageImage(
+            page_number=pg.page_number,
+            image_index=pg.image_index,
+            image=pg.image,
+            width=pg.width,
+            height=pg.height,
+            source_mode=pg.source_mode,
+            skew_angle=1.8,
+            has_native_text=False,
+            native_tokens=None,
+            has_raster_scan=True,
+        ),
+    )
+    monkeypatch.setattr(
+        b_d,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("doc_ori must not run")),
+    )
+    monkeypatch.setattr(
+        b_d,
+        "_get_layout_detector",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("layout must not run")),
+    )
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages",
+        lambda *_a, **_kw: OpenedInputPages(
+            total_pages=1,
+            selected_count=1,
+            estimated_ocr_pages=0,
+            source_path=Path("deskew_native_hyb.pdf"),
+            warnings=[],
+            pages=iter([hyb_empty_ocr]),
+        ),
+    )
+    res_d = extract_tables(
+        "deskew_native_hyb.pdf",
+        ExtractionConfig(
+            device="cpu", text_source="native", auto_rotate=True, deskew=True, workers=1
+        ),
+        backend=b_d,
+    )
+    assert res_d.groups == []
+    assert res_d.native_text_pages == 1
+    assert res_d.ocr_pages == 0
+    assert res_d.layout_pages == 0
+    assert res_d.rotated_pages == {}
+
+
+def test_get_rec_ocr_respects_allow_download_false_offline_mode_and_white_ctc_hygiene(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Medium #23, Low #16, Low #17, and Torch Det seam #21."""
+    import numpy as np
+    from rapidocr import EngineType, LangRec
+
+    from pdf_table_extractor.backends.opencv_backend import (
+        OpenCVBackend,
+        _WhitePaddedCtcRecognizer,
+        build_rapidocr_params,
+    )
+    from pdf_table_extractor.languages import LanguagePack, ResolvedRapidOCRLanguage
+
+    backend = OpenCVBackend()
+    acc = _cpu_acc()
+    cfg = ExtractionConfig(device="cpu", ocr_lang="ru")
+
+    # Low #16: dead write-only `_white_ctc` / `_white_ctc_key` attributes are removed.
+    assert not hasattr(backend, "_white_ctc")
+    assert not hasattr(backend, "_white_ctc_key")
+
+    # Medium #23: `_get_rec_ocr(..., allow_download=False)` returns None when model_path is None
+    # or points to a missing file, without ever invoking RapidOCR(...).
+    monkeypatch.setattr(
+        "rapidocr.RapidOCR",
+        lambda **_kw: (_ for _ in ()).throw(AssertionError("RapidOCR must not be constructed")),
+    )
+    missing_none = ResolvedRapidOCRLanguage(
+        lang_rec=LangRec.CYRILLIC,
+        model_path=None,
+        model_root_dir=tmp_path / "rapidocr",
+    )
+    missing_file = ResolvedRapidOCRLanguage(
+        lang_rec=LangRec.CYRILLIC,
+        model_path=tmp_path / "missing_cyrillic_rec.onnx",
+        model_root_dir=tmp_path / "rapidocr",
+    )
+    assert backend._get_rec_ocr(cfg, acc, missing_none, allow_download=False) is None
+    assert backend._get_rec_ocr(cfg, acc, missing_file, allow_download=False) is None
+
+    # Medium #23 (offline): PDF2CSV_OFFLINE=1 also blocks downloads even when allow_download=True,
+    # and `_recognize_crops_with_lang` raises an actionable RuntimeError instead of AttributeError.
+    monkeypatch.setenv("PDF2CSV_OFFLINE", "1")
+    assert backend._get_rec_ocr(cfg, acc, missing_none, allow_download=True) is None
+    assert backend._get_rec_ocr(cfg, acc, missing_file, allow_download=True) is None
+    with pytest.raises(RuntimeError, match="PDF2CSV_OFFLINE"):
+        backend._recognize_crops_with_lang(
+            [np.full((32, 80, 3), 255, dtype=np.uint8)], cfg, acc, missing_file
+        )
+    monkeypatch.delenv("PDF2CSV_OFFLINE", raising=False)
+
+    # Low #17: `_WhitePaddedCtcRecognizer.recognize_crops` skips None/empty crop slots BEFORE
+    # ONNX inference & CTC decoding.
+    seen_batch_sizes: list[int] = []
+    white_rec = object.__new__(_WhitePaddedCtcRecognizer)
+    white_rec.chars = ["<blank>", "א", " "]
+    white_rec._input_name = "x"
+    white_rec._outputs_probs = True
+
+    class _CountingSession:
+        def run(self, _out: object, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            bsz = int(feed["x"].shape[0])
+            seen_batch_sizes.append(bsz)
+            probs = np.zeros((bsz, 4, 3), dtype=np.float32)
+            probs[:, 1, 1] = 1.0
+            probs[:, 0, 0] = 1.0
+            probs[:, 2, 0] = 1.0
+            probs[:, 3, 0] = 1.0
+            return [probs]
+
+    white_rec._session = _CountingSession()
+    empty_crop = np.empty((0, 10, 3), dtype=np.uint8)
+    txts_empty, scores_empty = white_rec.recognize_crops([None, empty_crop])  # type: ignore[list-item]
+    assert seen_batch_sizes == []
+    assert txts_empty == ["", ""]
+    assert scores_empty == [0.0, 0.0]
+
+    valid_crop = np.full((32, 80, 3), 200, dtype=np.uint8)
+    txts_mix, scores_mix = white_rec.recognize_crops(
+        [None, valid_crop, empty_crop, valid_crop]  # type: ignore[list-item]
+    )
+    assert seen_batch_sizes == [2]
+    assert txts_mix == ["", "א", "", "א"]
+    assert scores_mix == [0.0, 1.0, 0.0, 1.0]
+
+    # Seam #21: Cached built-in `.onnx` `det_model_path` on a non-custom pack must NOT override
+    # `Det.engine_type = EngineType.TORCH` on ROCm Torch, while CPU/ONNX keeps `Det.model_path`.
+    rocm_torch_acc = ResolvedAccelerator(
+        requested="rocm",
+        resolved_device="rocm",
+        gpu_id=0,
+        onnx_providers=(CPU_EP,),
+        onnx_primary_provider=CPU_EP,
+        torch_device="cuda:0",
+    )
+    cached_det = tmp_path / "PP-OCRv6_det_small.onnx"
+    cached_det.write_bytes(b"det")
+    builtin_with_cached_det = ResolvedRapidOCRLanguage(
+        lang_rec=LangRec.EN,
+        det_model_path=cached_det,
+        pack=LanguagePack(code="en", name="English", rapidocr_lang="EN"),
+    )
+    torch_params = build_rapidocr_params(
+        ExtractionConfig(ocr_lang="en"), rocm_torch_acc, resolved=builtin_with_cached_det
+    )
+    assert torch_params["Det.engine_type"] == EngineType.TORCH
+    assert "Det.model_path" not in torch_params
+    cpu_params = build_rapidocr_params(
+        ExtractionConfig(ocr_lang="en"), acc, resolved=builtin_with_cached_det
+    )
+    assert cpu_params["Det.model_path"] == str(cached_det)
+
+
+def test_parallel_streaming_cancel_check_auto_prefetch_cancel_and_deterministic_rotated_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """High #16b & Low #15:
+    - Barrier-synchronized `extract_tables(..., workers=2, cancel_check=...)` aborts cleanly,
+      restores worker pool (`len(backend._pool_idle) == 2`), closes `OpenedInputPages`, leaves
+      `rotated_pages_out` untainted, and leaves the shared backend reusable.
+    - `ocr_lang="auto"` sequential prefetch (`workers=2`, `ocr_candidate_count > 0`) honors
+      `cancel_check` before fetching later pages or entering streaming.
+    - Multi-image `page_number` rotated pages commit deterministically in `seq_idx` order.
+    """
+    import threading
+
+    from PIL import Image
+
+    from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
+    from pdf_table_extractor.models import ExtractedTable, PageImage
+    from pdf_table_extractor.pdf_loader import OpenedInputPages
+    from pdf_table_extractor.pipeline import extract_tables
+
+    class _AbortParallel(RuntimeError):
+        pass
+
+    # 1. Parallel workers=2 streaming cancellation with barrier synchronization.
+    started_pages: list[int] = []
+    started_lock = threading.Lock()
+    wave_barrier = threading.Barrier(2)
+    cancelled = threading.Event()
+    closed_flags: list[bool] = [False]
+
+    class _BarrierCancelBackend(OpenCVBackend):
+        def _extract_with_context(
+            self,
+            page: PageImage,
+            config: ExtractionConfig,
+            accelerator: ResolvedAccelerator,
+            *,
+            resolved_lang: Any = None,
+            is_rtl: bool | None = None,
+            auto_state: Any = None,
+        ) -> tuple[list[ExtractedTable], bool]:
+            _ = (config, accelerator, resolved_lang, is_rtl, auto_state)
+            with started_lock:
+                started_pages.append(page.page_number)
+            rot_pg = PageImage(
+                page.page_number,
+                page.image_index,
+                page.image,
+                page.width,
+                page.height,
+                page.source_mode,
+                rotation_angle=90,
+            )
+            self._record_rotated_page(rot_pg)
+            if page.page_number in (1, 2):
+                wave_barrier.wait(timeout=5.0)
+                cancelled.set()
+            self._check_cancelled()
+            return (
+                [
+                    ExtractedTable(
+                        page_number=page.page_number,
+                        table_index_on_page=1,
+                        rows=[["Item", "Value"], [f"R{page.page_number}", str(page.page_number)]],
+                    )
+                ],
+                False,
+            )
+
+    def _make_pages(n: int) -> list[PageImage]:
+        return [
+            PageImage(i, 0, Image.new("RGB", (120, 120), (255, 255, 255)), 120, 120, "image")
+            for i in range(1, n + 1)
+        ]
+
+    shared_backend = _BarrierCancelBackend()
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages",
+        lambda *_a, **_kw: OpenedInputPages(
+            total_pages=4,
+            selected_count=4,
+            estimated_ocr_pages=4,
+            source_path=Path("par_cancel.pdf"),
+            warnings=[],
+            pages=iter(_make_pages(4)),
+            on_close=lambda: closed_flags.__setitem__(0, True),
+        ),
+    )
+
+    def _cancel_cb() -> None:
+        if cancelled.is_set():
+            raise _AbortParallel("parallel abort")
+
+    with pytest.raises(_AbortParallel, match="parallel abort"):
+        extract_tables(
+            "par_cancel.pdf",
+            ExtractionConfig(device="cpu", ocr_lang="en", workers=2, deskew=False),
+            backend=shared_backend,
+            cancel_check=_cancel_cb,
+        )
+    assert closed_flags[0] is True
+    assert 4 not in started_pages
+    assert len(shared_backend._pool_idle) == 2
+
+    # Clean follow-up extraction on the exact same backend succeeds!
+    cancelled.clear()
+    wave_barrier = threading.Barrier(2)
+    started_pages.clear()
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages",
+        lambda *_a, **_kw: OpenedInputPages(
+            total_pages=2,
+            selected_count=2,
+            estimated_ocr_pages=2,
+            source_path=Path("par_reuse.pdf"),
+            warnings=[],
+            pages=iter(_make_pages(2)),
+        ),
+    )
+
+    class _CleanBackend(OpenCVBackend):
+        def _extract_with_context(
+            self,
+            page: PageImage,
+            config: ExtractionConfig,
+            accelerator: ResolvedAccelerator,
+            *,
+            resolved_lang: Any = None,
+            is_rtl: bool | None = None,
+            auto_state: Any = None,
+        ) -> tuple[list[ExtractedTable], bool]:
+            _ = (config, accelerator, resolved_lang, is_rtl, auto_state)
+            return (
+                [
+                    ExtractedTable(
+                        page_number=page.page_number,
+                        table_index_on_page=1,
+                        rows=[["H"], [f"V{page.page_number}"]],
+                    )
+                ],
+                False,
+            )
+
+    # Also prove `shared_backend` itself runs cleanly when cancel_check is None.
+    res_reuse = extract_tables(
+        "par_reuse.pdf",
+        ExtractionConfig(device="cpu", ocr_lang="en", workers=2, deskew=False),
+        backend=shared_backend,
+    )
+    assert len(res_reuse.groups) == 1
+    assert res_reuse.groups[0].rows == [["R1", "1"], ["R2", "2"]]
+    assert res_reuse.rotated_pages == {1: 90, 2: 90}
+
+    # 2. `ocr_lang="auto"` sequential prefetch cancellation (workers=2, ocr_candidate_count > 0).
+    prefetch_pulled: list[int] = []
+    prefetch_closed = [False]
+    stream_called = [False]
+
+    def _prefetch_iter() -> Any:
+        for pg in _make_pages(4):
+            prefetch_pulled.append(pg.page_number)
+            yield pg
+
+    prefetch_backend = _CleanBackend()
+    monkeypatch.setattr(
+        prefetch_backend,
+        "extract_pages_streaming",
+        lambda *_a, **_kw: stream_called.__setitem__(0, True) or [],
+    )
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages",
+        lambda *_a, **_kw: OpenedInputPages(
+            total_pages=4,
+            selected_count=4,
+            estimated_ocr_pages=4,
+            source_path=Path("auto_prefetch_cancel.pdf"),
+            warnings=[],
+            pages=_prefetch_iter(),
+            on_close=lambda: prefetch_closed.__setitem__(0, True),
+        ),
+    )
+
+    def _cancel_after_page1_prefetch() -> None:
+        if len(prefetch_pulled) >= 1:
+            raise _AbortParallel("prefetch abort")
+
+    with pytest.raises(_AbortParallel, match="prefetch abort"):
+        extract_tables(
+            "auto_prefetch_cancel.pdf",
+            ExtractionConfig(device="cpu", ocr_lang="auto", workers=2, deskew=False),
+            backend=prefetch_backend,
+            cancel_check=_cancel_after_page1_prefetch,
+        )
+    assert prefetch_pulled == [1]
+    assert stream_called[0] is False
+    assert prefetch_closed[0] is True
+
+    # 3. Low #15: `rotated_pages_out` commits deterministically in `seq_idx` order AND stays
+    #    untainted on mid-batch cancellation.
+    img1_done = threading.Event()
+
+    class _OrderRotBackend(OpenCVBackend):
+        def _extract_with_context(
+            self,
+            page: PageImage,
+            config: ExtractionConfig,
+            accelerator: ResolvedAccelerator,
+            *,
+            resolved_lang: Any = None,
+            is_rtl: bool | None = None,
+            auto_state: Any = None,
+        ) -> tuple[list[ExtractedTable], bool]:
+            _ = (config, accelerator, resolved_lang, is_rtl, auto_state)
+            if page.image_index == 0:
+                # Wait until image_index=1 finishes FIRST so worker completion order is reversed!
+                assert img1_done.wait(timeout=5.0)
+                angle = 90
+            else:
+                angle = 180
+                img1_done.set()
+            self._record_rotated_page(
+                PageImage(
+                    page.page_number,
+                    page.image_index,
+                    page.image,
+                    page.width,
+                    page.height,
+                    page.source_mode,
+                    rotation_angle=angle,
+                )
+            )
+            return [], False
+
+    multi_img_pages = [
+        PageImage(1, 0, Image.new("RGB", (80, 80), (255, 255, 255)), 80, 80, "embedded"),
+        PageImage(1, 1, Image.new("RGB", (80, 80), (255, 255, 255)), 80, 80, "embedded"),
+    ]
+    rot_out: dict[int, int] = {}
+    _OrderRotBackend().extract_pages_streaming(
+        multi_img_pages,
+        ExtractionConfig(device="cpu", ocr_lang="en", workers=2),
+        _cpu_acc(),
+        rotated_pages_out=rot_out,
+    )
+    # seq_idx=1 (angle 180) wins deterministically over seq_idx=0 (angle 90) even though
+    # seq_idx=0 finished last!
+    assert rot_out == {1: 180}
+
+    # Mid-batch error leaves `rotated_pages_out` completely untainted.
+    class _FailOnPage2RotBackend(OpenCVBackend):
+        def _extract_with_context(
+            self,
+            page: PageImage,
+            config: ExtractionConfig,
+            accelerator: ResolvedAccelerator,
+            *,
+            resolved_lang: Any = None,
+            is_rtl: bool | None = None,
+            auto_state: Any = None,
+        ) -> tuple[list[ExtractedTable], bool]:
+            _ = (config, accelerator, resolved_lang, is_rtl, auto_state)
+            if page.page_number == 1:
+                self._record_rotated_page(
+                    PageImage(
+                        1,
+                        0,
+                        page.image,
+                        page.width,
+                        page.height,
+                        page.source_mode,
+                        rotation_angle=90,
+                    )
+                )
+                return [], False
+            raise _AbortParallel("boom on page 2")
+
+    aborted_rot_out: dict[int, int] = {}
+    with pytest.raises(_AbortParallel, match="boom on page 2"):
+        _FailOnPage2RotBackend().extract_pages_streaming(
+            _make_pages(2),
+            ExtractionConfig(device="cpu", ocr_lang="en", workers=2),
+            _cpu_acc(),
+            rotated_pages_out=aborted_rot_out,
+        )
+    assert aborted_rot_out == {}
+
+
+def test_zero_table_fallback_live_borderless_prose_rejected_diagnostic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Medium #25: Real execution through `_extract_zero_table_borderless_fallback` on 2-column
+    wrapped prose returns 0 tables and records `borderless_prose_rejected >= 1`.
+    """
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image
+
+    from pdf_table_extractor.backends import opencv_backend as ob
+    from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
+    from pdf_table_extractor.layout import LayoutRegion, OrientationPrediction, PageLayoutResult
+    from pdf_table_extractor.models import PageImage
+    from pdf_table_extractor.pdf_loader import OpenedInputPages
+    from pdf_table_extractor.pipeline import extract_tables
+
+    page_w, page_h = 1000, 1200
+    img = Image.new("RGB", (page_w, page_h), (255, 255, 255))
+    px = img.load()
+    assert px is not None
+    for y in range(140, 440, 4):
+        for x in range(100, 900, 4):
+            px[x, y] = (20, 20, 20)
+    page = PageImage(1, 0, img, page_w, page_h, "image")
+
+    prose_rows = [
+        ("The quarterly report discusses how", "Recent studies continue to demonstrate"),
+        ("market volatility affected regional", "that careful liquidity management helps"),
+        ("operating margins across several", "protect portfolios from unexpected"),
+        ("industrial sectors during the", "macroeconomic downturns throughout the"),
+        ("second half of the fiscal year.", "entire business cycle and beyond."),
+    ]
+    # ROI crop box starts at (rx1=65, ry1=105) after padding; build relative Det boxes inside ROI.
+    det_boxes_list: list[list[list[float]]] = []
+    det_texts: list[str] = []
+    for r, (left_txt, right_txt) in enumerate(prose_rows):
+        y1 = 45.0 + r * 55.0
+        det_boxes_list.append([[45.0, y1], [395.0, y1], [395.0, y1 + 18.0], [45.0, y1 + 18.0]])
+        det_texts.append(left_txt)
+        det_boxes_list.append([[475.0, y1], [825.0, y1], [825.0, y1 + 18.0], [475.0, y1 + 18.0]])
+        det_texts.append(right_txt)
+    det_boxes = np.array(det_boxes_list, dtype=np.float32)
+
+    backend = OpenCVBackend()
+    fake_det = SimpleNamespace(
+        text_det=SimpleNamespace(
+            session=lambda _b: None,
+            postprocess_op=lambda _p, _s: (np.empty((0, 4, 2)), []),
+            sorted_boxes=lambda b: b,
+        ),
+        crop_text_regions=lambda bgr_arr, boxes: [bgr_arr[0:18, 0:80] for _ in range(len(boxes))],
+    )
+    monkeypatch.setattr(
+        backend,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(predict=lambda *_p: OrientationPrediction(0, 0, 0.99)),
+    )
+    monkeypatch.setattr(
+        backend,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(
+            detect=lambda *_a, **_kw: PageLayoutResult(
+                (LayoutRegion("code", 0.85, 80.0, 120.0, 920.0, 500.0),),
+                (),
+                (),
+                (),
+            )
+        ),
+    )
+    monkeypatch.setattr(backend, "_get_det_ocr", lambda *_a, **_kw: fake_det)
+    monkeypatch.setattr(ob, "_run_direct_text_det", lambda *_a, **_kw: det_boxes)
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda crops, *_a, **_kw: (det_texts[: len(crops)], [0.96] * len(crops)),
+    )
+    monkeypatch.setattr(
+        "pdf_table_extractor.pipeline.open_input_pages",
+        lambda *_a, **_kw: OpenedInputPages(
+            total_pages=1,
+            selected_count=1,
+            estimated_ocr_pages=1,
+            source_path=Path("two_col_prose.pdf"),
+            warnings=[],
+            pages=iter([page]),
+        ),
+    )
+
+    res = extract_tables(
+        "two_col_prose.pdf",
+        ExtractionConfig(
+            device="cpu",
+            ocr_lang="en",
+            layout="auto",
+            borderless_tables=True,
+            auto_rotate=True,
+            deskew=False,
+            workers=1,
+        ),
+        backend=backend,
+    )
+    assert res.groups == []
+    assert res.zero_table_fallback_pages == 1
+    assert res.borderless_prose_rejected >= 1

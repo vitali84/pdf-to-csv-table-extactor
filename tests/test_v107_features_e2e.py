@@ -740,13 +740,34 @@ def test_real_native_script_currency_scans_ocr_classification_and_export(
     assert "'+" not in csv_eu
 
 
+def _find_sans_ttf_path() -> Path | None:
+    """Return an installed TrueType sans-serif font path (Noto or conftest fallbacks)."""
+    from tests.conftest import _FONT_CANDIDATES
+
+    for candidate in ("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", *_FONT_CANDIDATES):
+        p = Path(candidate)
+        if p.is_file():
+            return p
+    return None
+
+
+def _load_sans_font(size: int = 28) -> Any:
+    """Load a sans-serif font using NotoSans if present, falling back to conftest._load_font."""
+    from PIL import ImageFont
+
+    from tests.conftest import _load_font
+
+    font_path = _find_sans_ttf_path()
+    if font_path is not None:
+        return ImageFont.truetype(str(font_path), size=size)
+    return _load_font(size=size)
+
+
 def test_ocr_currency_repair_never_corrupts_genuine_letters() -> None:
     """Pixel-verified currency repair leaves genuine W/N/P letters and plain numbers untouched."""
-    from PIL import ImageDraw, ImageFont
+    from PIL import ImageDraw
 
-    font_path = Path("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf")
-    if not font_path.is_file():
-        pytest.skip("NotoSans-Regular.ttf not installed")
+    font = _load_sans_font(28)
 
     headers = ["Metric", "Unit", "Ref", "Val1", "Val2"]
     rows = [
@@ -758,7 +779,6 @@ def test_ocr_currency_repair_never_corrupts_genuine_letters() -> None:
     col_w = [200, 240, 160, 340, 340]
     img = Image.new("RGB", (1500, 760), (250, 248, 244))
     draw = ImageDraw.Draw(img)
-    font = ImageFont.truetype(str(font_path), 28)
     x0, y, row_h = 110, 120, 78
     total_w = sum(col_w)
     for row in [headers, *rows]:
@@ -928,9 +948,9 @@ def test_bates_stamped_straight_rotated_scan_auto_rotates_cleanly() -> None:
     from pdf_table_extractor.pdf_loader import open_input_pages
     from pdf_table_extractor.preprocess import preprocess_page
 
-    font_path = Path("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf")
-    if not font_path.is_file():
-        pytest.skip("NotoSans-Regular.ttf not installed")
+    font_path = _find_sans_ttf_path()
+    if font_path is None:
+        pytest.skip("No TrueType sans-serif font installed")
 
     # Build a genuinely 0.0°-skew 90° CW rotated raster table PDF so default `deskew=True`
     # does NOT re-warp the image or clear `has_native_text`.
@@ -1011,12 +1031,9 @@ def test_bates_stamped_straight_rotated_scan_auto_rotates_cleanly() -> None:
 
 def test_double_bordered_ghost_edge_columns_pass_strict_verification() -> None:
     """Double outer table frame creating empty edge columns must not trip OCR fill-ratio gate."""
-    from PIL import ImageDraw, ImageFont
+    from PIL import ImageDraw
 
-    font_path = Path("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf")
-    if not font_path.is_file():
-        pytest.skip("NotoSans-Regular.ttf not installed")
-    font = ImageFont.truetype(str(font_path), 28)
+    font = _load_sans_font(28)
     headers = ["Code", "Item", "Price"]
     rows = [
         ["A-101", "Valve", "$120.00"],
@@ -1060,14 +1077,30 @@ def test_double_bordered_ghost_edge_columns_pass_strict_verification() -> None:
     assert res.to_dict()["quality"]["dropped_empty_rows"] == 0
 
 
-def test_shared_backend_concurrent_rotated_extractions_thread_safe() -> None:
+def test_shared_backend_concurrent_rotated_extractions_thread_safe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Two threads sharing one OpenCVBackend on rotated scans must keep rotated_pages isolated."""
+    import threading
     from concurrent.futures import ThreadPoolExecutor
 
     from pdf_table_extractor.backends.opencv_backend import OpenCVBackend
 
     shared = OpenCVBackend()
     manifest = _load_manifest()
+
+    # Synchronize both threads at TLS rotated-page capture so they deterministically overlap.
+    overlap_barrier = threading.Barrier(2)
+    seen_tls = threading.local()
+    orig_record_rot = shared._record_rotated_page
+
+    def _synced_record_rot(rotated_page: Any) -> None:
+        orig_record_rot(rotated_page)
+        if rotated_page.rotation_angle in (90, 180, 270) and not getattr(seen_tls, "hit", False):
+            seen_tls.hit = True
+            overlap_barrier.wait(timeout=30.0)
+
+    monkeypatch.setattr(shared, "_record_rotated_page", _synced_record_rot)
 
     def _run_one(fname: str) -> tuple[dict[int, int], list[list[str]]]:
         res = extract_tables(
@@ -1091,12 +1124,9 @@ def test_shared_backend_concurrent_rotated_extractions_thread_safe() -> None:
 
 def test_four_sided_double_border_and_double_header_rule_pass_strict_verification() -> None:
     """4-sided outer double-border frame & double header rule must not trip strict verification."""
-    from PIL import ImageDraw, ImageFont
+    from PIL import ImageDraw
 
-    font_path = Path("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf")
-    if not font_path.is_file():
-        pytest.skip("NotoSans-Regular.ttf not installed")
-    font = ImageFont.truetype(str(font_path), 28)
+    font = _load_sans_font(28)
     headers = ["Code", "Item", "Price"]
     rows = [
         ["A-101", "Valve", "$120.00"],

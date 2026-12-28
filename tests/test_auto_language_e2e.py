@@ -667,9 +667,10 @@ def test_auto_detect_blurred_tilted_low_quality_jpeg_scans(
     assert res.detected_ocr_lang == lang
     assert len(res.groups) >= 1
     csv_text = "\n".join(g.to_csv_string() for g in res.groups)
-    matched = sum(1 for sub in expected_substrings if sub in csv_text)
-    assert matched >= len(expected_substrings) - 1, (
-        f"Blurred/tilted {lang} scan matched only {matched}/{len(expected_substrings)}:\n{csv_text}"
+    missing = [sub for sub in expected_substrings if sub not in csv_text]
+    assert not missing, (
+        f"Blurred/tilted {lang} scan missed {missing} "
+        f"({len(expected_substrings) - len(missing)}/{len(expected_substrings)}):\n{csv_text}"
     )
 
 
