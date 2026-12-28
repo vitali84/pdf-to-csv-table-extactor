@@ -22,6 +22,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from pdf_table_extractor._download_utils import is_offline_mode as _is_offline_mode
 from pdf_table_extractor.cv_tables import (
     DetectedGrid,
     OcrToken,
@@ -688,11 +689,6 @@ def _wants_torch_gpu(accelerator: ResolvedAccelerator) -> bool:
             ROCM_EP,
         ) and accelerator.torch_device.startswith("cuda")
     return False
-
-
-def _is_offline_mode() -> bool:
-    """Return True when `PDF2CSV_OFFLINE` disables runtime model downloads."""
-    return os.environ.get("PDF2CSV_OFFLINE", "").strip().lower() in ("1", "true", "yes")
 
 
 def _has_local_rec_model(
