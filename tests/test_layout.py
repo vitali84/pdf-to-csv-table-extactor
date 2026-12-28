@@ -761,7 +761,17 @@ def test_shared_layout_cache_no_deadlock_with_install_and_remove(
 
     in_download = threading.Event()
     allow_download_finish = threading.Event()
+    miss_waiting_on_download_lock = threading.Event()
     errors: list[BaseException] = []
+
+    real_ensure = ensure_layout_model
+
+    def _spy_ensure(key: Any, **kwargs: Any) -> Path:
+        if key == "layout":
+            miss_waiting_on_download_lock.set()
+        return real_ensure(key, **kwargs)
+
+    monkeypatch.setattr("pdf_table_extractor.layout.ensure_layout_model", _spy_ensure)
 
     def _blocking_urlopen(req: Any, **_kwargs: Any) -> _FakeHTTPResponse:
         url = req.full_url if hasattr(req, "full_url") else str(req)
@@ -797,7 +807,7 @@ def test_shared_layout_cache_no_deadlock_with_install_and_remove(
     # must NOT hold _SHARED_LAYOUT_CACHE._lock while waiting!).
     t_miss = threading.Thread(target=_run_layout_miss)
     t_miss.start()
-    time.sleep(0.05)
+    assert miss_waiting_on_download_lock.wait(timeout=2.0)
 
     # Meanwhile an unrelated cache lookup (or shared ori lookup) must NOT be stalled by the
     # download lock or cache-miss thread, and unblocking the download must not AB-BA deadlock.
@@ -3811,8 +3821,8 @@ def test_compact_col_check_is_margin_invariant_and_probe_rotation_runs_zero_tabl
 def test_streaming_multiworker_diagnostics_aggregation_matches_single_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Multi-worker streaming (`workers=2`) aggregates layout_label_counts, ocr_invoked_pages,
-    ocr_token_count, and zero_table_fallback_pages identically to `workers=1`.
+    """High #16c: Multi-worker streaming (`workers=2`) matches `workers=1` across all
+    diagnostic counters (including `borderless_prose_rejected`) and extracted rows.
     """
     _forbid_network_and_onnx(monkeypatch)
     _noop_deskew(monkeypatch)
@@ -3824,7 +3834,22 @@ def test_streaming_multiworker_diagnostics_aggregation_matches_single_worker(
             _ = score_threshold
             return PageLayoutResult((code_reg,), (), (), ())
 
-    def _fake_ocr(*_a: Any, **_kw: Any) -> list[OcrToken]:
+    def _fake_ocr(_self: OpenCVBackend, page: PageImage, *_a: Any, **_kw: Any) -> list[OcrToken]:
+        if page.page_number == 3:
+            # 2-column wrapped prose paragraphs (no numbers/currency) -> rejected as prose!
+            prose_rows = [
+                ("the quarterly newsletter highlights", "several ongoing initiatives across"),
+                ("regional operations and explains", "how community teams coordinate"),
+                ("their weekly planning sessions", "while sharing practical lessons"),
+                ("from recent field deployments", "across multiple partner sites"),
+                ("and reviewing feedback collected", "during seasonal listening tours"),
+            ]
+            toks: list[OcrToken] = []
+            for idx, (left_col, right_col) in enumerate(prose_rows):
+                y0 = 180.0 + idx * 45.0
+                toks.append(OcrToken(left_col, 80.0, y0, 360.0, y0 + 26.0, 0.98))
+                toks.append(OcrToken(right_col, 430.0, y0, 710.0, y0 + 26.0, 0.98))
+            return toks
         return [
             OcrToken("Item", 90, 180, 190, 210, 0.99),
             OcrToken("Price", 560, 180, 680, 210, 0.99),
@@ -3837,22 +3862,467 @@ def test_streaming_multiworker_diagnostics_aggregation_matches_single_worker(
     monkeypatch.setattr(OpenCVBackend, "_get_layout_detector", lambda *_a, **_kw: _CodeDet())
     monkeypatch.setattr(OpenCVBackend, "_run_selective_page_ocr", _fake_ocr)
 
-    img = _draw_bordered_grid_image(800, 1000, [], extra_ink_rects=[(90, 180, 680, 340)])
-    pages = [
-        PageImage(1, 0, img.copy(), 800, 1000, "render", has_native_text=False),
-        PageImage(2, 0, img.copy(), 800, 1000, "render", has_native_text=False),
-    ]
-    _mock_opened_pages(monkeypatch, pages, estimated_ocr_pages=2)
-    res_w2 = extract_tables(
-        "two_page_scan.pdf",
-        ExtractionConfig(
-            device="cpu", layout="auto", borderless_tables=True, auto_rotate=False, workers=2
-        ),
-        backend=OpenCVBackend(),
+    img = _draw_bordered_grid_image(800, 1000, [], extra_ink_rects=[(80, 180, 710, 420)])
+
+    def _run_with_workers(workers: int) -> ExtractionResult:
+        pages = [
+            PageImage(1, 0, img.copy(), 800, 1000, "render", has_native_text=False),
+            PageImage(2, 0, img.copy(), 800, 1000, "render", has_native_text=False),
+            PageImage(3, 0, img.copy(), 800, 1000, "render", has_native_text=False),
+        ]
+        _mock_opened_pages(monkeypatch, pages, estimated_ocr_pages=3)
+        return extract_tables(
+            "three_page_scan.pdf",
+            ExtractionConfig(
+                device="cpu",
+                layout="auto",
+                borderless_tables=True,
+                auto_rotate=False,
+                workers=workers,
+            ),
+            backend=OpenCVBackend(),
+        )
+
+    res_w1 = _run_with_workers(1)
+    res_w2 = _run_with_workers(2)
+
+    assert res_w1.layout_pages == 3
+    assert res_w1.ocr_invoked_pages == 3
+    assert res_w1.ocr_token_count == 22
+    assert res_w1.zero_table_fallback_pages == 3
+    assert res_w1.borderless_prose_rejected == 1
+    assert res_w1.layout_label_counts == {"code": 3}
+    assert len(res_w1.groups) == 1
+
+    assert res_w2.layout_pages == res_w1.layout_pages
+    assert res_w2.ocr_invoked_pages == res_w1.ocr_invoked_pages
+    assert res_w2.ocr_token_count == res_w1.ocr_token_count
+    assert res_w2.zero_table_fallback_pages == res_w1.zero_table_fallback_pages
+    assert res_w2.borderless_prose_rejected == res_w1.borderless_prose_rejected
+    assert res_w2.layout_label_counts == res_w1.layout_label_counts
+    assert [g.csv_rows() for g in res_w2.groups] == [g.csv_rows() for g in res_w1.groups]
+
+
+def test_orientation_classifier_extreme_aspect_ratio_caps_resize_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """High #1: center-cropping long axis before cv2.resize caps memory on extreme aspects."""
+    import cv2
+
+    model_file = tmp_path / "pp_lcnet_doc_ori.onnx"
+    model_file.write_bytes(b"mock-ori-model")
+
+    resize_sizes: list[tuple[int, int]] = []
+    real_resize = cv2.resize
+
+    def _spy_resize(src: np.ndarray, dsize: tuple[int, int], *args: Any, **kwargs: Any) -> Any:
+        resize_sizes.append((int(dsize[0]), int(dsize[1])))
+        return real_resize(src, dsize, *args, **kwargs)
+
+    class _FakeOriSession:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def get_inputs(self) -> list[Any]:
+            return [SimpleNamespace(name="x")]
+
+        def run(self, _out: Any, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            assert feed["x"].shape == (1, 3, 224, 224)
+            return [np.array([[0.94, 0.02, 0.02, 0.02]], dtype=np.float32)]
+
+    monkeypatch.setattr("onnxruntime.InferenceSession", _FakeOriSession)
+    monkeypatch.setattr(cv2, "resize", _spy_resize)
+
+    clf = OrientationClassifier(model_file)
+    for shape in ((100_000, 1, 3), (1, 100_000, 3), (50_000, 10, 3), (10, 50_000, 3)):
+        arr = np.full(shape, 180, dtype=np.uint8)
+        pred = clf.predict(arr)
+        assert pred.angle_deg == 0
+        assert pred.confidence == pytest.approx(0.94)
+
+    assert len(resize_sizes) == 4
+    for new_w, new_h in resize_sizes:
+        assert 224 <= new_w <= 256
+        assert 224 <= new_h <= 256
+        assert new_w * new_h * 3 <= 256 * 256 * 3
+
+
+def test_download_utils_hop_by_hop_https_redirect_handler_blocks_downgrade_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Medium #19: StrictHTTPSRedirectHandler rejects https->http->https before sending hop 2."""
+    import email.message
+    import urllib.request as _ur
+
+    from pdf_table_extractor._download_utils import (
+        StrictHTTPSRedirectHandler,
+        download_verified_file,
     )
-    assert res_w2.layout_pages == 2
-    assert res_w2.ocr_invoked_pages == 2
-    assert res_w2.ocr_token_count == 12
-    assert res_w2.zero_table_fallback_pages == 2
-    assert res_w2.layout_label_counts == {"code": 2}
-    assert len(res_w2.groups) == 1
+
+    monkeypatch.delenv("PDF2CSV_OFFLINE", raising=False)
+
+    requested_urls: list[str] = []
+    payload = b"verified-https-hop-payload"
+    payload_sha = hashlib.sha256(payload).hexdigest()
+
+    def _redirect_headers(location: str) -> email.message.Message:
+        msg = email.message.Message()
+        msg["Location"] = location
+        return msg
+
+    class _StubHTTPHandler(_ur.HTTPHandler):
+        def http_open(self, req: _ur.Request) -> Any:
+            requested_urls.append(req.full_url)
+            raise AssertionError(f"Insecure HTTP hop must never be sent: {req.full_url}")
+
+    class _StubHTTPSHandler(_ur.HTTPSHandler):
+        def https_open(self, req: _ur.Request) -> Any:
+            url = req.full_url
+            requested_urls.append(url)
+            if url == "https://start.example.com/downgrade":
+                resp = io.BytesIO(b"")
+                return self.parent.error(
+                    "http",
+                    req,
+                    resp,
+                    302,
+                    "Found",
+                    _redirect_headers("http://insecure.example.com/mid"),
+                )
+            if url == "https://start.example.com/safe":
+                resp = io.BytesIO(b"")
+                return self.parent.error(
+                    "http",
+                    req,
+                    resp,
+                    302,
+                    "Found",
+                    _redirect_headers("https://cdn.example.com/final.onnx"),
+                )
+            if url == "https://cdn.example.com/final.onnx":
+                import urllib.response as _uresp
+
+                ok_resp: Any = _uresp.addinfourl(
+                    io.BytesIO(payload), email.message.Message(), url, code=200
+                )
+                ok_resp.msg = "OK"
+                return ok_resp
+            raise AssertionError(f"Unexpected HTTPS URL requested: {url}")
+
+    real_build_opener = _ur.build_opener
+
+    def _fake_build_opener(*handlers: Any) -> Any:
+        assert any(isinstance(h, StrictHTTPSRedirectHandler) for h in handlers)
+        return real_build_opener(_StubHTTPHandler(), _StubHTTPSHandler(), *handlers)
+
+    monkeypatch.setattr(_ur, "build_opener", _fake_build_opener)
+
+    # 1. https -> http downgrade MUST be blocked before http_open is ever called.
+    target_bad = tmp_path / "downgrade.onnx"
+    with pytest.raises(RuntimeError, match="Refusing non-HTTPS redirect target"):
+        download_verified_file(
+            "https://start.example.com/downgrade",
+            target_bad,
+            expected_sha256=payload_sha,
+            max_bytes=1024,
+        )
+    assert requested_urls == ["https://start.example.com/downgrade"]
+    assert not target_bad.exists()
+    assert list(tmp_path.glob("*.part")) == []
+
+    # 2. https -> https redirect succeeds and verifies SHA-256 cleanly.
+    requested_urls.clear()
+    target_ok = tmp_path / "safe.onnx"
+    out = download_verified_file(
+        "https://start.example.com/safe",
+        target_ok,
+        expected_sha256=payload_sha,
+        max_bytes=1024,
+    )
+    assert out == target_ok
+    assert out.read_bytes() == payload
+    assert requested_urls == [
+        "https://start.example.com/safe",
+        "https://cdn.example.com/final.onnx",
+    ]
+
+
+def test_layout_detector_gpu_session_lock_serializes_concurrent_detect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Medium #21: GPU LayoutDetector serializes concurrent detect(); CPU allows parallelism."""
+    model_file = tmp_path / "egret.onnx"
+    model_file.write_bytes(b"mock-egret")
+
+    logits = np.full((1, 1, 17), -10.0, dtype=np.float32)
+    boxes = np.zeros((1, 1, 4), dtype=np.float32)
+
+    active = 0
+    max_active = 0
+    counter_lock = threading.Lock()
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    cpu_barrier = threading.Barrier(2)
+
+    class _TrackingSession:
+        def __init__(self, *_a: Any, providers: list[Any] | None = None, **_kw: Any) -> None:
+            self.is_gpu = any(
+                (p[0] if isinstance(p, tuple) else p) != CPU_EP for p in (providers or [])
+            )
+
+        def get_inputs(self) -> list[Any]:
+            return [SimpleNamespace(name="pixel_values")]
+
+        def run(self, _out: Any, _feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            nonlocal active, max_active
+            with counter_lock:
+                active += 1
+                max_active = max(max_active, active)
+            try:
+                if self.is_gpu:
+                    if not first_entered.is_set():
+                        first_entered.set()
+                        release_first.wait(timeout=2.0)
+                else:
+                    cpu_barrier.wait(timeout=2.0)
+                return [logits, boxes]
+            finally:
+                with counter_lock:
+                    active -= 1
+
+    monkeypatch.setattr("onnxruntime.InferenceSession", _TrackingSession)
+
+    # 1. GPU LayoutDetector (CUDA_EP) serializes concurrent session.run() calls.
+    gpu_acc = ResolvedAccelerator("cuda", "cuda", 0, (CUDA_EP, CPU_EP), CUDA_EP, "cuda:0")
+    gpu_det = LayoutDetector(model_file, gpu_acc)
+    assert gpu_det._gpu_lock is not None
+
+    img = np.full((64, 64, 3), 255, dtype=np.uint8)
+    start_barrier = threading.Barrier(2)
+    errs: list[BaseException] = []
+
+    def _run_gpu() -> None:
+        try:
+            start_barrier.wait(timeout=2.0)
+            gpu_det.detect(img)
+        except BaseException as exc:  # pragma: no cover
+            errs.append(exc)
+
+    t1 = threading.Thread(target=_run_gpu)
+    t2 = threading.Thread(target=_run_gpu)
+    t1.start()
+    t2.start()
+    assert first_entered.wait(timeout=2.0)
+    # Give thread 2 a moment to contend on the lock; max_active must remain 1!
+    release_first.set()
+    t1.join(timeout=3.0)
+    t2.join(timeout=3.0)
+    assert errs == []
+    assert max_active == 1
+
+    # 2. CPU LayoutDetector does NOT hold a GPU lock and permits concurrent session.run().
+    active = 0
+    max_active = 0
+    cpu_acc = ResolvedAccelerator("cpu", "cpu", 0, (CPU_EP,), CPU_EP, "cpu")
+    cpu_det = LayoutDetector(model_file, cpu_acc)
+    assert cpu_det._gpu_lock is None
+
+    def _run_cpu() -> None:
+        try:
+            cpu_det.detect(img)
+        except BaseException as exc:  # pragma: no cover
+            errs.append(exc)
+
+    c1 = threading.Thread(target=_run_cpu)
+    c2 = threading.Thread(target=_run_cpu)
+    c1.start()
+    c2.start()
+    c1.join(timeout=3.0)
+    c2.join(timeout=3.0)
+    assert errs == []
+    assert max_active == 2
+
+
+def test_normalize_rgb_image_guards_empty_dtype_and_rgba_white_composite() -> None:
+    """Low #12: _normalize_rgb_image rejects 0x0/non-uint8 cleanly & composites RGBA on white."""
+    from pdf_table_extractor.layout import _normalize_rgb_image
+
+    # Invalid empty / rank / channel shapes raise ValueError (not cv2.error).
+    for bad_shape in ((0, 0, 3), (0, 10, 3), (10, 0), (10,), (1, 10, 10, 3), (10, 10, 2)):
+        with pytest.raises(ValueError):
+            _normalize_rgb_image(np.zeros(bad_shape, dtype=np.uint8))
+
+    # Non-uint8 dtypes raise ValueError cleanly (no /255 mis-scaling or cv2.error).
+    for bad_dtype in (np.float32, np.float64, np.uint16, np.int32, np.bool_):
+        with pytest.raises(ValueError, match="uint8"):
+            _normalize_rgb_image(np.zeros((8, 8, 3), dtype=bad_dtype))
+        with pytest.raises(ValueError, match="uint8"):
+            _normalize_rgb_image(np.zeros((8, 8), dtype=bad_dtype))
+
+    # 2D grayscale & (H, W, 1) uint8 convert to (H, W, 3) RGB.
+    gray2d = np.full((4, 5), 100, dtype=np.uint8)
+    out2d = _normalize_rgb_image(gray2d)
+    assert out2d.shape == (4, 5, 3) and np.all(out2d == 100)
+    out1ch = _normalize_rgb_image(gray2d[:, :, None])
+    assert out1ch.shape == (4, 5, 3) and np.all(out1ch == 100)
+
+    # RGBA uint8 composites alpha onto white rather than dropping alpha onto black.
+    rgba = np.zeros((1, 3, 4), dtype=np.uint8)
+    rgba[0, 0] = [0, 0, 0, 0]  # fully transparent -> white
+    rgba[0, 1] = [10, 20, 30, 128]  # 50% alpha -> (132, 137, 142)
+    rgba[0, 2] = [10, 20, 30, 255]  # opaque -> (10, 20, 30)
+    out_rgba = _normalize_rgb_image(rgba)
+    assert tuple(int(v) for v in out_rgba[0, 0]) == (255, 255, 255)
+    assert tuple(int(v) for v in out_rgba[0, 1]) == (132, 137, 142)
+    assert tuple(int(v) for v in out_rgba[0, 2]) == (10, 20, 30)
+
+
+def test_shared_layout_cache_cold_start_hashes_once_and_does_not_block_unrelated_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Low #13: N concurrent cold-start threads hash SHA-256 once & don't block unrelated keys."""
+    import pdf_table_extractor.layout as layout_mod
+
+    monkeypatch.delenv("PDF2CSV_OFFLINE", raising=False)
+    monkeypatch.delenv("PDF2CSV_LAYOUT_MODEL", raising=False)
+    monkeypatch.delenv("PDF2CSV_ORI_MODEL", raising=False)
+
+    layout_bytes = b"cold-start-egret-model"
+    ori_bytes = b"cold-start-ori-model"
+    monkeypatch.setitem(
+        _LAYOUT_MODELS,
+        "layout",
+        replace(_LAYOUT_MODELS["layout"], sha256=hashlib.sha256(layout_bytes).hexdigest()),
+    )
+    monkeypatch.setitem(
+        _LAYOUT_MODELS,
+        "ori",
+        replace(_LAYOUT_MODELS["ori"], sha256=hashlib.sha256(ori_bytes).hexdigest()),
+    )
+    layout_dir = tmp_path / "layout"
+    layout_dir.mkdir(parents=True)
+    (layout_dir / _LAYOUT_MODELS["layout"].filename).write_bytes(layout_bytes)
+    (layout_dir / _LAYOUT_MODELS["ori"].filename).write_bytes(ori_bytes)
+
+    sha_calls: dict[str, int] = {}
+    sha_lock = threading.Lock()
+    real_sha = layout_mod._sha256_file
+
+    def _counting_sha(path: Path) -> str:
+        with sha_lock:
+            sha_calls[path.name] = sha_calls.get(path.name, 0) + 1
+        return real_sha(path)
+
+    monkeypatch.setattr(layout_mod, "_sha256_file", _counting_sha)
+
+    layout_init_entered = threading.Event()
+    allow_layout_init_finish = threading.Event()
+    init_counts: dict[str, int] = {}
+    init_lock = threading.Lock()
+
+    class _ControlledSession:
+        def __init__(self, path: str, **_kw: Any) -> None:
+            name = Path(path).name
+            with init_lock:
+                init_counts[name] = init_counts.get(name, 0) + 1
+            if "egret" in name:
+                layout_init_entered.set()
+                assert allow_layout_init_finish.wait(timeout=3.0), (
+                    "Layout init stalled waiting on unrelated ori lookup"
+                )
+            self._inp = "pixel_values" if "egret" in name else "x"
+
+        def get_inputs(self) -> list[Any]:
+            return [SimpleNamespace(name=self._inp)]
+
+    monkeypatch.setattr("onnxruntime.InferenceSession", _ControlledSession)
+
+    acc = ResolvedAccelerator("cpu", "cpu", 0, (CPU_EP,), CPU_EP, "cpu")
+    n_threads = 6
+    barrier = threading.Barrier(n_threads)
+    detectors: list[LayoutDetector] = []
+    det_lock = threading.Lock()
+    errors: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            barrier.wait(timeout=3.0)
+            det = get_shared_layout_detector(acc, lang_dir=tmp_path)
+            with det_lock:
+                detectors.append(det)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(n_threads)]
+    for t in threads:
+        t.start()
+
+    assert layout_init_entered.wait(timeout=3.0)
+
+    # While layout InferenceSession init is blocked, unrelated `ori` cold-start MUST complete!
+    ori_clf = get_shared_orientation_classifier(lang_dir=tmp_path)
+    assert isinstance(ori_clf, OrientationClassifier)
+
+    allow_layout_init_finish.set()
+    for t in threads:
+        t.join(timeout=3.0)
+
+    assert errors == []
+    assert len(detectors) == n_threads
+    assert all(d is detectors[0] for d in detectors)
+    assert sha_calls[_LAYOUT_MODELS["layout"].filename] == 1
+    assert init_counts[_LAYOUT_MODELS["layout"].filename] == 1
+    assert sha_calls[_LAYOUT_MODELS["ori"].filename] == 1
+    assert init_counts[_LAYOUT_MODELS["ori"].filename] == 1
+
+
+def test_layout_and_ori_malformed_onnx_outputs_handled_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M25 / Low #18: malformed ONNX output shapes, invalid class IDs, and degenerate boxes."""
+    ori_file = tmp_path / "ori.onnx"
+    ori_file.write_bytes(b"ori")
+    egret_file = tmp_path / "egret.onnx"
+    egret_file.write_bytes(b"egret")
+
+    ori_output: list[np.ndarray] = [np.array([[0.5, 0.5]], dtype=np.float32)]
+    layout_outputs: list[np.ndarray] = [np.zeros((1, 2, 17), dtype=np.float32)]
+
+    class _MalformedSession:
+        def __init__(self, path: str, **_kw: Any) -> None:
+            self._is_ori = "ori" in Path(path).name
+
+        def get_inputs(self) -> list[Any]:
+            return [SimpleNamespace(name="x" if self._is_ori else "pixel_values")]
+
+        def run(self, _out: Any, _feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            return ori_output if self._is_ori else layout_outputs
+
+    monkeypatch.setattr("onnxruntime.InferenceSession", _MalformedSession)
+    rgb = np.full((64, 64, 3), 255, dtype=np.uint8)
+
+    # 1. OrientationClassifier with < 4 classes raises RuntimeError; NaN falls back to 0/0.0.
+    clf = OrientationClassifier(ori_file)
+    with pytest.raises(RuntimeError, match="expected >= 4 classes"):
+        clf.predict(rgb)
+    ori_output = [np.array([[np.nan, 0.1, 0.2, 0.3]], dtype=np.float32)]
+    assert clf.predict(rgb) == OrientationPrediction(0, 0, 0.0)
+
+    # 2. LayoutDetector with < 2 outputs raises RuntimeError.
+    det = LayoutDetector(egret_file)
+    with pytest.raises(RuntimeError, match="Expected >= 2 outputs"):
+        det.detect(rgb)
+
+    # 3. Out-of-range class ID (> 16) and degenerate zero-area boxes are skipped cleanly.
+    bad_logits = np.full((1, 3, 20), -10.0, dtype=np.float32)
+    bad_logits[0, 0, 19] = 5.0  # class_id=19 >= len(LAYOUT_LABELS) -> skipped
+    bad_logits[0, 1, 8] = 5.0  # valid table class, but zero-width box -> skipped
+    bad_logits[0, 2, 8] = 5.0  # valid table class & valid box -> kept
+    bad_boxes = np.array(
+        [[[0.5, 0.5, 0.2, 0.2], [0.5, 0.5, 0.0, 0.2], [0.5, 0.5, 0.4, 0.4]]],
+        dtype=np.float32,
+    )
+    layout_outputs = [bad_logits, bad_boxes]
+    res = det.detect(rgb, score_threshold=0.45)
+    assert len(res.regions) == 1
+    assert res.tables[0].label == "table"

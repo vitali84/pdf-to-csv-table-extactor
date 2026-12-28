@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
+import os
+import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -43,6 +47,55 @@ runner = CliRunner()
 
 def _cpu_acc() -> ResolvedAccelerator:
     return ResolvedAccelerator("cpu", "cpu", 0, (CPU_EP,), CPU_EP, "cpu")
+
+
+class _FakeLangHTTPResponse:
+    """Minimal streaming HTTP response context manager for verified language downloads."""
+
+    def __init__(self, payload: bytes, *, final_url: str | None = None) -> None:
+        self._buf = io.BytesIO(payload)
+        self._final_url = final_url
+
+    def read(self, n: int = -1) -> bytes:
+        return self._buf.read(n)
+
+    def geturl(self) -> str:
+        return self._final_url or "https://www.modelscope.cn/mock"
+
+    def __enter__(self) -> _FakeLangHTTPResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+def _mock_verified_rapidocr_http(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    payload_bytes: bytes = b"verified-mock-rapidocr-weight",
+) -> list[str]:
+    """Patch RapidOCR model SHA-256 metadata + `urllib.request.urlopen` for offline unit tests."""
+    from rapidocr.inference_engine.base import InferSession
+
+    monkeypatch.delenv("PDF2CSV_OFFLINE", raising=False)
+    downloaded_urls: list[str] = []
+    expected_sha = hashlib.sha256(payload_bytes).hexdigest()
+    real_get_url = InferSession.get_model_url
+
+    def _patched_get_model_url(file_info: Any) -> dict[str, str]:
+        info = dict(real_get_url(file_info))
+        if info.get("SHA256"):
+            info["SHA256"] = expected_sha
+        return info
+
+    def _fake_urlopen(req: Any, **_kwargs: Any) -> _FakeLangHTTPResponse:
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        downloaded_urls.append(url)
+        return _FakeLangHTTPResponse(payload_bytes, final_url=url)
+
+    monkeypatch.setattr(InferSession, "get_model_url", staticmethod(_patched_get_model_url))
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    return downloaded_urls
 
 
 def test_parse_language_spec_aliases_and_multi_lang() -> None:
@@ -302,14 +355,7 @@ def test_install_builtin_rapidocr_language_and_offline_lookup(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     lang_dir = tmp_path / "managed_langs"
-    downloaded_urls: list[str] = []
-
-    def _fake_download(inp: Any) -> None:
-        downloaded_urls.append(inp.file_url)
-        Path(inp.save_path).parent.mkdir(parents=True, exist_ok=True)
-        Path(inp.save_path).write_bytes(b"cached-onnx-model")
-
-    monkeypatch.setattr("rapidocr.utils.download_file.DownloadFile.run", _fake_download)
+    downloaded_urls = _mock_verified_rapidocr_http(monkeypatch, payload_bytes=b"cached-onnx-model")
 
     paths = install_language("ru", lang_dir=lang_dir, include_base_models=True)
     assert len(paths) >= 2  # rec + det (unused cls model is intentionally skipped)
@@ -460,21 +506,21 @@ def test_live_german_and_custom_onnx_pack_extraction(tmp_path: Path) -> None:
         (get_languages_dir() / "rapidocr").glob("*latin*rec*.onnx"),
         None,
     ) or next(_rapidocr_default_models_dir().glob("*latin*rec*.onnx"), None)
-    if latin_onnx is not None:
-        custom_dir = tmp_path / "custom_lang_dir"
-        add_custom_language(
-            "de_custom",
-            name="Custom German Pack",
-            model_path=latin_onnx,
-            lang_dir=custom_dir,
-        )
-        res_custom = extract_tables(
-            pdf_path,
-            ExtractionConfig(ocr_lang="de_custom", lang_dir=custom_dir, device="cpu"),
-        )
-        assert res_custom.warnings == []
-        assert len(res_custom.groups) == 1
-        assert len(res_custom.groups[0].rows) == 2
+    assert latin_onnx is not None, "Expected cached *latin*rec*.onnx after running ocr_lang='de'"
+    custom_dir = tmp_path / "custom_lang_dir"
+    add_custom_language(
+        "de_custom",
+        name="Custom German Pack",
+        model_path=latin_onnx,
+        lang_dir=custom_dir,
+    )
+    res_custom = extract_tables(
+        pdf_path,
+        ExtractionConfig(ocr_lang="de_custom", lang_dir=custom_dir, device="cpu"),
+    )
+    assert res_custom.warnings == []
+    assert len(res_custom.groups) == 1
+    assert len(res_custom.groups[0].rows) == 2
 
 
 def test_language_pack_security_path_traversal_symlinks_and_atomic_install(
@@ -580,11 +626,7 @@ def test_language_pack_security_path_traversal_symlinks_and_atomic_install(
     (cwd_dir / "de").write_text("stray file", encoding="utf-8")
     monkeypatch.chdir(cwd_dir)
 
-    def _fake_dl(inp: Any) -> None:
-        Path(inp.save_path).parent.mkdir(parents=True, exist_ok=True)
-        Path(inp.save_path).write_bytes(b"mock-dl")
-
-    monkeypatch.setattr("rapidocr.utils.download_file.DownloadFile.run", _fake_dl)
+    _mock_verified_rapidocr_http(monkeypatch, payload_bytes=b"mock-dl")
     dl_paths = install_language("de", lang_dir=lang_dir, include_base_models=False)
     assert any(p.suffix == ".onnx" for p in dl_paths)
     with pytest.warns(UserWarning, match="shared model"):
@@ -686,11 +728,7 @@ def test_review_fixes_copy_files_torch_engine_custom_lang_rec_and_empty_manifest
         install_language_pack_from_path(empty_pack_dir, lang_dir=lang_dir)
 
     # 5. install_language supports engine='torch' and 'both' (including ONNX fallback for 'el').
-    def _fake_dl(inp: Any) -> None:
-        Path(inp.save_path).parent.mkdir(parents=True, exist_ok=True)
-        Path(inp.save_path).write_bytes(b"mock-weight")
-
-    monkeypatch.setattr("rapidocr.utils.download_file.DownloadFile.run", _fake_dl)
+    _mock_verified_rapidocr_http(monkeypatch, payload_bytes=b"mock-weight")
     torch_paths = install_language("en", lang_dir=lang_dir, engine="torch")
     assert any(p.name.endswith(".pth") and "rec" in p.name for p in torch_paths)
     assert any(p.name.endswith(".pth") and "det" in p.name for p in torch_paths)
@@ -719,12 +757,7 @@ def test_list_and_remove_language_support_torch_and_both_weights(
         lambda: tmp_path / "empty_pkg_models",
     )
 
-    def _fake_dl(inp: Any) -> None:
-        p = Path(inp.save_path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(b"mock-weight-payload")
-
-    monkeypatch.setattr("rapidocr.utils.download_file.DownloadFile.run", _fake_dl)
+    _mock_verified_rapidocr_http(monkeypatch, payload_bytes=b"mock-weight-payload")
 
     # 1. Torch-only install for 'ru' must show installed=True in list_languages and delete cleanly.
     ru_paths = install_language("ru", lang_dir=lang_dir, include_base_models=False, engine="torch")
@@ -756,3 +789,380 @@ def test_list_and_remove_language_support_torch_and_both_weights(
         assert remove_language("de", lang_dir=lang_dir) is True
     assert all(not p.exists() for p in de_paths)
     assert {s.code: s for s in list_languages(lang_dir)}["de"].installed is False
+
+
+def test_install_language_verifies_sha256_on_fresh_and_cached_and_atomic_dict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """High #3: install_language verifies SHA-256 on fresh & cached files, writes dict atomically,
+    and rejects non-HTTPS redirects & oversized payloads.
+    """
+    import http.client
+
+    from rapidocr.inference_engine.base import InferSession
+
+    monkeypatch.delenv("PDF2CSV_OFFLINE", raising=False)
+    lang_dir = tmp_path / "verified_langs"
+
+    # 1. Tampered fresh download fails SHA-256 verification and leaves zero files/parts behind.
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, **_kw: _FakeLangHTTPResponse(
+            b"tampered-bytes",
+            final_url=req.full_url if hasattr(req, "full_url") else str(req),
+        ),
+    )
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        install_language("de", lang_dir=lang_dir, include_base_models=False)
+    rapid_dir = lang_dir / "rapidocr"
+    assert (list(rapid_dir.glob("*")) if rapid_dir.exists() else []) == []
+
+    # 2. Pre-existing corrupted cached file is caught by SHA-256 check and replaced atomically.
+    good_payload = b"good-verified-latin-onnx"
+    _mock_verified_rapidocr_http(monkeypatch, payload_bytes=good_payload)
+    rapid_dir.mkdir(parents=True, exist_ok=True)
+    cached_latin = rapid_dir / "latin_PP-OCRv5_rec_mobile.onnx"
+    cached_latin.write_bytes(b"corrupted-preexisting-garbage")
+
+    installed = install_language("de", lang_dir=lang_dir, include_base_models=False)
+    assert installed == [cached_latin]
+    assert cached_latin.read_bytes() == good_payload
+    assert list(rapid_dir.glob("*.part")) == []
+
+    # 3. Non-HTTPS redirect rejected on install_language.
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *_a, **_kw: _FakeLangHTTPResponse(
+            good_payload, final_url="http://insecure.example.com/model.onnx"
+        ),
+    )
+    with pytest.raises(RuntimeError, match="non-HTTPS redirect"):
+        install_language("ru", lang_dir=lang_dir, include_base_models=False)
+
+    # 4. Interrupted dict_url download cleans up `.part` and leaves no truncated dict file.
+    torch_payload = b"valid-torch-weight"
+    expected_sha = hashlib.sha256(torch_payload).hexdigest()
+    real_get_url = InferSession.get_model_url
+
+    def _patched_url(file_info: Any) -> dict[str, str]:
+        info = dict(real_get_url(file_info))
+        if info.get("SHA256"):
+            info["SHA256"] = expected_sha
+        return info
+
+    class _InterruptedDictResp:
+        def __init__(self, url: str) -> None:
+            self._url = url
+            self._n = 0
+
+        def geturl(self) -> str:
+            return self._url
+
+        def read(self, _n: int = -1) -> bytes:
+            self._n += 1
+            if self._n == 1:
+                return b"partial-dict"
+            raise http.client.IncompleteRead(b"partial-dict", expected=100)
+
+        def __enter__(self) -> _InterruptedDictResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def _fail_on_dict(req: Any, **_kw: Any) -> Any:
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if url.endswith(".txt"):
+            return _InterruptedDictResp(url)
+        return _FakeLangHTTPResponse(torch_payload, final_url=url)
+
+    monkeypatch.setattr(InferSession, "get_model_url", staticmethod(_patched_url))
+    monkeypatch.setattr(urllib.request, "urlopen", _fail_on_dict)
+    with pytest.raises(RuntimeError, match="Failed to download"):
+        install_language("de", lang_dir=lang_dir, include_base_models=False, engine="torch")
+    assert not (rapid_dir / "latin_dict.txt").exists()
+    assert list(rapid_dir.glob("*.part")) == []
+
+
+def test_offline_mode_enforced_across_languages_and_extract_tables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sample_test_pdf: Path
+) -> None:
+    """High #4: PDF2CSV_OFFLINE=1 blocks network downloads across languages.py & extract_tables."""
+    from pdf_table_extractor.languages import (
+        _BUILTIN_EXTERNAL_MODELS,
+        ensure_external_builtin_model,
+    )
+
+    isolated_dir = tmp_path / "offline_empty"
+    monkeypatch.setenv("PDF2CSV_OFFLINE", "1")
+    monkeypatch.setattr(
+        "pdf_table_extractor.languages._rapidocr_default_models_dir",
+        lambda: tmp_path / "no_default_models",
+    )
+
+    def _forbid_net(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("Network must never be called when PDF2CSV_OFFLINE=1")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_net)
+
+    # 1. ensure_external_builtin_model fails cleanly offline without creating directories.
+    with pytest.raises(RuntimeError, match="PDF2CSV_OFFLINE"):
+        ensure_external_builtin_model("he", lang_dir=isolated_dir)
+    assert not isolated_dir.exists()
+
+    # Corrupted cached external file also fails cleanly offline.
+    rapid_dir = isolated_dir / "rapidocr"
+    rapid_dir.mkdir(parents=True)
+    he_spec = _BUILTIN_EXTERNAL_MODELS["he"]
+    (rapid_dir / he_spec.model_filename).write_bytes(b"corrupt-he")
+    (rapid_dir / he_spec.keys_filename).write_bytes(b"corrupt-keys")
+    with pytest.raises(RuntimeError, match="failed SHA-256 verification.*PDF2CSV_OFFLINE"):
+        ensure_external_builtin_model("he", lang_dir=isolated_dir)
+
+    # 2. resolve_rapidocr_config fails cleanly offline for missing models across all branches.
+    empty2 = tmp_path / "offline_empty2"
+    for lang_spec in ("auto", "en", "ru", "he", "unknown_xyz"):
+        with pytest.raises(RuntimeError, match="PDF2CSV_OFFLINE"):
+            resolve_rapidocr_config(lang_spec, lang_dir=empty2)
+
+    # 3. E2E extract_tables fails cleanly with PDF2CSV_OFFLINE=1 when required model is uncached.
+    with pytest.raises(RuntimeError, match="PDF2CSV_OFFLINE"):
+        extract_tables(
+            sample_test_pdf,
+            ExtractionConfig(device="cpu", ocr_lang="ru", lang_dir=empty2),
+        )
+
+
+def test_read_only_lang_dir_custom_rapidocr_fields_dot_backups_bom_and_shape_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """High #13/Low #9, Medium #10/#11/#12, Low #10."""
+    from dataclasses import replace
+
+    from rapidocr import LangRec
+
+    from pdf_table_extractor.languages import (
+        _BUILTIN_EXTERNAL_MODELS,
+        _packs_mtime_signature,
+        count_script_chars,
+        detect_non_v6_script_from_text,
+        ensure_external_builtin_model,
+        load_installed_languages,
+    )
+
+    monkeypatch.delenv("PDF2CSV_OFFLINE", raising=False)
+
+    # 1. High #13 / Low #9: BOM U+FEFF must NOT count as Arabic; U+FEFC still counts.
+    assert count_script_chars("\ufeff" * 5, "ar") == 0
+    assert detect_non_v6_script_from_text("\ufeff" * 4 + "Hello World") is None
+    assert count_script_chars("\ufefc", "ar") == 1
+
+    # 2. Medium #10: Read-only PDF2CSV_LANG_DIR resolves cached det_model_path & unknown fallback
+    #    from default RapidOCR models dir, and ensure_external_builtin_model defers mkdir on hit.
+    fake_pkg_models = tmp_path / "pkg_models"
+    fake_pkg_models.mkdir()
+    pkg_det = fake_pkg_models / "PP-OCRv6_det_small.onnx"
+    pkg_en = fake_pkg_models / "PP-OCRv6_rec_small.onnx"
+    pkg_det.write_bytes(b"pkg-det")
+    pkg_en.write_bytes(b"pkg-en")
+    monkeypatch.setattr(
+        "pdf_table_extractor.languages._rapidocr_default_models_dir",
+        lambda: fake_pkg_models,
+    )
+
+    ro_dir = tmp_path / "readonly_lang_dir"
+    ro_dir.mkdir()
+    # Intentionally no `rapidocr/` subdir inside `ro_dir`; make read-only on POSIX.
+    ro_dir.chmod(0o555)
+    try:
+        res_auto = resolve_rapidocr_config("auto", lang_dir=ro_dir)
+        assert res_auto.model_path == pkg_en
+        assert res_auto.det_model_path == pkg_det
+
+        res_en = resolve_rapidocr_config("en", lang_dir=ro_dir)
+        assert res_en.model_path == pkg_en
+        assert res_en.det_model_path == pkg_det
+
+        res_unknown = resolve_rapidocr_config("zz_unknown", lang_dir=ro_dir)
+        assert res_unknown.model_path == pkg_en
+        assert res_unknown.det_model_path == pkg_det
+        assert any("falling back to English" in w for w in res_unknown.warnings)
+    finally:
+        ro_dir.chmod(0o755)
+
+    # Pre-cached valid external Hebrew model inside a read-only dir skips mkdir completely!
+    ro_ext = tmp_path / "readonly_ext"
+    ro_ext_rapid = ro_ext / "rapidocr"
+    ro_ext_rapid.mkdir(parents=True)
+    he_m_bytes = b"valid-he-model"
+    he_k_bytes = b"valid-he-keys"
+    monkeypatch.setitem(
+        _BUILTIN_EXTERNAL_MODELS,
+        "he",
+        replace(
+            _BUILTIN_EXTERNAL_MODELS["he"],
+            model_sha256=hashlib.sha256(he_m_bytes).hexdigest(),
+            keys_sha256=hashlib.sha256(he_k_bytes).hexdigest(),
+        ),
+    )
+    he_spec = _BUILTIN_EXTERNAL_MODELS["he"]
+    (ro_ext_rapid / he_spec.model_filename).write_bytes(he_m_bytes)
+    (ro_ext_rapid / he_spec.keys_filename).write_bytes(he_k_bytes)
+    ro_ext_rapid.chmod(0o555)
+    ro_ext.chmod(0o555)
+    try:
+        m_p, k_p = ensure_external_builtin_model("he", lang_dir=ro_ext)
+        assert m_p == ro_ext_rapid / he_spec.model_filename
+        assert k_p == ro_ext_rapid / he_spec.keys_filename
+    finally:
+        ro_ext.chmod(0o755)
+        ro_ext_rapid.chmod(0o755)
+
+    # 3. Medium #11: Custom pack using `rapidocr_lang` forwards det/keys/shape/pad.
+    custom_det = tmp_path / "c_det.onnx"
+    custom_keys = tmp_path / "c_keys.txt"
+    custom_det.write_bytes(b"det")
+    custom_keys.write_text("a\nb\n", encoding="utf-8")
+    register_language(
+        LanguagePack(
+            code="custom_latin_opts",
+            name="Custom Latin Opts",
+            rapidocr_lang="LATIN",
+            det_model_path=custom_det,
+            keys_path=custom_keys,
+            rec_img_shape=(3, 48, 320),
+            rec_pad_mode="white",
+        )
+    )
+    try:
+        res_opts = resolve_rapidocr_config("custom_latin_opts", lang_dir=tmp_path)
+        assert res_opts.lang_rec == LangRec.LATIN
+        assert res_opts.det_model_path == custom_det
+        assert res_opts.keys_path == custom_keys
+        assert res_opts.rec_img_shape == (3, 48, 320)
+        assert res_opts.rec_pad_mode == "white"
+    finally:
+        assert unregister_language("custom_latin_opts") is True
+
+    # 4. Medium #12: Leftover dot-prefixed backup dirs are ignored by loader & mtime signature.
+    packs_lang_dir = tmp_path / "dot_packs"
+    bak_dir = packs_lang_dir / "packs" / ".ghost_bak_999_deadbeef"
+    bak_dir.mkdir(parents=True)
+    (bak_dir / "rec.onnx").write_bytes(b"old")
+    (bak_dir / "language.json").write_text(
+        json.dumps({"code": "ghost", "model_path": "rec.onnx"}), encoding="utf-8"
+    )
+    assert load_installed_languages(packs_lang_dir) == []
+    sig = _packs_mtime_signature(packs_lang_dir / "packs")
+    assert sig is not None and sig[1] == ()
+
+    # 5. Low #10: LanguagePack.from_dict rejects non-positive / invalid rec_img_shape.
+    for bad_shape in ([3, 0, -1], [3, -48, 320], [2, 48, 320], [True, 48, 320], [3, 48], "bad", []):
+        with pytest.raises(ValueError, match="Invalid rec_img_shape"):
+            LanguagePack.from_dict(
+                {"code": "badshape", "rapidocr_lang": "LATIN", "rec_img_shape": bad_shape}
+            )
+    good_pack = LanguagePack.from_dict(
+        {"code": "okshape", "rapidocr_lang": "LATIN", "rec_img_shape": [3, 48, 320]}
+    )
+    assert good_pack.rec_img_shape == (3, 48, 320)
+
+
+def test_language_pack_m25_security_and_rollback_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M25 + H16d: root-symlink, backslash traversal, malformed manifests, and atomic rollback."""
+    from pdf_table_extractor import languages as langs_mod
+
+    lang_dir = tmp_path / "m25_langs"
+
+    # 1. Invalid code in LanguagePack.from_dict.
+    with pytest.raises(ValueError, match="Invalid language code"):
+        LanguagePack.from_dict({"code": "INVALID CODE!"})
+
+    # 2. Root-symlink source directory is rejected.
+    real_dir = tmp_path / "real_pack"
+    real_dir.mkdir()
+    (real_dir / "language.json").write_text(
+        json.dumps({"code": "symroot", "rapidocr_lang": "LATIN"}), encoding="utf-8"
+    )
+    root_symlink = tmp_path / "link_pack"
+    root_symlink.symlink_to(real_dir)
+    with pytest.raises(ValueError, match="Symlinks are not allowed as language pack source"):
+        install_language_pack_from_path(root_symlink, lang_dir=lang_dir)
+
+    # 3. Windows-backslash traversal in language.json AND ZIP entries rejected on all platforms.
+    bs_manifest_zip = tmp_path / "bs_manifest.zip"
+    with zipfile.ZipFile(bs_manifest_zip, "w") as zf:
+        zf.writestr(
+            "pack/language.json",
+            json.dumps({"code": "win_esc", "model_path": "..\\..\\evil.onnx"}),
+        )
+    with pytest.raises(ValueError, match="Unsafe path escaping pack directory"):
+        install_language_pack_from_path(bs_manifest_zip, lang_dir=lang_dir)
+
+    bs_entry_zip = tmp_path / "bs_entry.zip"
+    with zipfile.ZipFile(bs_entry_zip, "w") as zf:
+        zf.writestr("..\\..\\evil.onnx", "boom")
+    with pytest.raises(ValueError, match="Unsafe path in language pack archive"):
+        install_language_pack_from_path(bs_entry_zip, lang_dir=lang_dir)
+
+    # 4. ZIP file entry resolving to work_root ("."), missing language.json, non-dict manifest,
+    #    and missing referenced model file.
+    dot_zip = tmp_path / "dot_entry.zip"
+    with zipfile.ZipFile(dot_zip, "w") as zf:
+        zf.writestr(".", "not-a-dir")
+    with pytest.raises(ValueError, match="Unsafe path in language pack archive"):
+        install_language_pack_from_path(dot_zip, lang_dir=lang_dir)
+
+    no_manifest_zip = tmp_path / "no_manifest.zip"
+    with zipfile.ZipFile(no_manifest_zip, "w") as zf:
+        zf.writestr("readme.txt", "hi")
+    with pytest.raises(ValueError, match="does not contain a `language.json`"):
+        install_language_pack_from_path(no_manifest_zip, lang_dir=lang_dir)
+
+    no_manifest_dir = tmp_path / "no_manifest_dir"
+    no_manifest_dir.mkdir()
+    with pytest.raises(ValueError, match="does not contain a `language.json`"):
+        install_language_pack_from_path(no_manifest_dir, lang_dir=lang_dir)
+
+    nondict_dir = tmp_path / "nondict_dir"
+    nondict_dir.mkdir()
+    (nondict_dir / "language.json").write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="must contain a JSON object"):
+        install_language_pack_from_path(nondict_dir, lang_dir=lang_dir)
+
+    missing_ref_dir = tmp_path / "missing_ref_dir"
+    missing_ref_dir.mkdir()
+    (missing_ref_dir / "language.json").write_text(
+        json.dumps({"code": "miss_m", "model_path": "absent.onnx"}), encoding="utf-8"
+    )
+    with pytest.raises(FileNotFoundError, match="Language pack missing model_path"):
+        install_language_pack_from_path(missing_ref_dir, lang_dir=lang_dir)
+
+    # 5. Atomic swap rollback restores previous pack intact when second os.replace fails.
+    dst_dir = lang_dir / "packs" / "rollback_lang"
+    dst_dir.mkdir(parents=True)
+    (dst_dir / "marker.txt").write_text("old-version", encoding="utf-8")
+    staged_dir = lang_dir / "packs" / ".staged_rollback"
+    staged_dir.mkdir(parents=True)
+    (staged_dir / "marker.txt").write_text("new-version", encoding="utf-8")
+
+    real_replace = langs_mod._replace_file_with_retry
+    calls = 0
+
+    def _fail_second_replace(src: Path, dst: Path) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("simulated atomic swap failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(langs_mod, "_replace_file_with_retry", _fail_second_replace)
+    with pytest.raises(OSError, match="simulated atomic swap failure"):
+        langs_mod._swap_directory_atomically(staged_dir, dst_dir)
+    assert dst_dir.is_dir()
+    assert (dst_dir / "marker.txt").read_text(encoding="utf-8") == "old-version"
+    assert os.listdir(lang_dir / "packs")  # restored cleanly without corrupting dst_dir

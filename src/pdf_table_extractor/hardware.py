@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import importlib.util
 import os
 import platform
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +23,148 @@ CUDA_EP = "CUDAExecutionProvider"
 MIGRAPHX_EP = "MIGraphXExecutionProvider"
 ROCM_EP = "ROCMExecutionProvider"
 CPU_EP = "CPUExecutionProvider"
+
+_GPU_PROBE_CACHE_LOCK = threading.Lock()
+_CUDA_PROBE_CACHE: dict[tuple[str | None, int], int] = {}
+_ROCM_PROBE_CACHE: dict[tuple[str | None, str | None, int], int] = {}
+
+
+def _clear_gpu_probe_cache() -> None:
+    """Clear cached runtime CUDA/ROCm ctypes device counts (for tests)."""
+    with _GPU_PROBE_CACHE_LOCK:
+        _CUDA_PROBE_CACHE.clear()
+        _ROCM_PROBE_CACHE.clear()
+
+
+def _parse_visible_devices_limit(raw: str | None) -> int | None:
+    """Parse `CUDA_VISIBLE_DEVICES` / `HIP_VISIBLE_DEVICES` / `ROCR_VISIBLE_DEVICES`.
+
+    Returns `None` if unset, `0` when GPUs are explicitly masked (`""`, `"-1"`, `"none"`,
+    `"NoDevFiles"`), or the count of visible device tokens otherwise.
+    """
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return 0
+    count = 0
+    for part in stripped.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        low = tok.lower()
+        if low in ("none", "nodevfiles"):
+            break
+        try:
+            if int(tok) < 0:
+                break
+        except ValueError:
+            pass
+        count += 1
+    return count
+
+
+def _rocm_visible_devices_limit() -> int | None:
+    hip_limit = _parse_visible_devices_limit(os.environ.get("HIP_VISIBLE_DEVICES"))
+    rocr_limit = _parse_visible_devices_limit(os.environ.get("ROCR_VISIBLE_DEVICES"))
+    if hip_limit == 0 or rocr_limit == 0:
+        return 0
+    limits = [lim for lim in (hip_limit, rocr_limit) if lim is not None]
+    return min(limits) if limits else None
+
+
+def _probe_cuda_runtime_count() -> int:
+    """Probe live NVIDIA CUDA device count via `libcuda` (`cuInit` + `cuDeviceGetCount`)."""
+    env_raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    env_limit = _parse_visible_devices_limit(env_raw)
+    if env_limit == 0:
+        return 0
+
+    cache_key = (env_raw, id(ctypes.CDLL))
+    with _GPU_PROBE_CACHE_LOCK:
+        cached = _CUDA_PROBE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    count = 0
+    lib_names = ("nvcuda.dll",) if sys.platform == "win32" else ("libcuda.so.1", "libcuda.so")
+    for lib_name in lib_names:
+        try:
+            lib = ctypes.CDLL(lib_name)
+        except OSError:
+            continue
+        try:
+            cu_init = lib.cuInit
+            if hasattr(cu_init, "argtypes"):
+                cu_init.argtypes = [ctypes.c_uint]
+                cu_init.restype = ctypes.c_int
+            if int(cu_init(0)) != 0:
+                count = 0
+                break
+            cu_get_count = lib.cuDeviceGetCount
+            if hasattr(cu_get_count, "argtypes"):
+                cu_get_count.argtypes = [ctypes.POINTER(ctypes.c_int)]
+                cu_get_count.restype = ctypes.c_int
+            c_cnt = ctypes.c_int(0)
+            if int(cu_get_count(ctypes.byref(c_cnt))) == 0:
+                count = max(0, int(c_cnt.value))
+            break
+        except (AttributeError, OSError, TypeError, ValueError):
+            count = 0
+            break
+
+    if env_limit is not None:
+        count = min(count, env_limit)
+
+    with _GPU_PROBE_CACHE_LOCK:
+        _CUDA_PROBE_CACHE[cache_key] = count
+    return count
+
+
+def _probe_rocm_runtime_count() -> int:
+    """Probe live AMD ROCm/HIP device count via `libamdhip64` (`hipGetDeviceCount`)."""
+    hip_raw = os.environ.get("HIP_VISIBLE_DEVICES")
+    rocr_raw = os.environ.get("ROCR_VISIBLE_DEVICES")
+    env_limit = _rocm_visible_devices_limit()
+    if env_limit == 0:
+        return 0
+
+    cache_key = (hip_raw, rocr_raw, id(ctypes.CDLL))
+    with _GPU_PROBE_CACHE_LOCK:
+        cached = _ROCM_PROBE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    count = 0
+    lib_names = (
+        ("amdhip64.dll",)
+        if sys.platform == "win32"
+        else ("libamdhip64.so", "libamdhip64.so.6", "libamdhip64.so.5")
+    )
+    for lib_name in lib_names:
+        try:
+            lib = ctypes.CDLL(lib_name)
+        except OSError:
+            continue
+        try:
+            hip_get_count = lib.hipGetDeviceCount
+            if hasattr(hip_get_count, "argtypes"):
+                hip_get_count.argtypes = [ctypes.POINTER(ctypes.c_int)]
+                hip_get_count.restype = ctypes.c_int
+            c_cnt = ctypes.c_int(0)
+            if int(hip_get_count(ctypes.byref(c_cnt))) == 0:
+                count = max(0, int(c_cnt.value))
+            break
+        except (AttributeError, OSError, TypeError, ValueError):
+            count = 0
+            break
+
+    if env_limit is not None:
+        count = min(count, env_limit)
+
+    with _GPU_PROBE_CACHE_LOCK:
+        _ROCM_PROBE_CACHE[cache_key] = count
+    return count
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +185,9 @@ class HardwareReport:
     gpu_names: tuple[str, ...]
     recommended_device: ResolvedDevice
     available_backends: dict[str, bool] = field(default_factory=dict)
+    gpu_count: int | None = None
+    cuda_device_count: int | None = None
+    rocm_device_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,8 +253,11 @@ def _read_cgroup_cpu_limit(
         if rel_path:
             rel = rel_path.strip().lstrip("/")
             if rel:
-                leaf = (resolved_root / rel).resolve()
-                if leaf.is_relative_to(resolved_root):
+                try:
+                    leaf: Path | None = (resolved_root / rel).resolve()
+                except OSError:
+                    leaf = None
+                if leaf is not None and leaf.is_relative_to(resolved_root):
                     cur = leaf
                     while True:
                         dirs.append(cur)
@@ -214,11 +364,11 @@ def _probe_onnxruntime() -> tuple[bool, str | None, tuple[str, ...]]:
     return True, version, providers
 
 
-def _probe_torch() -> tuple[bool, str | None, bool, str | None, str | None, tuple[str, ...]]:
+def _probe_torch() -> tuple[bool, str | None, bool, str | None, str | None, tuple[str, ...], int]:
     try:
         import torch
     except ImportError:
-        return False, None, False, None, None, ()
+        return False, None, False, None, None, (), 0
 
     version = getattr(torch, "__version__", None)
     cuda_ver = getattr(torch.version, "cuda", None)
@@ -229,13 +379,14 @@ def _probe_torch() -> tuple[bool, str | None, bool, str | None, str | None, tupl
         cuda_available = False
 
     gpu_names: list[str] = []
+    device_count = 0
     if cuda_available:
         with contextlib.suppress(Exception):
-            gpu_names.extend(
-                str(torch.cuda.get_device_name(idx)) for idx in range(torch.cuda.device_count())
-            )
+            device_count = max(0, int(torch.cuda.device_count()))
+        with contextlib.suppress(Exception):
+            gpu_names.extend(str(torch.cuda.get_device_name(idx)) for idx in range(device_count))
 
-    return True, version, cuda_available, cuda_ver, hip_ver, tuple(gpu_names)
+    return True, version, cuda_available, cuda_ver, hip_ver, tuple(gpu_names), device_count
 
 
 def probe_hardware() -> HardwareReport:
@@ -248,24 +399,71 @@ def probe_hardware() -> HardwareReport:
         torch_cuda_ver,
         torch_hip_ver,
         gpu_names,
+        torch_device_count,
     ) = _probe_torch()
 
-    has_ort_cuda = CUDA_EP in ort_providers
-    has_ort_rocm = MIGRAPHX_EP in ort_providers or ROCM_EP in ort_providers
-    has_torch_rocm = torch_cuda_available and bool(torch_hip_ver)
-    has_torch_cuda = torch_cuda_available and bool(torch_cuda_ver) and not bool(torch_hip_ver)
+    cuda_env_limit = _parse_visible_devices_limit(os.environ.get("CUDA_VISIBLE_DEVICES"))
+    rocm_env_limit = _rocm_visible_devices_limit()
+
+    torch_has_rocm_build = torch_installed and bool(torch_hip_ver)
+    torch_has_cuda_build = torch_installed and bool(torch_cuda_ver) and not bool(torch_hip_ver)
+
+    has_torch_rocm = torch_cuda_available and bool(torch_hip_ver) and rocm_env_limit != 0
+    has_torch_cuda = (
+        torch_cuda_available
+        and bool(torch_cuda_ver)
+        and not bool(torch_hip_ver)
+        and cuda_env_limit != 0
+    )
+
+    cuda_device_count: int | None = None
+    if has_torch_cuda:
+        cuda_device_count = max(len(gpu_names), torch_device_count)
+        if cuda_env_limit is not None:
+            cuda_device_count = min(cuda_device_count, cuda_env_limit)
+    elif torch_has_cuda_build or cuda_env_limit == 0:
+        cuda_device_count = 0
+    elif CUDA_EP in ort_providers:
+        cuda_device_count = _probe_cuda_runtime_count()
+
+    rocm_device_count: int | None = None
+    if has_torch_rocm:
+        rocm_device_count = max(len(gpu_names), torch_device_count)
+        if rocm_env_limit is not None:
+            rocm_device_count = min(rocm_device_count, rocm_env_limit)
+    elif torch_has_rocm_build or rocm_env_limit == 0:
+        rocm_device_count = 0
+    elif MIGRAPHX_EP in ort_providers or ROCM_EP in ort_providers:
+        rocm_device_count = _probe_rocm_runtime_count()
+
+    has_ort_cuda = (
+        CUDA_EP in ort_providers
+        and cuda_env_limit != 0
+        and (cuda_device_count is None or cuda_device_count > 0)
+    )
+    has_ort_rocm = (
+        (MIGRAPHX_EP in ort_providers or ROCM_EP in ort_providers)
+        and rocm_env_limit != 0
+        and (rocm_device_count is None or rocm_device_count > 0)
+    )
 
     gpu_vendor: GpuVendor
     recommended: ResolvedDevice
+    gpu_count: int | None
     if has_ort_cuda or has_torch_cuda:
         gpu_vendor = "nvidia"
         recommended = "cuda"
+        gpu_count = cuda_device_count
     elif has_ort_rocm or has_torch_rocm:
         gpu_vendor = "amd"
         recommended = "rocm"
+        gpu_count = rocm_device_count
     else:
         gpu_vendor = "none"
         recommended = "cpu"
+        gpu_count = 0
+
+    effective_gpu_names = gpu_names if (has_torch_cuda or has_torch_rocm) else ()
 
     available_backends = {
         "opencv": _module_available("cv2"),
@@ -284,9 +482,12 @@ def probe_hardware() -> HardwareReport:
         torch_cuda_version=torch_cuda_ver,
         torch_hip_version=torch_hip_ver,
         gpu_vendor=gpu_vendor,
-        gpu_names=gpu_names,
+        gpu_names=effective_gpu_names,
         recommended_device=recommended,
         available_backends=available_backends,
+        gpu_count=gpu_count,
+        cuda_device_count=cuda_device_count,
+        rocm_device_count=rocm_device_count,
     )
 
 
@@ -335,11 +536,31 @@ def resolve_accelerator(
     providers = set(hw.onnxruntime_providers)
     warnings: list[str] = []
 
-    def _validate_gpu_id() -> int:
-        if hw.gpu_names and gpu_id >= len(hw.gpu_names):
+    cuda_env_limit = _parse_visible_devices_limit(os.environ.get("CUDA_VISIBLE_DEVICES"))
+    rocm_env_limit = _rocm_visible_devices_limit()
+
+    def _validate_gpu_id(target_device: Literal["cuda", "rocm"]) -> int:
+        detected_count: int | None
+        if hw.gpu_names:
+            detected_count = len(hw.gpu_names)
+        elif target_device == "cuda" and hw.cuda_device_count is not None:
+            detected_count = hw.cuda_device_count
+        elif target_device == "rocm" and hw.rocm_device_count is not None:
+            detected_count = hw.rocm_device_count
+        elif hw.gpu_count is not None:
+            detected_count = hw.gpu_count
+        else:
+            detected_count = None
+
+        env_limit = cuda_env_limit if target_device == "cuda" else rocm_env_limit
+        if env_limit is not None and env_limit > 0:
+            detected_count = env_limit if detected_count is None else min(detected_count, env_limit)
+
+        if detected_count is not None and gpu_id >= detected_count:
+            names_suffix = f": {', '.join(hw.gpu_names)}" if hw.gpu_names else ""
             msg = (
-                f"Requested gpu_id={gpu_id} is out of range; detected {len(hw.gpu_names)} "
-                f"GPU(s): {', '.join(hw.gpu_names)}."
+                f"Requested gpu_id={gpu_id} is out of range; detected {detected_count} "
+                f"GPU(s){names_suffix}."
             )
             if strict:
                 raise ValueError(msg)
@@ -347,18 +568,39 @@ def resolve_accelerator(
             return 0
         return gpu_id
 
-    has_ort_cuda = CUDA_EP in providers
-    has_ort_migraphx = MIGRAPHX_EP in providers
-    has_ort_rocm_legacy = ROCM_EP in providers
-    has_ort_rocm = has_ort_migraphx or has_ort_rocm_legacy
-    has_torch_rocm = hw.torch_cuda_available and bool(hw.torch_hip_version)
-    has_torch_cuda = (
-        hw.torch_cuda_available and bool(hw.torch_cuda_version) and not bool(hw.torch_hip_version)
+    torch_has_rocm_build = hw.torch_installed and bool(hw.torch_hip_version)
+    torch_has_cuda_build = (
+        hw.torch_installed and bool(hw.torch_cuda_version) and not bool(hw.torch_hip_version)
     )
+    has_torch_rocm = hw.torch_cuda_available and bool(hw.torch_hip_version) and rocm_env_limit != 0
+    has_torch_cuda = (
+        hw.torch_cuda_available
+        and bool(hw.torch_cuda_version)
+        and not bool(hw.torch_hip_version)
+        and cuda_env_limit != 0
+    )
+
+    cuda_runtime_ok = (
+        cuda_env_limit != 0
+        and not (torch_has_cuda_build and not hw.torch_cuda_available)
+        and (hw.cuda_device_count is None or hw.cuda_device_count > 0)
+        and (hw.gpu_count is None or hw.gpu_count > 0 or hw.cuda_device_count is not None)
+    )
+    rocm_runtime_ok = (
+        rocm_env_limit != 0
+        and not (torch_has_rocm_build and not hw.torch_cuda_available)
+        and (hw.rocm_device_count is None or hw.rocm_device_count > 0)
+        and (hw.gpu_count is None or hw.gpu_count > 0 or hw.rocm_device_count is not None)
+    )
+
+    has_ort_cuda = CUDA_EP in providers and cuda_runtime_ok
+    has_ort_migraphx = MIGRAPHX_EP in providers and rocm_runtime_ok
+    has_ort_rocm_legacy = ROCM_EP in providers and rocm_runtime_ok
+    has_ort_rocm = has_ort_migraphx or has_ort_rocm_legacy
 
     if device == "auto":
         if has_ort_cuda or has_torch_cuda:
-            eff_gpu = _validate_gpu_id()
+            eff_gpu = _validate_gpu_id("cuda")
             ort_list = (CUDA_EP, CPU_EP) if has_ort_cuda else (CPU_EP,)
             return ResolvedAccelerator(
                 requested="auto",
@@ -370,7 +612,7 @@ def resolve_accelerator(
                 warnings=tuple(warnings),
             )
         if has_ort_rocm or has_torch_rocm:
-            eff_gpu = _validate_gpu_id()
+            eff_gpu = _validate_gpu_id("rocm")
             if has_ort_migraphx:
                 ort_list = (MIGRAPHX_EP, CPU_EP)
             elif has_ort_rocm_legacy:
@@ -398,7 +640,7 @@ def resolve_accelerator(
 
     if device == "cuda":
         if has_ort_cuda or has_torch_cuda:
-            eff_gpu = _validate_gpu_id()
+            eff_gpu = _validate_gpu_id("cuda")
             ort_list = (CUDA_EP, CPU_EP) if has_ort_cuda else (CPU_EP,)
             if not has_ort_cuda:
                 warnings.append(
@@ -435,7 +677,7 @@ def resolve_accelerator(
 
     if device == "rocm":
         if has_ort_rocm or has_torch_rocm:
-            eff_gpu = _validate_gpu_id()
+            eff_gpu = _validate_gpu_id("rocm")
             if has_ort_migraphx:
                 ort_list = (MIGRAPHX_EP, CPU_EP)
             elif has_ort_rocm_legacy:

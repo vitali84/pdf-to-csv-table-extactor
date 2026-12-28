@@ -3,14 +3,9 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
-import http.client
 import math
 import os
 import threading
-import urllib.error
-import urllib.request
-import uuid
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -20,6 +15,21 @@ from typing import Any, Literal, cast
 import cv2
 import numpy as np
 
+from pdf_table_extractor._download_utils import (
+    DOWNLOAD_TIMEOUT_S as _DOWNLOAD_TIMEOUT_S,
+)
+from pdf_table_extractor._download_utils import (
+    download_verified_file as _download_verified_url,
+)
+from pdf_table_extractor._download_utils import (
+    is_offline_mode as _is_offline_mode,
+)
+from pdf_table_extractor._download_utils import (
+    sha256_file as _sha256_file,
+)
+from pdf_table_extractor._download_utils import (
+    unlink_file_with_retry as _unlink_file_with_retry,
+)
 from pdf_table_extractor.hardware import (
     CPU_EP,
     CUDA_EP,
@@ -29,11 +39,7 @@ from pdf_table_extractor.hardware import (
     compute_ort_intra_threads,
     detect_available_cpus,
 )
-from pdf_table_extractor.languages import (
-    _replace_file_with_retry,
-    _unlink_file_with_retry,
-    get_languages_dir,
-)
+from pdf_table_extractor.languages import get_languages_dir
 
 LayoutModelKey = Literal["ori", "layout", "layout_fp32"]
 LayoutVariant = Literal["auto", "cpu", "gpu", "all"]
@@ -50,8 +56,6 @@ _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 _EGRET_INPUT_SIZE = 640
 _LAYOUT_NMS_IOU_THRESHOLD = 0.65
 _MAX_CACHED_LAYOUT_MODELS = 8
-_DOWNLOAD_TIMEOUT_S = 60.0
-_DOWNLOAD_CHUNK_BYTES = 1024 * 1024
 
 # 17 DocLayNet classes emitted by docling-project/docling-layout-egret-medium.
 LAYOUT_LABELS: tuple[str, ...] = (
@@ -212,18 +216,6 @@ def get_layout_dir(lang_dir: Path | str | None = None) -> Path:
     return get_languages_dir(lang_dir) / "layout"
 
 
-def _is_offline_mode() -> bool:
-    return os.environ.get("PDF2CSV_OFFLINE", "").strip().lower() in ("1", "true", "yes")
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(_DOWNLOAD_CHUNK_BYTES):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _get_spec(key: LayoutModelKey) -> _LayoutModelSpec:
     spec = _LAYOUT_MODELS.get(key)
     if spec is None:
@@ -264,58 +256,27 @@ def _offline_error(spec: _LayoutModelSpec, target_path: Path, *, reason: str) ->
 
 def _download_verified_model(spec: _LayoutModelSpec, final_path: Path) -> Path:
     """Download `spec.url` into a `.part` temp file, verify SHA-256, and atomically replace."""
-    if _is_offline_mode():
-        raise _offline_error(spec, final_path, reason="is not cached")
-    if not spec.url.startswith("https://"):
-        raise RuntimeError(f"Refusing non-HTTPS download URL for {spec.filename}: {spec.url!r}")
-
-    final_path.parent.mkdir(parents=True, exist_ok=True)
-    part_path = final_path.with_name(f".{final_path.name}.{uuid.uuid4().hex}.part")
-    expected = spec.sha256.strip().lower()
-    req = urllib.request.Request(
+    return _download_verified_url(
         spec.url,
-        headers={"User-Agent": "pdf-to-csv-table-extractor"},
-    )
-    digest = hashlib.sha256()
-    total_bytes = 0
-    try:
-        with urllib.request.urlopen(req, timeout=_DOWNLOAD_TIMEOUT_S) as resp:
-            final_url = resp.geturl() if hasattr(resp, "geturl") else None
-            if isinstance(final_url, str) and not final_url.startswith("https://"):
-                raise RuntimeError(
-                    f"Refusing non-HTTPS redirect target for {spec.filename}: {final_url!r}"
-                )
-            with part_path.open("wb") as fh:
-                while chunk := resp.read(_DOWNLOAD_CHUNK_BYTES):
-                    total_bytes += len(chunk)
-                    if total_bytes > spec.max_bytes:
-                        raise RuntimeError(
-                            f"Download for {spec.filename} exceeded maximum allowed size "
-                            f"({spec.max_bytes} bytes). Aborting download; verify your "
-                            f"network/proxy or run `pdf2csv-tables layout install --force`."
-                        )
-                    digest.update(chunk)
-                    fh.write(chunk)
-        actual = digest.hexdigest()
-        if actual != expected:
-            raise RuntimeError(
-                f"SHA-256 mismatch for {spec.filename}: expected {expected}, got {actual}. "
-                "Re-run `pdf2csv-tables layout install --force` or verify your network/proxy."
-            )
-        _replace_file_with_retry(part_path, final_path)
-        return final_path
-    except RuntimeError:
-        raise
-    except (OSError, urllib.error.URLError, http.client.HTTPException) as exc:
-        raise RuntimeError(
-            f"Failed to download {spec.filename} from {spec.url}: {exc}. "
-            f"Run `pdf2csv-tables layout install` or set {spec.env_var} / "
+        final_path,
+        expected_sha256=spec.sha256,
+        max_bytes=spec.max_bytes,
+        target_label=spec.filename,
+        timeout=_DOWNLOAD_TIMEOUT_S,
+        offline_error_factory=lambda: _offline_error(spec, final_path, reason="is not cached"),
+        mismatch_error_cls=RuntimeError,
+        mismatch_hint=(
+            " Re-run `pdf2csv-tables layout install --force` or verify your network/proxy."
+        ),
+        size_hint=(
+            " Aborting download; verify your network/proxy or run "
+            "`pdf2csv-tables layout install --force`."
+        ),
+        network_hint=(
+            f" Run `pdf2csv-tables layout install` or set {spec.env_var} / "
             f"ExtractionConfig.{spec.config_field}."
-        ) from exc
-    finally:
-        if part_path.exists():
-            with contextlib.suppress(OSError):
-                part_path.unlink()
+        ),
+    )
 
 
 def ensure_layout_model(
@@ -436,17 +397,29 @@ def remove_layout_models(*, lang_dir: Path | str | None = None) -> bool:
 
 
 def _normalize_rgb_image(rgb: np.ndarray) -> np.ndarray:
-    """Validate and coerce an image array to non-empty 3-channel `(H, W, 3)` RGB."""
+    """Validate and coerce a `uint8` image array to non-empty 3-channel `(H, W, 3)` RGB.
+
+    Rejects empty/0x0 arrays, unsupported ranks/channel counts, and non-`uint8` dtypes cleanly
+    with `ValueError` (preventing OpenCV errors and `/255.0` mis-scaling), and composites RGBA
+    inputs onto a white background rather than dropping alpha onto black.
+    """
     arr = np.asarray(rgb)
-    if arr.size == 0 or arr.ndim < 2 or arr.shape[0] <= 0 or arr.shape[1] <= 0:
+    if arr.size == 0 or arr.ndim not in (2, 3) or arr.shape[0] <= 0 or arr.shape[1] <= 0:
         raise ValueError("Input image must be a non-empty 2D or 3D array.")
+    if arr.dtype != np.uint8:
+        raise ValueError(f"Expected uint8 image array, got dtype {arr.dtype}.")
     if arr.ndim == 2:
         return cv2.cvtColor(arr, cv2.COLOR_GRAY2RGB)
-    if arr.ndim == 3 and arr.shape[2] == 3:
+    if arr.shape[2] == 3:
         return arr
-    if arr.ndim == 3 and arr.shape[2] == 4:
-        return arr[:, :, :3]
-    if arr.ndim == 3 and arr.shape[2] == 1:
+    if arr.shape[2] == 4:
+        alpha = arr[:, :, 3:4].astype(np.uint32)
+        rgb_ch = arr[:, :, :3].astype(np.uint32)
+        composited = (
+            rgb_ch * alpha + np.uint32(255) * (np.uint32(255) - alpha) + np.uint32(127)
+        ) // np.uint32(255)
+        return composited.astype(np.uint8)
+    if arr.shape[2] == 1:
         return cv2.cvtColor(arr[:, :, 0], cv2.COLOR_GRAY2RGB)
     raise ValueError(f"Expected (H, W, 3) RGB image, got shape {arr.shape!r}.")
 
@@ -518,10 +491,24 @@ class OrientationClassifier:
         """Predict page orientation `(angle_deg, rotate_cw_to_upright, confidence)`."""
         rgb_arr = _normalize_rgb_image(rgb)
         h, w = rgb_arr.shape[:2]
+        # Center-crop the long axis BEFORE resizing to the exact source window feeding the
+        # 224x224 center crop (+4px bilinear margin), capping resize RAM to ~200 KB even on
+        # extreme aspect ratios like 100000x1.
+        crop_span_ratio = float(_ORI_CROP_SIZE + 4) / float(_ORI_RESIZE_SHORT_SIDE)
         if w < h:
+            max_src_h = max(1, math.ceil(w * crop_span_ratio))
+            if h > max_src_h:
+                y0 = (h - max_src_h) // 2
+                rgb_arr = rgb_arr[y0 : y0 + max_src_h, :]
+                h = max_src_h
             new_w = _ORI_RESIZE_SHORT_SIDE
             new_h = max(_ORI_CROP_SIZE, int(round(h * float(_ORI_RESIZE_SHORT_SIDE) / float(w))))
         else:
+            max_src_w = max(1, math.ceil(h * crop_span_ratio))
+            if w > max_src_w:
+                x0 = (w - max_src_w) // 2
+                rgb_arr = rgb_arr[:, x0 : x0 + max_src_w]
+                w = max_src_w
             new_h = _ORI_RESIZE_SHORT_SIDE
             new_w = max(_ORI_CROP_SIZE, int(round(w * float(_ORI_RESIZE_SHORT_SIDE) / float(h))))
 
@@ -616,6 +603,12 @@ class LayoutDetector:
             sess_options=sess_opts,
             providers=providers,
         )
+        ep_names = tuple(
+            entry[0] if isinstance(entry, tuple) else str(entry) for entry in providers
+        )
+        self._gpu_lock: threading.Lock | None = (
+            threading.Lock() if any(ep != CPU_EP for ep in ep_names) else None
+        )
         inputs = self._session.get_inputs()
         self._input_name = inputs[0].name if inputs else "pixel_values"
 
@@ -639,7 +632,11 @@ class LayoutDetector:
         scaled = resized.astype(np.float32) / np.float32(255.0)
         chw = np.ascontiguousarray(scaled.transpose(2, 0, 1)[None], dtype=np.float32)
 
-        outputs = self._session.run(None, {self._input_name: chw})
+        if self._gpu_lock is not None:
+            with self._gpu_lock:
+                outputs = self._session.run(None, {self._input_name: chw})
+        else:
+            outputs = self._session.run(None, {self._input_name: chw})
         if len(outputs) < 2:
             raise RuntimeError(
                 f"Expected >= 2 outputs (logits, pred_boxes) from layout model, got {len(outputs)}."
@@ -704,10 +701,13 @@ class _SharedLayoutModelCache:
         self._lock = threading.RLock()
         self._max_entries = max(1, max_entries)
         self._entries: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+        self._key_locks: dict[tuple[Any, ...], list[Any]] = {}
+        self._generation = 0
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._generation += 1
 
     def get(self, key: tuple[Any, ...]) -> Any | None:
         with self._lock:
@@ -722,11 +722,42 @@ class _SharedLayoutModelCache:
             if existing is not None:
                 self._entries.move_to_end(key)
                 return existing
-            created = factory()
-            self._entries[key] = created
-            while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
-            return created
+            lock_entry = self._key_locks.get(key)
+            if lock_entry is None:
+                key_lock = threading.RLock()
+                self._key_locks[key] = [key_lock, 1]
+            else:
+                key_lock = cast(threading.RLock, lock_entry[0])
+                lock_entry[1] = int(lock_entry[1]) + 1
+
+        try:
+            with key_lock:
+                with self._lock:
+                    existing = self._entries.get(key)
+                    if existing is not None:
+                        self._entries.move_to_end(key)
+                        return existing
+                    gen_before = self._generation
+                created = factory()
+                with self._lock:
+                    existing = self._entries.get(key)
+                    if existing is not None:
+                        self._entries.move_to_end(key)
+                        return existing
+                    if self._generation == gen_before:
+                        self._entries[key] = created
+                        while len(self._entries) > self._max_entries:
+                            self._entries.popitem(last=False)
+                return created
+        finally:
+            with self._lock:
+                ref = self._key_locks.get(key)
+                if ref is not None:
+                    remaining = int(ref[1]) - 1
+                    if remaining <= 0:
+                        del self._key_locks[key]
+                    else:
+                        ref[1] = remaining
 
 
 _SHARED_LAYOUT_CACHE = _SharedLayoutModelCache()
@@ -748,17 +779,14 @@ def get_shared_orientation_classifier(
         "ori", lang_dir=lang_dir, override_path=override_path
     )
     cache_key = ("ori", _path_cache_key(target_path), (CPU_EP,), eff_threads)
-    cached = _SHARED_LAYOUT_CACHE.get(cache_key)
-    if cached is not None:
-        return cast(OrientationClassifier, cached)
 
-    model_path = ensure_layout_model("ori", lang_dir=lang_dir, override_path=override_path)
+    def _build() -> OrientationClassifier:
+        model_path = ensure_layout_model("ori", lang_dir=lang_dir, override_path=override_path)
+        return OrientationClassifier(model_path, intra_threads=eff_threads)
+
     return cast(
         OrientationClassifier,
-        _SHARED_LAYOUT_CACHE.get_or_create(
-            cache_key,
-            lambda: OrientationClassifier(model_path, intra_threads=eff_threads),
-        ),
+        _SHARED_LAYOUT_CACHE.get_or_create(cache_key, _build),
     )
 
 
@@ -780,15 +808,12 @@ def get_shared_layout_detector(
         model_key, lang_dir=lang_dir, override_path=override_path
     )
     cache_key = (model_key, _path_cache_key(target_path), provider_key, eff_threads)
-    cached = _SHARED_LAYOUT_CACHE.get(cache_key)
-    if cached is not None:
-        return cast(LayoutDetector, cached)
 
-    model_path = ensure_layout_model(model_key, lang_dir=lang_dir, override_path=override_path)
+    def _build() -> LayoutDetector:
+        model_path = ensure_layout_model(model_key, lang_dir=lang_dir, override_path=override_path)
+        return LayoutDetector(model_path, accelerator, intra_threads=eff_threads)
+
     return cast(
         LayoutDetector,
-        _SHARED_LAYOUT_CACHE.get_or_create(
-            cache_key,
-            lambda: LayoutDetector(model_path, accelerator, intra_threads=eff_threads),
-        ),
+        _SHARED_LAYOUT_CACHE.get_or_create(cache_key, _build),
     )

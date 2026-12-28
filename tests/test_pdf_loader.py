@@ -1385,3 +1385,271 @@ def test_real_pdfium_broken_tounicode_cmap_rejected_by_preflight_and_extraction(
             pg.close()
     finally:
         doc_ctrl.close()
+
+
+def test_native_pdf_ligatures_preserve_whole_words_ltr_and_rtl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """High #9: identical-box multi-char ligatures (`fi`, `fl`, `ffi`, Arabic `لا`) stay intact."""
+    from types import SimpleNamespace
+    from typing import Any
+
+    from pdf_table_extractor.pdf_loader import _extract_native_pdf_tokens
+
+    class _LigatureTextPage:
+        def __init__(self, chars: str, boxes: dict[int, tuple[float, float, float, float]]) -> None:
+            self.chars = chars
+            self.boxes = boxes
+
+        def count_chars(self) -> int:
+            return len(self.chars)
+
+        def get_charbox(self, idx: int, *, loose: bool = True) -> tuple[float, float, float, float]:
+            _ = loose
+            return self.boxes[idx]
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        "pdf_table_extractor.pdf_loader.pdfium_c.FPDFText_GetUnicode",
+        lambda tp, idx: ord(tp.chars[idx]),
+    )
+
+    def _fake_page_to_device(
+        _page: Any,
+        _sx: int,
+        _sy: int,
+        _w: int,
+        _h: int,
+        _rot: int,
+        px: float,
+        py: float,
+        out_x: Any,
+        out_y: Any,
+    ) -> None:
+        out_x._obj.value = int(round(px))
+        out_y._obj.value = int(round(py))
+
+    monkeypatch.setattr(
+        "pdf_table_extractor.pdf_loader.pdfium_c.FPDF_PageToDevice",
+        _fake_page_to_device,
+    )
+
+    # 1. LTR mid-word `ffi` ("office") and start-of-word `fi` ("file") with wide ligature boxes
+    #    where `width > 0.5 * height` previously triggered horizontal-gap flush.
+    ltr_text = "office file"
+    ltr_boxes = {
+        0: (200.0, 100.0, 216.0, 116.0),  # o
+        1: (216.0, 100.0, 242.0, 116.0),  # f (ffi ligature box, w=26 > 0.5*16)
+        2: (216.0, 100.0, 242.0, 116.0),  # f (same box)
+        3: (216.0, 100.0, 242.0, 116.0),  # i (same box)
+        4: (242.0, 100.0, 256.0, 116.0),  # c
+        5: (256.0, 100.0, 272.0, 116.0),  # e
+        # space at 6
+        7: (300.0, 100.0, 323.0, 116.0),  # f (fi ligature at word start, w=23 > 0.5*16)
+        8: (300.0, 100.0, 323.0, 116.0),  # i (same box)
+        9: (323.0, 100.0, 333.0, 116.0),  # l
+        10: (333.0, 100.0, 345.0, 116.0),  # e
+    }
+    ltr_page = SimpleNamespace(get_textpage=lambda: _LigatureTextPage(ltr_text, ltr_boxes))
+    ltr_toks = _extract_native_pdf_tokens(ltr_page, 600, 600)
+    assert [(t.text, t.x1, t.x2) for t in ltr_toks] == [
+        ("office", 200.0, 272.0),
+        ("file", 300.0, 345.0),
+    ]
+
+    # 2. RTL mid-word ("سلام") and start-of-word ("لازم") Arabic `لا` ligature.
+    rtl_text = "سلام لازم"
+    rtl_boxes = {
+        0: (318.0, 100.0, 339.0, 116.0),  # س
+        1: (292.0, 100.0, 318.0, 116.0),  # ل (لا ligature box, w=26 > 0.25*16)
+        2: (292.0, 100.0, 318.0, 116.0),  # ا (same box)
+        3: (272.0, 100.0, 292.0, 116.0),  # م
+        # space at 4
+        5: (210.0, 100.0, 236.0, 116.0),  # ل (لا at word start)
+        6: (210.0, 100.0, 236.0, 116.0),  # ا (same box)
+        7: (192.0, 100.0, 210.0, 116.0),  # ز
+        8: (172.0, 100.0, 192.0, 116.0),  # م
+    }
+    rtl_page = SimpleNamespace(get_textpage=lambda: _LigatureTextPage(rtl_text, rtl_boxes))
+    rtl_toks = _extract_native_pdf_tokens(rtl_page, 600, 600)
+    assert [(t.text, t.x1, t.x2) for t in rtl_toks] == [
+        ("سلام", 272.0, 339.0),
+        ("لازم", 172.0, 236.0),
+    ]
+
+
+def test_to_opaque_rgb_16bit_grayscale_and_pa_rgba_compositing(tmp_path: Path) -> None:
+    """High #10: `_to_opaque_rgb` downscales `I;16*`/`I` cleanly and composites `PA`/`RGBa`."""
+    import numpy as np
+
+    from pdf_table_extractor.pdf_loader import _to_opaque_rgb
+
+    # 1. 16-bit unsigned grayscale (`I;16`, `I;16L`, `I;16B`) + 16-bit PNG/TIFF roundtrip.
+    arr16 = np.array([[0, 16384, 32768, 65535]], dtype=np.uint16)
+    for mode, dt in (("I;16", "<u2"), ("I;16L", "<u2"), ("I;16B", ">u2")):
+        im16 = Image.frombytes(mode, (4, 1), arr16.astype(dt).tobytes())
+        rgb16 = _to_opaque_rgb(im16)
+        assert rgb16.mode == "RGB"
+        assert [rgb16.getpixel((x, 0)) for x in range(4)] == [
+            (0, 0, 0),
+            (64, 64, 64),
+            (128, 128, 128),
+            (255, 255, 255),
+        ]
+
+    # 16-bit PNG file loaded through load_input_pages preserves mid-gray (not blown out to white).
+    png16_path = tmp_path / "scan_16bit.png"
+    Image.frombytes("I;16", (4, 1), arr16.astype("<u2").tobytes()).save(png16_path)
+    pages_16, _, _, _ = load_input_pages(png16_path)
+    assert pages_16[0].image.getpixel((2, 0)) == (128, 128, 128)
+
+    # 2. Mode "I" (32-bit int): 16-bit range, 8-bit range, and >16-bit range all map cleanly.
+    im_i16 = Image.fromarray(np.array([[0, 32768, 65535]], dtype=np.int32), mode="I")
+    rgb_i16 = _to_opaque_rgb(im_i16)
+    assert [rgb_i16.getpixel((x, 0)) for x in range(3)] == [
+        (0, 0, 0),
+        (128, 128, 128),
+        (255, 255, 255),
+    ]
+    im_i8 = Image.fromarray(np.array([[0, 100, 200]], dtype=np.int32), mode="I")
+    rgb_i8 = _to_opaque_rgb(im_i8)
+    assert [rgb_i8.getpixel((x, 0)) for x in range(3)] == [
+        (0, 0, 0),
+        (100, 100, 100),
+        (200, 200, 200),
+    ]
+
+    # 3. `PA` and `RGBa` composite semi-transparent pixels onto white (not black).
+    pa = Image.new("PA", (4, 4), (0, 128))
+    pa.putpalette([10, 20, 30] + [0] * (256 * 3 - 3))
+    assert _to_opaque_rgb(pa).getpixel((0, 0)) == (132, 137, 142)
+
+    premul = Image.new("RGBA", (4, 4), (10, 20, 30, 128)).convert("RGBa")
+    assert _to_opaque_rgb(premul).getpixel((0, 0)) == (132, 137, 142)
+    premul_clear = Image.new("RGBA", (4, 4), (0, 0, 0, 0)).convert("RGBa")
+    assert _to_opaque_rgb(premul_clear).getpixel((0, 0)) == (255, 255, 255)
+
+
+def test_raster_image_with_pdf_marker_in_metadata_not_misclassified(tmp_path: Path) -> None:
+    """Medium #8: valid PNG/JPEG with `%PDF-` in first 1 KiB metadata still loads as image."""
+    from PIL import PngImagePlugin
+
+    from pdf_table_extractor.pdf_loader import _file_is_pdf, _is_pdf_bytes
+
+    img = Image.new("RGB", (120, 80), (245, 245, 245))
+    meta = PngImagePlugin.PngInfo()
+    meta.add_text("Comment", "Exported from %PDF-1.7 report")
+    png_buf = io.BytesIO()
+    img.save(png_buf, format="PNG", pnginfo=meta)
+    png_bytes = png_buf.getvalue()
+    assert b"%PDF-" in png_bytes[:1024]
+    assert _is_pdf_bytes(png_bytes) is False
+
+    png_path = tmp_path / "from_pdf.png"
+    png_path.write_bytes(png_bytes)
+    assert _file_is_pdf(png_path) is False
+
+    # Loads cleanly from path, raw bytes, AND sequence without PDFium error!
+    for src in (png_path, png_bytes, [png_bytes]):
+        loaded, total, _, _ = load_input_pages(src)
+        assert total == 1
+        assert len(loaded) == 1
+        assert loaded[0].source_mode == "image"
+        assert (loaded[0].width, loaded[0].height) == (120, 80)
+
+    # Real PDF with leading whitespace still detected as PDF.
+    assert _is_pdf_bytes(b" \r\n%PDF-1.4\n...") is True
+
+
+def test_dir_and_sequence_enforce_strip_cap_and_pre_downscale_pixel_budget(tmp_path: Path) -> None:
+    """Medium #9 & Low #8: dir/sequence strip caps, pre-downscale pixels, and tight tall cap."""
+    from PIL import ImageDraw
+
+    from pdf_table_extractor.pdf_loader import _split_tall_rgb_image
+
+    # 1. Directory & sequence of two tall 600x5000 PNGs must enforce max_pages=2 across strips.
+    tall_dir = tmp_path / "tall_dir"
+    tall_dir.mkdir()
+    tall_img = Image.new("RGB", (600, 5000), (255, 255, 255))
+    p1 = tall_dir / "page_1.png"
+    p2 = tall_dir / "page_2.png"
+    tall_img.save(p1)
+    tall_img.save(p2)
+
+    with pytest.raises(ValueError, match="strips|max_pages"):
+        load_input_pages(tall_dir, max_pages=2, max_image_dimension=1000)
+    with pytest.raises(ValueError, match="strips|max_pages"):
+        load_input_pages([p1, p2], max_pages=2, max_image_dimension=1000)
+
+    # 2. Directory & sequence of two 4000x3000 PNGs (24 MP raw) must reject max_total_pixels=15M
+    #    even when max_image_dimension=1000 downscales each output to 0.75 MP.
+    big_dir = tmp_path / "big_dir"
+    big_dir.mkdir()
+    big_img = Image.new("RGB", (4000, 3000), (250, 250, 250))
+    b1 = big_dir / "big_1.png"
+    b2 = big_dir / "big_2.png"
+    big_img.save(b1)
+    big_img.save(b2)
+
+    with pytest.raises(ValueError, match="max_total_pixels"):
+        load_input_pages(big_dir, max_image_dimension=1000, max_total_pixels=15_000_000)
+    with pytest.raises(ValueError, match="max_total_pixels"):
+        load_input_pages([b1, b2], max_image_dimension=1000, max_total_pixels=15_000_000)
+
+    # 3. Low #8: 1000x3900 tall image with text around y=1850..2050 fits in max_strips=2
+    #    under max_image_dimension=2000 (3900 <= 2 * 2000) without spuriously failing strip_cap.
+    tight = Image.new("RGB", (1000, 3900), (255, 255, 255))
+    draw = ImageDraw.Draw(tight)
+    for y_row in range(1850, 2050, 6):
+        for gx in range(50, 950, 12):
+            draw.rectangle([gx, y_row, gx + 5, y_row + 3], fill=(20, 20, 20))
+    strips = _split_tall_rgb_image(tight, max_image_dimension=2000, max_strips=2)
+    assert len(strips) == 2
+    assert all(s.height <= 2000 for s in strips)
+    assert sum(s.height for s in strips) == 3900
+
+
+def test_corrupt_truncated_images_max_pages_and_embedded_xobject_pixel_cap(
+    tmp_path: Path, sample_test_pdf: Path
+) -> None:
+    """M25: real truncated PNG/JPEG mid-decode errors, TIFF/dir/seq max_pages, XObject cap."""
+    # 1. Real truncated PNG & JPEG fail cleanly with ValueError during decode (not raw OSError).
+    im = Image.new("RGB", (200, 200), (120, 180, 240))
+    png_buf = io.BytesIO()
+    im.save(png_buf, format="PNG")
+    raw_png = png_buf.getvalue()
+    # Keep header + start of IDAT so Image.open() succeeds, then truncate mid-pixel stream.
+    truncated_png = raw_png[: max(64, len(raw_png) // 2)]
+    with pytest.raises(ValueError, match="Could not decode|Unsupported or unreadable"):
+        load_input_pages(truncated_png)
+
+    jpg_buf = io.BytesIO()
+    im.save(jpg_buf, format="JPEG", quality=95)
+    raw_jpg = jpg_buf.getvalue()
+    truncated_jpg = raw_jpg[: max(128, len(raw_jpg) // 2)]
+    with pytest.raises(ValueError, match="Could not decode|Unsupported or unreadable"):
+        load_input_pages(truncated_jpg)
+
+    # 2. Multi-frame TIFF, directory, and sequence reject selected pages > max_pages cleanly.
+    f1 = Image.new("RGB", (100, 100), (255, 255, 255))
+    f2 = Image.new("RGB", (100, 100), (240, 240, 240))
+    f3 = Image.new("RGB", (100, 100), (220, 220, 220))
+    tiff_path = tmp_path / "three_frames.tiff"
+    f1.save(tiff_path, save_all=True, append_images=[f2, f3])
+    with pytest.raises(ValueError, match="exceeding max_pages"):
+        load_input_pages(tiff_path, max_pages=2)
+
+    img_dir = tmp_path / "three_imgs"
+    img_dir.mkdir()
+    for idx, frame in enumerate((f1, f2, f3), start=1):
+        frame.save(img_dir / f"p{idx}.png")
+    with pytest.raises(ValueError, match="exceeding max_pages"):
+        load_input_pages(img_dir, max_pages=2)
+    with pytest.raises(ValueError, match="exceeding max_pages"):
+        load_input_pages([f1, f2, f3], max_pages=2)
+
+    # 3. Embedded PDF XObject pixel-cap rejection (sample_test_pdf has a >500x500 embedded image).
+    with pytest.raises(ValueError, match="exceed max_page_pixels"):
+        load_pdf_pages(sample_test_pdf, mode="embedded", max_page_pixels=100_000)

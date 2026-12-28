@@ -13,56 +13,72 @@ Language resolution precedence (highest first):
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import importlib.util
 import json
 import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
 import threading
-import time
 import uuid
 import warnings as _warnings
 import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib import metadata as importlib_metadata
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Literal
+
+from pdf_table_extractor._download_utils import (
+    DEFAULT_MAX_DICT_BYTES,
+    DEFAULT_MAX_MODEL_BYTES,
+    is_offline_mode,
+)
+from pdf_table_extractor._download_utils import (
+    download_verified_file as _download_verified_url,
+)
+from pdf_table_extractor._download_utils import (
+    replace_file_with_retry as _replace_file_with_retry,
+)
+from pdf_table_extractor._download_utils import (
+    sha256_file as _sha256_file,
+)
 
 LANGUAGE_ENTRY_POINT_GROUP = "pdf_table_extractor.languages"
 _PACK_CODE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
-_WIN_FS_RETRY_DELAYS_S: tuple[float, ...] = (0.01, 0.02, 0.04, 0.08, 0.16)
 
 
-def _replace_file_with_retry(src: Path, dst: Path) -> None:
-    """Atomically replace `dst` with `src`, retrying transient Windows `PermissionError` locks."""
-    for delay_s in _WIN_FS_RETRY_DELAYS_S:
-        try:
-            os.replace(src, dst)
-            return
-        except PermissionError:
-            time.sleep(delay_s)
-    os.replace(src, dst)
+def _validate_rec_img_shape(raw_shape: Any) -> tuple[int, int, int]:
+    """Validate a `[C, H, W]` recognition image shape with `C in (1, 3)` and `H, W > 0`."""
+    if not isinstance(raw_shape, (list, tuple)) or len(raw_shape) != 3:
+        raise ValueError(
+            f"Invalid rec_img_shape {raw_shape!r}: expected a 3-element [C, H, W] sequence."
+        )
+    dims: list[int] = []
+    for val in raw_shape:
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(
+                f"Invalid rec_img_shape {raw_shape!r}: all dimensions must be positive integers."
+            )
+        dims.append(val)
+    c, h, w = dims
+    if c not in (1, 3) or h <= 0 or w <= 0:
+        raise ValueError(
+            f"Invalid rec_img_shape {raw_shape!r}: channels must be 1 or 3 and H, W must be > 0."
+        )
+    return (c, h, w)
 
 
-def _unlink_file_with_retry(path: Path) -> bool:
-    """Unlink `path` if present, retrying transient Windows `PermissionError` locks."""
-    for delay_s in _WIN_FS_RETRY_DELAYS_S:
-        try:
-            path.unlink()
-            return True
-        except FileNotFoundError:
-            return False
-        except PermissionError:
-            time.sleep(delay_s)
-    try:
-        path.unlink()
-        return True
-    except FileNotFoundError:
+def _is_unsafe_relative_path_str(raw_str: str) -> bool:
+    """Return True if `raw_str` is absolute on POSIX or Windows (including drive/UNC paths)."""
+    if not raw_str:
         return False
+    if raw_str.startswith(("/", "\\")):
+        return True
+    win = PureWindowsPath(raw_str)
+    return bool(win.drive or win.root or win.is_absolute())
 
 
 MAX_PACK_ZIP_FILES = 64
@@ -199,11 +215,13 @@ class LanguagePack:
             raw_str = str(val)
             p = Path(raw_str)
             if strict_base_dir and resolved_base is not None:
-                if p.is_absolute():
+                if p.is_absolute() or _is_unsafe_relative_path_str(raw_str):
                     raise ValueError(
                         f"Unsafe absolute path for {field_name!r} in language.json: {raw_str!r}"
                     )
-                resolved = (resolved_base / p).resolve()
+                rel_parts = [part for part in raw_str.replace("\\", "/").split("/") if part]
+                normalized_rel = Path(*rel_parts)
+                resolved = (resolved_base / normalized_rel).resolve()
                 if not resolved.is_relative_to(resolved_base):
                     raise ValueError(
                         f"Unsafe path escaping pack directory for {field_name!r} "
@@ -214,10 +232,12 @@ class LanguagePack:
                 return (resolved_base / p).resolve()
             return p
 
-        raw_shape = data.get("rec_img_shape") or data.get("rapidocr_rec_img_shape")
-        rec_shape: tuple[int, int, int] | None = None
-        if isinstance(raw_shape, (list, tuple)) and len(raw_shape) == 3:
-            rec_shape = (int(raw_shape[0]), int(raw_shape[1]), int(raw_shape[2]))
+        raw_shape = data.get("rec_img_shape")
+        if raw_shape is None:
+            raw_shape = data.get("rapidocr_rec_img_shape")
+        rec_shape: tuple[int, int, int] | None = (
+            _validate_rec_img_shape(raw_shape) if raw_shape is not None else None
+        )
 
         raw_aliases = data.get("aliases") or ()
         aliases = tuple(
@@ -728,6 +748,9 @@ def register_language(pack: LanguagePack) -> LanguagePack:
         raise ValueError(
             f"Invalid language code {pack.code!r}. Use lowercase letters, digits, '_' or '-'."
         )
+    valid_shape = (
+        _validate_rec_img_shape(pack.rec_img_shape) if pack.rec_img_shape is not None else None
+    )
     normalized = LanguagePack(
         code=code,
         name=pack.name or code,
@@ -737,7 +760,7 @@ def register_language(pack: LanguagePack) -> LanguagePack:
         model_path=Path(pack.model_path) if pack.model_path else None,
         keys_path=Path(pack.keys_path) if pack.keys_path else None,
         det_model_path=Path(pack.det_model_path) if pack.det_model_path else None,
-        rec_img_shape=pack.rec_img_shape,
+        rec_img_shape=valid_shape,
         rec_pad_mode=pack.rec_pad_mode,
         rtl=pack.rtl,
         description=pack.description,
@@ -845,6 +868,8 @@ def load_installed_languages(lang_dir: Path | str | None = None) -> list[Languag
 
     installed: list[LanguagePack] = []
     for manifest_path in sorted(packs_root.glob("*/language.json")):
+        if manifest_path.parent.name.startswith("."):
+            continue
         try:
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
@@ -967,7 +992,7 @@ def count_script_chars(text: str, script_code: str) -> int:
                 or 0x0750 <= cp <= 0x077F
                 or 0x08A0 <= cp <= 0x08FF
                 or 0xFB50 <= cp <= 0xFDFF
-                or 0xFE70 <= cp <= 0xFEFF
+                or 0xFE70 <= cp <= 0xFEFC
             ):
                 count += 1
         elif code in ("he", "heb", "iw", "hebrew"):
@@ -1097,51 +1122,127 @@ def canonical_detected_lang_code(
     return "en"
 
 
-def _sha256_file(path: Path) -> str:
-    """Compute the lowercase hex SHA-256 digest of a file using bounded chunked reads."""
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
+def _offline_language_error(
+    filename: str,
+    target_path: Path | None,
+    *,
+    reason: str,
+    install_hint: str = "pdf2csv-tables languages install <lang>",
+) -> RuntimeError:
+    loc = f" at {target_path}" if target_path is not None else ""
+    return RuntimeError(
+        f"OCR language model {filename!r} {reason}{loc} and PDF2CSV_OFFLINE is enabled. "
+        f"Run `{install_hint}` while online to cache language models locally."
+    )
+
+
+def _get_patched_rapidocr_download_run() -> Any | None:
+    """Return monkeypatched `DownloadFile.run` when tests explicitly replace it, else None."""
+    mod = sys.modules.get("rapidocr.utils.download_file")
+    if mod is None:
+        return None
+    dl_cls = getattr(mod, "DownloadFile", None)
+    if dl_cls is None:
+        return None
+    raw_attr = dl_cls.__dict__.get("run")
+    if (
+        isinstance(raw_attr, classmethod)
+        and getattr(raw_attr.__func__, "__module__", None) == "rapidocr.utils.download_file"
+    ):
+        return None
+    return dl_cls.run
 
 
 def _download_verified_file(
     url: str,
-    expected_sha256: str,
+    expected_sha256: str | None,
     final_path: Path,
+    *,
+    max_bytes: int = DEFAULT_MAX_MODEL_BYTES,
+    install_hint: str = "pdf2csv-tables languages install <lang>",
 ) -> None:
-    """Download `url` to a sibling temp file, verify SHA-256, then atomically replace."""
-    expected = expected_sha256.strip().lower()
-    if final_path.is_file() and _sha256_file(final_path) == expected:
+    """Download `url` to a sibling `.part` temp file, verify SHA-256, then atomically replace."""
+    expected = expected_sha256.strip().lower() if expected_sha256 else None
+    if expected is not None:
+        if final_path.is_file():
+            if _sha256_file(final_path) == expected:
+                return
+            if is_offline_mode():
+                raise _offline_language_error(
+                    final_path.name,
+                    final_path,
+                    reason="failed SHA-256 verification",
+                    install_hint=install_hint,
+                )
+        elif is_offline_mode():
+            raise _offline_language_error(
+                final_path.name,
+                final_path,
+                reason="is not cached",
+                install_hint=install_hint,
+            )
+    else:
+        if final_path.is_file() and final_path.stat().st_size > 0:
+            return
+        if is_offline_mode():
+            raise _offline_language_error(
+                final_path.name,
+                final_path,
+                reason="is not cached",
+                install_hint=install_hint,
+            )
+
+    patched_dl_run = _get_patched_rapidocr_download_run()
+    if patched_dl_run is not None:
+        from rapidocr.utils.download_file import DownloadFileInput
+        from rapidocr.utils.log import logger as rapid_logger
+
+        final_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = final_path.with_name(f".{final_path.name}.{uuid.uuid4().hex}.part")
+        try:
+            patched_dl_run(
+                DownloadFileInput(
+                    file_url=url,
+                    sha256=None,
+                    save_path=tmp_path,
+                    logger=rapid_logger,
+                )
+            )
+            if not tmp_path.is_file():
+                raise ValueError(f"Failed to download {final_path.name} from {url}")
+            if tmp_path.stat().st_size > max_bytes:
+                raise RuntimeError(
+                    f"Download for {final_path.name} exceeded maximum allowed size "
+                    f"({max_bytes} bytes)."
+                )
+            if expected is not None:
+                actual = _sha256_file(tmp_path)
+                if actual != expected:
+                    raise ValueError(
+                        f"SHA-256 mismatch for {final_path.name}: expected {expected}, got {actual}"
+                    )
+            _replace_file_with_retry(tmp_path, final_path)
+        finally:
+            if tmp_path.exists():
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
         return
 
-    from rapidocr.utils.download_file import DownloadFile, DownloadFileInput
-    from rapidocr.utils.log import logger as rapid_logger
-
-    final_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = final_path.parent / f".{final_path.name}.{uuid.uuid4().hex}.tmp"
-    try:
-        DownloadFile.run(
-            DownloadFileInput(
-                file_url=url,
-                sha256=None,
-                save_path=tmp_path,
-                logger=rapid_logger,
-            )
-        )
-        if not tmp_path.is_file():
-            raise ValueError(f"Failed to download {final_path.name} from {url}")
-        actual = _sha256_file(tmp_path)
-        if actual != expected:
-            raise ValueError(
-                f"SHA-256 mismatch for {final_path.name}: expected {expected}, got {actual}"
-            )
-        _replace_file_with_retry(tmp_path, final_path)
-    finally:
-        if tmp_path.exists():
-            with contextlib.suppress(OSError):
-                tmp_path.unlink()
+    _download_verified_url(
+        url,
+        final_path,
+        expected_sha256=expected,
+        max_bytes=max_bytes,
+        target_label=final_path.name,
+        offline_error_factory=lambda: _offline_language_error(
+            final_path.name,
+            final_path,
+            reason="is not cached",
+            install_hint=install_hint,
+        ),
+        mismatch_error_cls=ValueError,
+        network_hint=f" Run `{install_hint}` to cache language models locally.",
+    )
 
 
 def _find_cached_external_model(
@@ -1173,12 +1274,24 @@ def ensure_external_builtin_model(
 
     with _EXTERNAL_DOWNLOAD_LOCK:
         target_dir = get_languages_dir(lang_dir) / "rapidocr"
-        target_dir.mkdir(parents=True, exist_ok=True)
         model_path = target_dir / spec.model_filename
         keys_path = target_dir / spec.keys_filename
+        hint = f"pdf2csv-tables languages install {code}"
 
-        _download_verified_file(spec.model_url, spec.model_sha256, model_path)
-        _download_verified_file(spec.keys_url, spec.keys_sha256, keys_path)
+        _download_verified_file(
+            spec.model_url,
+            spec.model_sha256,
+            model_path,
+            max_bytes=DEFAULT_MAX_MODEL_BYTES,
+            install_hint=hint,
+        )
+        _download_verified_file(
+            spec.keys_url,
+            spec.keys_sha256,
+            keys_path,
+            max_bytes=DEFAULT_MAX_DICT_BYTES,
+            install_hint=hint,
+        )
         return model_path, keys_path
 
 
@@ -1252,7 +1365,10 @@ def _packs_mtime_signature(
         st = packs_dir.stat()
         children: list[tuple[str, int | None, int | None, int | None, tuple[str, ...]]] = []
         with os.scandir(packs_dir) as it:
-            dir_entries = sorted(it, key=lambda e: e.name)
+            dir_entries = sorted(
+                (e for e in it if not e.name.startswith(".")),
+                key=lambda e: e.name,
+            )
         for entry in dir_entries:
             entry_mtime: int | None = None
             with contextlib.suppress(OSError):
@@ -1453,33 +1569,94 @@ def _find_cached_rapidocr_model(
     return None
 
 
-def resolve_rapidocr_config(
+def _find_cached_rapidocr_det_model(
+    *,
+    lang_dir: Path | str | None = None,
+    engine_type: Any | None = None,
+) -> Path | None:
+    """Return cached RapidOCR PP-OCRv6 detection model path if already present on disk."""
+    from rapidocr.inference_engine.base import FileInfo, InferSession
+    from rapidocr.utils.typings import EngineType, LangDet, ModelType, OCRVersion, TaskType
+
+    eng = engine_type if engine_type is not None else EngineType.ONNXRUNTIME
+    try:
+        info = InferSession.get_model_url(
+            FileInfo(
+                engine_type=eng,
+                ocr_version=OCRVersion.PPOCRV6,
+                task_type=TaskType.DET,
+                lang_type=LangDet.CH,
+                model_type=ModelType.SMALL,
+            )
+        )
+        if info and info.get("model_dir"):
+            fname = Path(info["model_dir"]).name
+            return _find_cached_rapidocr_model(fname, lang_dir=lang_dir)
+    except Exception:
+        pass
+    return None
+
+
+def _find_cached_rapidocr_rec_model(
+    lang_rec: Any,
+    *,
+    lang_dir: Path | str | None = None,
+    engine_type: Any | None = None,
+) -> Path | None:
+    """Return cached RapidOCR recognition model path for `lang_rec`, if present on disk."""
+    try:
+        info_tuple = _rapidocr_model_info_for_lang(lang_rec, engine_type=engine_type)
+        if info_tuple is not None:
+            fname = Path(info_tuple[2]["model_dir"]).name
+            return _find_cached_rapidocr_model(fname, lang_dir=lang_dir)
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_rapidocr_config(
     ocr_lang: str | None,
     *,
     lang_dir: Path | str | None = None,
+    check_offline: bool = True,
 ) -> ResolvedRapidOCRLanguage:
-    """Resolve full RapidOCR recognition config (custom pack, pre-installed, or built-in)."""
     from rapidocr import LangRec
 
     packs, alias_map = get_language_registry(lang_dir)
     managed_rapid_dir = get_languages_dir(lang_dir) / "rapidocr"
+    offline = check_offline and is_offline_mode()
+    default_det_cached = _find_cached_rapidocr_det_model(lang_dir=lang_dir)
+
+    def _require_offline_det(det_path: Path | None, lang_hint: str) -> None:
+        if offline and (det_path is None or not det_path.is_file()):
+            raise _offline_language_error(
+                "PP-OCRv6_det_small.onnx",
+                managed_rapid_dir / "PP-OCRv6_det_small.onnx",
+                reason="is not cached",
+                install_hint=f"pdf2csv-tables languages install {lang_hint}",
+            )
 
     if is_auto_language(ocr_lang):
         en_ver, en_mtype = select_rapidocr_rec_version_and_model(LangRec.EN)
-        en_cached: Path | None = None
-        if en_ver is not None and en_mtype is not None:
-            try:
-                info_tuple = _rapidocr_model_info_for_lang(LangRec.EN)
-                if info_tuple is not None:
-                    fname = Path(info_tuple[2]["model_dir"]).name
-                    en_cached = _find_cached_rapidocr_model(fname, lang_dir=lang_dir)
-            except Exception:
-                pass
+        en_cached = (
+            _find_cached_rapidocr_rec_model(LangRec.EN, lang_dir=lang_dir)
+            if (en_ver is not None and en_mtype is not None)
+            else None
+        )
+        if offline and en_cached is None:
+            raise _offline_language_error(
+                "PP-OCRv6_rec_small.onnx",
+                managed_rapid_dir / "PP-OCRv6_rec_small.onnx",
+                reason="is not cached",
+                install_hint="pdf2csv-tables languages install en",
+            )
+        _require_offline_det(default_det_cached, "en")
         return ResolvedRapidOCRLanguage(
             lang_rec=LangRec.EN,
             ocr_version=en_ver,
             model_type=en_mtype,
             model_path=en_cached,
+            det_model_path=default_det_cached,
             model_root_dir=managed_rapid_dir,
             pack=packs.get("en"),
             warnings=(),
@@ -1506,11 +1683,15 @@ def resolve_rapidocr_config(
                 if pack.rapidocr_lang
                 else LangRec.EN
             )
+            det_path = (
+                pack.det_model_path if pack.det_model_path is not None else default_det_cached
+            )
+            _require_offline_det(det_path, "en")
             return ResolvedRapidOCRLanguage(
                 lang_rec=custom_lang_rec,
                 model_path=pack.model_path,
                 keys_path=pack.keys_path,
-                det_model_path=pack.det_model_path,
+                det_model_path=det_path,
                 rec_img_shape=pack.rec_img_shape,
                 rec_pad_mode=pack.rec_pad_mode,
                 model_root_dir=managed_rapid_dir,
@@ -1524,10 +1705,22 @@ def resolve_rapidocr_config(
             cached_ext = _find_cached_external_model(pack.code, lang_dir=lang_dir)
             ext_model_path = cached_ext[0] if cached_ext is not None else None
             ext_keys_path = cached_ext[1] if cached_ext is not None else None
+            det_path = (
+                pack.det_model_path if pack.det_model_path is not None else default_det_cached
+            )
+            if offline and (ext_model_path is None or ext_keys_path is None):
+                raise _offline_language_error(
+                    ext_spec.model_filename,
+                    managed_rapid_dir / ext_spec.model_filename,
+                    reason="is not cached",
+                    install_hint=f"pdf2csv-tables languages install {pack.code}",
+                )
+            _require_offline_det(det_path, pack.code)
             return ResolvedRapidOCRLanguage(
                 lang_rec=LangRec.EN,
                 model_path=ext_model_path,
                 keys_path=ext_keys_path,
+                det_model_path=det_path,
                 rec_pad_mode=ext_spec.rec_pad_mode,
                 external_model_code=pack.code,
                 model_root_dir=managed_rapid_dir,
@@ -1542,22 +1735,40 @@ def resolve_rapidocr_config(
         member = getattr(LangRec, enum_name, None)
         if member is not None:
             rec_ver, rec_mtype = select_rapidocr_rec_version_and_model(member)
-            cached_path: Path | None = None
-            if rec_ver is not None and rec_mtype is not None:
-                try:
-                    info_tuple = _rapidocr_model_info_for_lang(member)
-                    if info_tuple is not None:
-                        _, _, info = info_tuple
-                        fname = Path(info["model_dir"]).name
-                        cached_path = _find_cached_rapidocr_model(fname, lang_dir=lang_dir)
-                except Exception:
-                    pass
+            cached_path = (
+                _find_cached_rapidocr_rec_model(member, lang_dir=lang_dir)
+                if (rec_ver is not None and rec_mtype is not None)
+                else None
+            )
+            det_path = (
+                pack.det_model_path
+                if (pack is not None and pack.det_model_path is not None)
+                else default_det_cached
+            )
+            if offline and cached_path is None:
+                info_tuple = _rapidocr_model_info_for_lang(member)
+                fname = (
+                    Path(info_tuple[2]["model_dir"]).name
+                    if info_tuple is not None
+                    else f"{code}_rec.onnx"
+                )
+                raise _offline_language_error(
+                    fname,
+                    managed_rapid_dir / fname,
+                    reason="is not cached",
+                    install_hint=f"pdf2csv-tables languages install {code}",
+                )
+            _require_offline_det(det_path, code)
 
             return ResolvedRapidOCRLanguage(
                 lang_rec=member,
                 ocr_version=rec_ver,
                 model_type=rec_mtype,
                 model_path=cached_path,
+                keys_path=pack.keys_path if pack is not None else None,
+                det_model_path=det_path,
+                rec_img_shape=pack.rec_img_shape if pack is not None else None,
+                rec_pad_mode=pack.rec_pad_mode if pack is not None else "zero",
                 model_root_dir=managed_rapid_dir,
                 pack=pack,
                 warnings=tuple(warnings),
@@ -1570,14 +1781,38 @@ def resolve_rapidocr_config(
         "or run `pdf2csv-tables languages` to list available languages."
     )
     en_ver, en_mtype = select_rapidocr_rec_version_and_model(LangRec.EN)
+    en_cached = (
+        _find_cached_rapidocr_rec_model(LangRec.EN, lang_dir=lang_dir)
+        if (en_ver is not None and en_mtype is not None)
+        else None
+    )
+    if offline and en_cached is None:
+        raise _offline_language_error(
+            "PP-OCRv6_rec_small.onnx",
+            managed_rapid_dir / "PP-OCRv6_rec_small.onnx",
+            reason="is not cached",
+            install_hint="pdf2csv-tables languages install en",
+        )
+    _require_offline_det(default_det_cached, "en")
     return ResolvedRapidOCRLanguage(
         lang_rec=LangRec.EN,
         ocr_version=en_ver,
         model_type=en_mtype,
+        model_path=en_cached,
+        det_model_path=default_det_cached,
         model_root_dir=managed_rapid_dir,
         pack=packs.get("en"),
         warnings=tuple(warnings),
     )
+
+
+def resolve_rapidocr_config(
+    ocr_lang: str | None,
+    *,
+    lang_dir: Path | str | None = None,
+) -> ResolvedRapidOCRLanguage:
+    """Resolve full RapidOCR recognition config (custom pack, pre-installed, or built-in)."""
+    return _resolve_rapidocr_config(ocr_lang, lang_dir=lang_dir, check_offline=True)
 
 
 def resolve_rapidocr_lang(
@@ -1658,6 +1893,7 @@ def add_custom_language(
     normalized_rapidocr_lang = (
         _validate_rapidocr_lang_name(rapidocr_lang) if rapidocr_lang else None
     )
+    valid_rec_shape = _validate_rec_img_shape(rec_img_shape) if rec_img_shape is not None else None
 
     # Validate all source files BEFORE creating any directories on disk.
     def _validate_src(src: Path | str | None, label: str) -> Path | None:
@@ -1708,7 +1944,7 @@ def add_custom_language(
             model_path=staged_model,
             keys_path=staged_keys,
             det_model_path=staged_det,
-            rec_img_shape=rec_img_shape,
+            rec_img_shape=valid_rec_shape,
             rtl=rtl,
             description=description.strip(),
             pack_dir=pack_dir,
@@ -1757,7 +1993,12 @@ def install_language_pack_from_path(
                         raise ValueError(
                             f"Symlinks are not allowed in language pack archive: {member.filename}"
                         )
-                    target = (work_root / member.filename).resolve()
+                    if _is_unsafe_relative_path_str(member.filename):
+                        raise ValueError(f"Unsafe path in language pack archive: {member.filename}")
+                    norm_member_parts = [
+                        part for part in member.filename.replace("\\", "/").split("/") if part
+                    ]
+                    target = (work_root / Path(*norm_member_parts)).resolve()
                     if not target.is_relative_to(work_root):
                         raise ValueError(f"Unsafe path in language pack archive: {member.filename}")
                     total_uncompressed += max(0, int(member.file_size))
@@ -1770,7 +2011,10 @@ def install_language_pack_from_path(
                 actual_uncompressed = 0
                 chunk_size = 64 * 1024
                 for member in members:
-                    target = (work_root / member.filename).resolve()
+                    norm_member_parts = [
+                        part for part in member.filename.replace("\\", "/").split("/") if part
+                    ]
+                    target = (work_root / Path(*norm_member_parts)).resolve()
                     if member.is_dir():
                         target.mkdir(parents=True, exist_ok=True)
                         continue
@@ -1901,48 +2145,42 @@ def install_language(
             return [installed_pack.pack_dir] if installed_pack.pack_dir else []
 
     from rapidocr.inference_engine.base import FileInfo, InferSession
-    from rapidocr.utils.download_file import DownloadFile, DownloadFileInput
-    from rapidocr.utils.log import logger as rapid_logger
     from rapidocr.utils.typings import EngineType, LangDet, ModelType, OCRVersion, TaskType
 
-    resolved = resolve_rapidocr_config(lang, lang_dir=lang_dir)
+    resolved = _resolve_rapidocr_config(lang, lang_dir=lang_dir, check_offline=False)
     if resolved.pack is not None and resolved.pack.model_path is not None:
         return [resolved.pack.model_path]
     if resolved.warnings:
         raise ValueError(" ".join(resolved.warnings))
 
     target_dir = get_languages_dir(lang_dir) / "rapidocr"
-    target_dir.mkdir(parents=True, exist_ok=True)
+    install_hint = f"pdf2csv-tables languages install {lang}"
 
     downloaded: list[Path] = []
     seen_paths: set[Path] = set()
 
     def _download_entry(model_info: dict[str, str]) -> Path:
         save_path = target_dir / Path(model_info["model_dir"]).name
-        if not save_path.is_file():
-            DownloadFile.run(
-                DownloadFileInput(
-                    file_url=model_info["model_dir"],
-                    sha256=model_info.get("SHA256"),
-                    save_path=save_path,
-                    logger=rapid_logger,
-                )
-            )
+        _download_verified_file(
+            model_info["model_dir"],
+            model_info.get("SHA256"),
+            save_path,
+            max_bytes=DEFAULT_MAX_MODEL_BYTES,
+            install_hint=install_hint,
+        )
         if save_path not in seen_paths:
             seen_paths.add(save_path)
             downloaded.append(save_path)
         dict_url = model_info.get("dict_url")
         if dict_url:
             dict_path = target_dir / Path(dict_url).name
-            if not dict_path.is_file():
-                DownloadFile.run(
-                    DownloadFileInput(
-                        file_url=dict_url,
-                        sha256=None,
-                        save_path=dict_path,
-                        logger=rapid_logger,
-                    )
-                )
+            _download_verified_file(
+                dict_url,
+                model_info.get("dict_SHA256") or None,
+                dict_path,
+                max_bytes=DEFAULT_MAX_DICT_BYTES,
+                install_hint=install_hint,
+            )
             if dict_path not in seen_paths:
                 seen_paths.add(dict_path)
                 downloaded.append(dict_path)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from pdf_table_extractor.hardware import (
@@ -258,3 +260,209 @@ def test_hardware_cpu_budget_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(hw, "_read_cgroup_cpu_limit", lambda: None)
     assert hw.detect_available_cpus() == 16
     assert hw.compute_ort_intra_threads(1) == 8
+
+
+def test_hardware_visible_devices_masking_and_ort_torch_distrust(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """High #11: *_VISIBLE_DEVICES masking and distrusting ORT GPU EPs when PyTorch reports 0."""
+    import sys
+    import types
+
+    from pdf_table_extractor import hardware as hw
+
+    hw._clear_gpu_probe_cache()
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("ROCR_VISIBLE_DEVICES", raising=False)
+
+    # 1. ORT reports CUDAExecutionProvider, but CUDA-built PyTorch reports is_available() == False.
+    monkeypatch.setattr(hw, "_probe_onnxruntime", lambda: (True, "1.20.0", (CUDA_EP, CPU_EP)))
+    fake_torch = types.ModuleType("torch")
+    fake_torch.__version__ = "2.6.0+cu124"  # type: ignore[attr-defined]
+    fake_torch.version = types.SimpleNamespace(cuda="12.4", hip=None)  # type: ignore[attr-defined]
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: False,
+        device_count=lambda: 0,
+        get_device_name=lambda _idx: "",
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    rep_no_cuda = probe_hardware()
+    assert rep_no_cuda.gpu_vendor == "none"
+    assert rep_no_cuda.recommended_device == "cpu"
+    assert rep_no_cuda.cuda_device_count == 0
+    assert resolve_accelerator("auto", report=rep_no_cuda).resolved_device == "cpu"
+    with pytest.raises(RuntimeError, match="NVIDIA CUDA was requested"):
+        resolve_accelerator("cuda", strict=True, report=rep_no_cuda)
+
+    # 2. Same distrust for ROCm-built PyTorch reporting is_available() == False + MIGraphX/ROCm EP.
+    monkeypatch.setattr(
+        hw, "_probe_onnxruntime", lambda: (True, "1.23.0", (MIGRAPHX_EP, ROCM_EP, CPU_EP))
+    )
+    fake_torch.version = types.SimpleNamespace(cuda=None, hip="6.2.0")  # type: ignore[attr-defined]
+    rep_no_rocm = probe_hardware()
+    assert rep_no_rocm.gpu_vendor == "none"
+    assert rep_no_rocm.recommended_device == "cpu"
+    assert rep_no_rocm.rocm_device_count == 0
+    assert resolve_accelerator("auto", report=rep_no_rocm).resolved_device == "cpu"
+    with pytest.raises(RuntimeError, match="AMD ROCm was requested"):
+        resolve_accelerator("rocm", strict=True, report=rep_no_rocm)
+
+    # 3. CUDA_VISIBLE_DEVICES="" / "-1" / "NoDevFiles" masks CUDA even if PyTorch/ORT exist.
+    monkeypatch.setattr(hw, "_probe_onnxruntime", lambda: (True, "1.20.0", (CUDA_EP, CPU_EP)))
+    fake_torch.version = types.SimpleNamespace(cuda="12.4", hip=None)  # type: ignore[attr-defined]
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: True,
+        device_count=lambda: 2,
+        get_device_name=lambda idx: f"NVIDIA GPU {idx}",
+    )
+    for masked in ("", "-1", "NoDevFiles", "none"):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", masked)
+        rep_masked = probe_hardware()
+        assert rep_masked.recommended_device == "cpu"
+        assert rep_masked.gpu_vendor == "none"
+        assert rep_masked.cuda_device_count == 0
+        assert resolve_accelerator("auto", report=rep_masked).resolved_device == "cpu"
+        with pytest.raises(RuntimeError, match="NVIDIA CUDA was requested"):
+            resolve_accelerator("cuda", strict=True, report=rep_masked)
+
+    # 4. HIP_VISIBLE_DEVICES="" and ROCR_VISIBLE_DEVICES="" mask AMD ROCm.
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(hw, "_probe_onnxruntime", lambda: (True, "1.23.0", (MIGRAPHX_EP, CPU_EP)))
+    fake_torch.version = types.SimpleNamespace(cuda=None, hip="6.2.0")  # type: ignore[attr-defined]
+    for env_var in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+        monkeypatch.setenv(env_var, "")
+        rep_rocm_masked = probe_hardware()
+        assert rep_rocm_masked.recommended_device == "cpu"
+        assert rep_rocm_masked.rocm_device_count == 0
+        with pytest.raises(RuntimeError, match="AMD ROCm was requested"):
+            resolve_accelerator("rocm", strict=True, report=rep_rocm_masked)
+        monkeypatch.delenv(env_var, raising=False)
+
+
+def test_hardware_ctypes_runtime_probe_and_gpu_id_validation_without_torch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """High #11 & Medium #13: ctypes CUDA/ROCm runtime probe & gpu_id validation without PyTorch."""
+    import ctypes
+    from typing import Any
+
+    from pdf_table_extractor import hardware as hw
+
+    hw._clear_gpu_probe_cache()
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("ROCR_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(hw, "_probe_torch", lambda: (False, None, False, None, None, (), 0))
+
+    # 1. Missing libcuda on CPU-only container with onnxruntime-gpu -> CPU fallback & strict error.
+    monkeypatch.setattr(hw, "_probe_onnxruntime", lambda: (True, "1.20.0", (CUDA_EP, CPU_EP)))
+
+    def _missing_cdll(name: str) -> Any:
+        raise OSError(f"cannot open shared object file: {name}")
+
+    monkeypatch.setattr(ctypes, "CDLL", _missing_cdll)
+    rep_missing = probe_hardware()
+    assert rep_missing.gpu_vendor == "none"
+    assert rep_missing.recommended_device == "cpu"
+    assert rep_missing.cuda_device_count == 0
+    assert resolve_accelerator("auto", report=rep_missing).resolved_device == "cpu"
+    with pytest.raises(RuntimeError, match="NVIDIA CUDA was requested"):
+        resolve_accelerator("cuda", strict=True, report=rep_missing)
+
+    # 2. Live 2-GPU NVIDIA driver via ctypes (no PyTorch): cached probe + gpu_id bounds check!
+    cdll_calls = 0
+
+    class _FakeCudaLib:
+        def cuInit(self, _flags: int) -> int:
+            return 0
+
+        def cuDeviceGetCount(self, out_ptr: Any) -> int:
+            out_ptr._obj.value = 2
+            return 0
+
+    def _cuda_cdll(_name: str) -> Any:
+        nonlocal cdll_calls
+        cdll_calls += 1
+        return _FakeCudaLib()
+
+    monkeypatch.setattr(ctypes, "CDLL", _cuda_cdll)
+    rep_2gpu = probe_hardware()
+    assert rep_2gpu.gpu_vendor == "nvidia"
+    assert rep_2gpu.recommended_device == "cuda"
+    assert rep_2gpu.gpu_count == 2
+    assert rep_2gpu.cuda_device_count == 2
+    assert rep_2gpu.gpu_names == ()
+
+    # Second probe_hardware() reuses the cached ctypes device count.
+    rep_2gpu_cached = probe_hardware()
+    assert rep_2gpu_cached.cuda_device_count == 2
+    assert cdll_calls == 1
+
+    # Valid gpu_id=1 succeeds; out-of-range gpu_id=99 raises under strict=True and falls back else.
+    acc_ok = resolve_accelerator("cuda", gpu_id=1, strict=True, report=rep_2gpu)
+    assert acc_ok.resolved_device == "cuda"
+    assert acc_ok.gpu_id == 1
+
+    with pytest.raises(ValueError, match="out of range.*detected 2 GPU"):
+        resolve_accelerator("cuda", gpu_id=99, strict=True, report=rep_2gpu)
+
+    acc_fb = resolve_accelerator("cuda", gpu_id=99, strict=False, report=rep_2gpu)
+    assert acc_fb.resolved_device == "cuda"
+    assert acc_fb.gpu_id == 0
+    assert any("out of range" in w for w in acc_fb.warnings)
+
+    # CUDA_VISIBLE_DEVICES="0" narrows effective device count from 2 to 1.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    rep_1gpu = probe_hardware()
+    assert rep_1gpu.cuda_device_count == 1
+    with pytest.raises(ValueError, match="out of range.*detected 1 GPU"):
+        resolve_accelerator("cuda", gpu_id=1, strict=True, report=rep_1gpu)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    # 3. AMD ROCm ctypes probe (hipGetDeviceCount -> 1) without PyTorch validates gpu_id bounds.
+    monkeypatch.setattr(hw, "_probe_onnxruntime", lambda: (True, "1.23.0", (ROCM_EP, CPU_EP)))
+
+    class _FakeHipLib:
+        def hipGetDeviceCount(self, out_ptr: Any) -> int:
+            out_ptr._obj.value = 1
+            return 0
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda _name: _FakeHipLib())
+    rep_rocm_1gpu = probe_hardware()
+    assert rep_rocm_1gpu.gpu_vendor == "amd"
+    assert rep_rocm_1gpu.recommended_device == "rocm"
+    assert rep_rocm_1gpu.rocm_device_count == 1
+    with pytest.raises(ValueError, match="out of range.*detected 1 GPU"):
+        resolve_accelerator("rocm", gpu_id=1, strict=True, report=rep_rocm_1gpu)
+
+
+def test_read_cgroup_cpu_limit_guards_leaf_resolve_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Low #11: PermissionError/OSError on leaf.resolve() falls back cleanly to root cgroup."""
+    from pathlib import Path as _Path
+
+    from pdf_table_extractor.hardware import _read_cgroup_cpu_limit
+
+    cg_root = tmp_path / "cgroup"
+    cg_root.mkdir()
+    (cg_root / "cpu.max").write_text("200000 100000\n", encoding="utf-8")
+    proc_cg = tmp_path / "proc_cgroup"
+    proc_cg.write_text("0::/restricted/pod\n", encoding="utf-8")
+
+    real_resolve = _Path.resolve
+
+    def _deny_leaf_resolve(self: _Path, strict: bool = False) -> _Path:
+        if "restricted" in self.parts:
+            raise PermissionError("access denied to leaf cgroup")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(_Path, "resolve", _deny_leaf_resolve)
+    limit = _read_cgroup_cpu_limit(
+        cgroup_v2_root=cg_root,
+        cgroup_v1_cpu_root=tmp_path / "cgroup_v1",
+        proc_cgroup_path=proc_cg,
+    )
+    assert limit == 2

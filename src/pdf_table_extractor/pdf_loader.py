@@ -72,7 +72,12 @@ def list_images_in_dir(directory: Path) -> list[Path]:
 
 
 def _is_pdf_bytes(data: bytes | bytearray) -> bool:
-    return b"%PDF-" in bytes(data[:1024])
+    head = bytes(data[:1024])
+    if head.lstrip().startswith(b"%PDF-"):
+        return True
+    if _looks_like_image_bytes(head):
+        return False
+    return b"%PDF-" in head
 
 
 def _looks_like_image_bytes(head: bytes) -> bool:
@@ -152,14 +157,37 @@ def _to_opaque_rgb(img: Image.Image) -> Image.Image:
 
     Uses single-canvas RGB `paste(..., mask=alpha)` instead of allocating multiple full-size
     RGBA intermediate buffers via `Image.alpha_composite`, cutting peak RAM ~50% on large PNGs.
+    Downscales 16-bit/integer grayscale modes (`I;16*`, `I`) cleanly to 8-bit `"L"` before
+    converting to `"RGB"` so mid-gray pixels are not clamped to white.
     """
     if img.mode == "RGB":
         return img
-    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+    if img.mode in ("RGBA", "LA", "PA", "RGBa") or (img.mode == "P" and "transparency" in img.info):
         rgba = img if img.mode == "RGBA" else img.convert("RGBA")
         background = Image.new("RGB", rgba.size, (255, 255, 255))
         background.paste(rgba, mask=rgba.getchannel("A"))
         return background
+    if img.mode.startswith("I;16") or img.mode == "I":
+        arr = np.asarray(img)
+        if img.mode.startswith("I;16"):
+            if np.issubdtype(arr.dtype, np.signedinteger):
+                arr8 = (np.clip(arr, 0, 65535).astype(np.uint16) >> 8).astype(np.uint8)
+            else:
+                arr8 = (arr.astype(np.uint16) >> 8).astype(np.uint8)
+        else:
+            arr_i = arr.astype(np.int64)
+            max_val = int(np.max(arr_i)) if arr_i.size > 0 else 0
+            if max_val <= 255:
+                arr8 = np.clip(arr_i, 0, 255).astype(np.uint8)
+            elif max_val <= 65535:
+                arr8 = (np.clip(arr_i, 0, 65535) >> 8).astype(np.uint8)
+            else:
+                arr8 = np.clip(
+                    np.rint(np.clip(arr_i, 0, None) * (255.0 / float(max_val))),
+                    0,
+                    255,
+                ).astype(np.uint8)
+        return Image.fromarray(arr8, mode="L").convert("RGB")
     return img.convert("RGB")
 
 
@@ -342,9 +370,10 @@ def _split_tall_rgb_image(
                 f"Tall image ({w}×{h} px) exceeds vertical strip limit "
                 f"({strip_cap} strips / max_pages)."
             )
-        y_target = min(h, y + target_h)
+        min_cut_for_cap = h - (strip_cap - len(strips) - 1) * max_image_dimension
+        y_target = min(h, max(y + target_h, min_cut_for_cap))
         margin = min(320, max(80, target_h // 5))
-        y_lo = max(y + 400, y_target - margin)
+        y_lo = max(y + 400, y_target - margin, min_cut_for_cap)
         y_hi = min(h - 200, y + max_image_dimension, y_target + margin)
         if y_hi > y_lo + 4:
             y_cut = _find_vertical_cut_y(rgb, y_lo, y_hi, y_target)
@@ -427,24 +456,34 @@ def _open_image_frames(
     accumulated_pixels: int = 0,
     max_total_pixels: int | None = None,
     max_image_dimension: int | None = None,
+    max_strips: int | None = None,
+    pixel_counter: list[int] | None = None,
 ) -> list[tuple[int, Image.Image]]:
     """Load opaque RGB frame(s) from an image path, raw bytes, or PIL Image (handles EXIF & TIFF).
 
     When `frame_indices` (0-based) is provided, only matching frames are decoded into memory.
     Returns `(zero_based_frame_index, rgb_image)` pairs.
     """
+    acc_pixels = pixel_counter[0] if pixel_counter is not None else accumulated_pixels
     if isinstance(source, Image.Image):
         if frame_indices is not None and 0 not in frame_indices:
             return []
-        _check_pixel_budget(
+        acc_pixels = _check_pixel_budget(
             source.width,
             source.height,
             page_number=1,
             max_page_pixels=max_page_pixels,
-            accumulated_pixels=accumulated_pixels,
+            accumulated_pixels=acc_pixels,
             max_total_pixels=max_total_pixels,
         )
-        return [(0, strip) for strip in _owned_opaque_rgb_pages(source, max_image_dimension)]
+        if pixel_counter is not None:
+            pixel_counter[0] = acc_pixels
+        if max_strips is not None and max_strips <= 0:
+            raise ValueError("Image exceeds vertical strip limit (0 strips / max_pages).")
+        return [
+            (0, strip)
+            for strip in _owned_opaque_rgb_pages(source, max_image_dimension, max_strips=max_strips)
+        ]
 
     try:
         cm = (
@@ -463,12 +502,13 @@ def _open_image_frames(
         raise ValueError(f"Unsupported or unreadable image input: {label}") from exc
 
     frames: list[tuple[int, Image.Image]] = []
-    acc_pixels = accumulated_pixels
+    emitted_strips = 0
     try:
         with cm as im:
             n_frames = max(1, int(getattr(im, "n_frames", 1)))
             if frame_indices is not None and n_frames > 1:
-                for idx in sorted(i for i in frame_indices if 0 <= i < n_frames):
+                selected_idxs = sorted(i for i in frame_indices if 0 <= i < n_frames)
+                for pos, idx in enumerate(selected_idxs):
                     im.seek(idx)
                     acc_pixels = _check_pixel_budget(
                         im.width,
@@ -478,12 +518,35 @@ def _open_image_frames(
                         accumulated_pixels=acc_pixels,
                         max_total_pixels=max_total_pixels,
                     )
-                    for strip in _owned_opaque_rgb_pages(im, max_image_dimension):
+                    if pixel_counter is not None:
+                        pixel_counter[0] = acc_pixels
+                    remaining_frames = len(selected_idxs) - pos - 1
+                    frame_strip_budget = (
+                        max_strips - emitted_strips - remaining_frames
+                        if max_strips is not None
+                        else None
+                    )
+                    if frame_strip_budget is not None and frame_strip_budget <= 0:
+                        raise ValueError(
+                            f"Image exceeds vertical strip limit ({max_strips} strips / max_pages)."
+                        )
+                    strips = _owned_opaque_rgb_pages(
+                        im, max_image_dimension, max_strips=frame_strip_budget
+                    )
+                    emitted_strips += len(strips)
+                    for strip in strips:
                         frames.append((idx, strip))
             else:
+                selected_count = (
+                    sum(1 for idx in range(n_frames) if idx in frame_indices)
+                    if frame_indices is not None
+                    else n_frames
+                )
+                seen_selected = 0
                 for idx, frame in enumerate(ImageSequence.Iterator(im)):
                     if frame_indices is not None and idx not in frame_indices:
                         continue
+                    seen_selected += 1
                     acc_pixels = _check_pixel_budget(
                         frame.width,
                         frame.height,
@@ -492,9 +555,27 @@ def _open_image_frames(
                         accumulated_pixels=acc_pixels,
                         max_total_pixels=max_total_pixels,
                     )
+                    if pixel_counter is not None:
+                        pixel_counter[0] = acc_pixels
+                    remaining_frames = max(0, selected_count - seen_selected)
+                    frame_strip_budget = (
+                        max_strips - emitted_strips - remaining_frames
+                        if max_strips is not None
+                        else None
+                    )
+                    if frame_strip_budget is not None and frame_strip_budget <= 0:
+                        raise ValueError(
+                            f"Image exceeds vertical strip limit ({max_strips} strips / max_pages)."
+                        )
                     # Detach pixels before closing the underlying file handle.
-                    for strip in _owned_opaque_rgb_pages(frame, max_image_dimension):
+                    strips = _owned_opaque_rgb_pages(
+                        frame, max_image_dimension, max_strips=frame_strip_budget
+                    )
+                    emitted_strips += len(strips)
+                    for strip in strips:
                         frames.append((idx, strip))
+    except ValueError:
+        raise
     except (UnidentifiedImageError, Image.DecompressionBombError, OSError, SyntaxError) as exc:
         label = "<bytes>" if isinstance(source, (bytes, bytearray)) else str(source)
         raise ValueError(f"Could not decode image input: {label} ({exc})") from exc
@@ -687,12 +768,13 @@ def _extract_native_pdf_tokens_locked(
         words: list[OcrToken] = []
         cur_chars: list[str] = []
         cur_box: list[float] | None = None
+        prev_raw_box: tuple[float, float, float, float] | None = None
         cur_dir = 0  # 0 = undecided, +1 = LTR, -1 = RTL
         f_img_w = float(img_w)
         f_img_h = float(img_h)
 
         def _flush() -> None:
-            nonlocal cur_chars, cur_box, cur_dir
+            nonlocal cur_chars, cur_box, prev_raw_box, cur_dir
             if cur_chars and cur_box is not None:
                 raw_s = "".join(cur_chars)
                 if raw_s.isascii() and raw_s.isprintable() and " " not in raw_s:
@@ -718,6 +800,7 @@ def _extract_native_pdf_tokens_locked(
                     )
             cur_chars = []
             cur_box = None
+            prev_raw_box = None
             cur_dir = 0
 
         for idx, ch in indexed_chars:
@@ -745,6 +828,7 @@ def _extract_native_pdf_tokens_locked(
             if right <= left and top <= bottom:
                 continue
 
+            raw_box = (left, bottom, right, top)
             dx1 = float(round(x0 + ax * left + bx * top))
             dy1 = float(round(y0 + ay * left + by * top))
             dx2 = float(round(x0 + ax * right + bx * bottom))
@@ -754,6 +838,12 @@ def _extract_native_pdf_tokens_locked(
             ch_h = 2.0 if (y2 - y1) < 2.0 else (y2 - y1)
 
             if cur_box is not None:
+                if prev_raw_box is not None and raw_box == prev_raw_box:
+                    # Multi-character PDF ligature expansion (e.g. fi, fl, ffi, Arabic لا):
+                    # PDFium emits the identical glyph box for each expanded code point; append
+                    # directly without horizontal-gap flushing or altering `cur_dir`.
+                    cur_chars.append(ch)
+                    continue
                 prev_h = cur_box[3] - cur_box[1]
                 if prev_h < 2.0:
                     prev_h = 2.0
@@ -814,6 +904,7 @@ def _extract_native_pdf_tokens_locked(
                     cur_box[2] = x2
                 if y2 > cur_box[3]:
                     cur_box[3] = y2
+            prev_raw_box = raw_box
 
         _flush()
         return tuple(words)
@@ -1369,6 +1460,7 @@ def _open_pdf_pages(
     max_image_dimension: int | None = None,
     skip_ocr_estimate: bool = False,
     digital_fast_path: bool = False,
+    pixel_counter: list[int] | None = None,
 ) -> tuple[Iterator[PageImage], int, int, int, list[str], Callable[[], None]]:
     """Open a PDF and stream one rendered/embedded `PageImage` at a time.
 
@@ -1425,7 +1517,7 @@ def _open_pdf_pages(
         )
 
     def _iter_pages() -> Iterator[PageImage]:
-        acc_pixels = accumulated_pixels
+        acc_pixels = pixel_counter[0] if pixel_counter is not None else accumulated_pixels
         try:
             for page_num in target_pages:
                 if mode == "render":
@@ -1448,6 +1540,8 @@ def _open_pdf_pages(
                             )
                         finally:
                             page.close()
+                    if pixel_counter is not None:
+                        pixel_counter[0] = acc_pixels
                     yield page_img
                 else:
                     with _PDFIUM_LOCK:
@@ -1487,6 +1581,8 @@ def _open_pdf_pages(
                                 )
                         finally:
                             page.close()
+                    if pixel_counter is not None:
+                        pixel_counter[0] = acc_pixels
                     if embedded:
                         yield from embedded
                     elif fallback_page_img is not None:
@@ -1545,6 +1641,7 @@ def _open_image_source_pages(
     accumulated_pixels: int = 0,
     max_total_pixels: int | None = None,
     max_image_dimension: int | None = None,
+    pixel_counter: list[int] | None = None,
 ) -> tuple[Iterator[PageImage], int, int, list[str], Callable[[], None] | None]:
     """Stream only the requested `--pages` frames from an image path, bytes, or PIL Image."""
     if isinstance(source, Image.Image):
@@ -1559,14 +1656,17 @@ def _open_image_source_pages(
         def _iter_pil() -> Iterator[PageImage]:
             if not selected:
                 return
-            _check_pixel_budget(
+            start_acc = pixel_counter[0] if pixel_counter is not None else accumulated_pixels
+            new_acc = _check_pixel_budget(
                 source.width,
                 source.height,
                 page_number=1,
                 max_page_pixels=max_page_pixels,
-                accumulated_pixels=accumulated_pixels,
+                accumulated_pixels=start_acc,
                 max_total_pixels=max_total_pixels,
             )
+            if pixel_counter is not None:
+                pixel_counter[0] = new_acc
             strips = _owned_opaque_rgb_pages(source, max_image_dimension, max_strips=max_pages)
             for strip_idx, rgb in enumerate(strips):
                 yield PageImage(
@@ -1621,7 +1721,7 @@ def _open_image_source_pages(
             cm.close()
 
     def _iter_frames() -> Iterator[PageImage]:
-        acc_pixels = accumulated_pixels
+        acc_pixels = pixel_counter[0] if pixel_counter is not None else accumulated_pixels
         emitted_strips = 0
         try:
             for frame_pos, page_num in enumerate(selected):
@@ -1637,12 +1737,18 @@ def _open_image_source_pages(
                         accumulated_pixels=acc_pixels,
                         max_total_pixels=max_total_pixels,
                     )
+                    if pixel_counter is not None:
+                        pixel_counter[0] = acc_pixels
                     remaining_frames = len(selected) - frame_pos - 1
                     strip_budget = (
-                        max(1, max_pages - emitted_strips - remaining_frames)
+                        max_pages - emitted_strips - remaining_frames
                         if max_pages is not None
                         else None
                     )
+                    if strip_budget is not None and strip_budget <= 0:
+                        raise ValueError(
+                            f"Image exceeds vertical strip limit ({max_pages} strips / max_pages)."
+                        )
                     strips = _owned_opaque_rgb_pages(
                         cm, max_image_dimension, max_strips=strip_budget
                     )
@@ -1741,6 +1847,7 @@ def _open_input_pages(
     max_image_dimension: int | None = None,
     skip_pdf_ocr_estimate: bool = False,
     digital_fast_path: bool = False,
+    pixel_counter: list[int] | None = None,
 ) -> OpenedInputPages:
     # 1. Single PIL Image object
     if isinstance(source, Image.Image):
@@ -1752,6 +1859,7 @@ def _open_input_pages(
             accumulated_pixels=accumulated_pixels,
             max_total_pixels=max_total_pixels,
             max_image_dimension=max_image_dimension,
+            pixel_counter=pixel_counter,
         )
         return OpenedInputPages(
             total_pages=total,
@@ -1780,6 +1888,7 @@ def _open_input_pages(
                 max_image_dimension=max_image_dimension,
                 skip_ocr_estimate=skip_pdf_ocr_estimate,
                 digital_fast_path=digital_fast_path,
+                pixel_counter=pixel_counter,
             )
             return OpenedInputPages(
                 total_pages=total,
@@ -1798,6 +1907,7 @@ def _open_input_pages(
             accumulated_pixels=accumulated_pixels,
             max_total_pixels=max_total_pixels,
             max_image_dimension=max_image_dimension,
+            pixel_counter=pixel_counter,
         )
         return OpenedInputPages(
             total_pages=total,
@@ -1833,7 +1943,9 @@ def _open_input_pages(
             resolved_dir = path.resolve() if not path.name else path
 
             def _iter_dir_pages() -> Iterator[PageImage]:
-                acc_pixels = accumulated_pixels
+                pixel_box = pixel_counter if pixel_counter is not None else [accumulated_pixels]
+                emitted_strips = 0
+                remaining_selected = len(selected)
                 cursor = 1
                 for img_path, cnt in file_counts:
                     wanted_frames = sorted(
@@ -1842,20 +1954,37 @@ def _open_input_pages(
                         if (cursor + local_idx) in selected_set
                     )
                     if wanted_frames:
+                        remaining_selected -= len(wanted_frames)
+                        item_strip_budget = (
+                            max_pages - emitted_strips - remaining_selected
+                            if max_pages is not None
+                            else None
+                        )
+                        if item_strip_budget is not None and item_strip_budget < len(wanted_frames):
+                            raise ValueError(
+                                f"Image directory exceeds vertical strip limit "
+                                f"({max_pages} strips / max_pages)."
+                            )
                         if cnt > 1:
                             frame_spec = ",".join(str(idx + 1) for idx in wanted_frames)
                             sub_iter, _, _, _, sub_close = _open_image_source_pages(
                                 img_path,
                                 pages=frame_spec,
-                                max_pages=None,
+                                max_pages=item_strip_budget,
                                 max_page_pixels=max_page_pixels,
-                                accumulated_pixels=acc_pixels,
+                                accumulated_pixels=pixel_box[0],
                                 max_total_pixels=max_total_pixels,
                                 max_image_dimension=max_image_dimension,
+                                pixel_counter=pixel_box,
                             )
                             try:
                                 for frame_page in sub_iter:
-                                    acc_pixels += frame_page.width * frame_page.height
+                                    emitted_strips += 1
+                                    if max_pages is not None and emitted_strips > max_pages:
+                                        raise ValueError(
+                                            f"Image directory exceeds vertical strip limit "
+                                            f"({max_pages} strips / max_pages)."
+                                        )
                                     yield PageImage(
                                         page_number=cursor + frame_page.page_number - 1,
                                         image_index=frame_page.image_index,
@@ -1876,13 +2005,20 @@ def _open_input_pages(
                                 img_path,
                                 frame_indices=set(wanted_frames),
                                 max_page_pixels=max_page_pixels,
-                                accumulated_pixels=acc_pixels,
+                                accumulated_pixels=pixel_box[0],
                                 max_total_pixels=max_total_pixels,
                                 max_image_dimension=max_image_dimension,
+                                max_strips=item_strip_budget,
+                                pixel_counter=pixel_box,
                             ):
                                 strip_idx = strip_counts.get(decoded_idx, 0)
                                 strip_counts[decoded_idx] = strip_idx + 1
-                                acc_pixels += rgb.width * rgb.height
+                                emitted_strips += 1
+                                if max_pages is not None and emitted_strips > max_pages:
+                                    raise ValueError(
+                                        f"Image directory exceeds vertical strip limit "
+                                        f"({max_pages} strips / max_pages)."
+                                    )
                                 yield PageImage(
                                     page_number=cursor + decoded_idx,
                                     image_index=strip_idx,
@@ -1917,6 +2053,7 @@ def _open_input_pages(
                 max_image_dimension=max_image_dimension,
                 skip_ocr_estimate=skip_pdf_ocr_estimate,
                 digital_fast_path=digital_fast_path,
+                pixel_counter=pixel_counter,
             )
             return OpenedInputPages(
                 total_pages=total,
@@ -1936,6 +2073,7 @@ def _open_input_pages(
             accumulated_pixels=accumulated_pixels,
             max_total_pixels=max_total_pixels,
             max_image_dimension=max_image_dimension,
+            pixel_counter=pixel_counter,
         )
         return OpenedInputPages(
             total_pages=total,
@@ -1992,7 +2130,9 @@ def _open_input_pages(
         items_snapshot = [(item, cnt) for item, cnt, _, _ in item_infos]
 
         def _iter_sequence_pages() -> Iterator[PageImage]:
-            acc_pixels = accumulated_pixels
+            pixel_box = pixel_counter if pixel_counter is not None else [accumulated_pixels]
+            emitted_units = 0
+            remaining_selected = len(selected)
             cursor = 1
             for item, item_total in items_snapshot:
                 wanted_local = [
@@ -2001,6 +2141,16 @@ def _open_input_pages(
                     if (cursor + local_p - 1) in selected_set
                 ]
                 if wanted_local:
+                    remaining_selected -= len(wanted_local)
+                    item_max_pages = (
+                        max_pages - emitted_units - remaining_selected
+                        if max_pages is not None
+                        else None
+                    )
+                    if item_max_pages is not None and item_max_pages < len(wanted_local):
+                        raise ValueError(
+                            f"Input sequence exceeds page/strip limit ({max_pages} max_pages)."
+                        )
                     sub_spec = (
                         None
                         if len(wanted_local) == item_total
@@ -2013,17 +2163,24 @@ def _open_input_pages(
                         pages=sub_spec,
                         fallback_render=fallback_render,
                         extract_native_text=extract_native_text,
-                        max_pages=max_pages,
+                        max_pages=item_max_pages,
                         max_page_pixels=max_page_pixels,
-                        accumulated_pixels=acc_pixels,
+                        accumulated_pixels=pixel_box[0],
                         max_total_pixels=max_total_pixels,
                         max_image_dimension=max_image_dimension,
                         skip_pdf_ocr_estimate=True,
                         digital_fast_path=digital_fast_path,
+                        pixel_counter=pixel_box,
                     )
                     try:
                         for sp in sub_opened.pages:
-                            acc_pixels += sp.width * sp.height
+                            if sp.source_mode == "image" or sp.image_index == 0:
+                                emitted_units += 1
+                                if max_pages is not None and emitted_units > max_pages:
+                                    raise ValueError(
+                                        f"Input sequence exceeds page/strip limit "
+                                        f"({max_pages} max_pages)."
+                                    )
                             global_page = cursor + sp.page_number - 1
                             yield PageImage(
                                 page_number=global_page,
