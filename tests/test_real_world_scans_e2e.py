@@ -88,7 +88,9 @@ def test_real_world_positive_scans_extract_expected_tables(
         "inet_german_invoice_1948.jpg",
     ):
         assert res.zero_table_fallback_pages == 1
-    assert len(res.groups) >= int(spec["min_tables"])
+    assert len(res.groups) >= int(spec.get("min_groups", spec["min_tables"]))
+    assert len(res.raw_tables) >= int(spec["min_tables"])
+    assert sum(len(g.sources) for g in res.groups) >= int(spec["min_tables"])
     if "expected_lang" in spec:
         assert res.detected_ocr_lang == spec["expected_lang"]
 

@@ -60,10 +60,11 @@
     "license": "Public Domain (Wikimedia Commons)",
     "expected_lang": "en",
     "min_tables": 5,
-    "min_rows": 10,
-    "min_cols": 2,
-    "must_contain_substrings": ["MIAMI", "VERO BEACH", "ORLANDO"],
-    "notes": "Real 1974 dense multi-table scanned flight timetable JPEG"
+    "min_groups": 1,
+    "min_rows": 50,
+    "min_cols": 5,
+    "must_contain_substrings": ["Flight", "Leave", "Arrive", "Frequency", "MIAMI", "VERO BEACH", "ORLANDO"],
+    "notes": "Real 1974 dense multi-table scanned flight timetable JPEG whose 5-column Flight/Leave/Arrive/Stop/Frequency tables merge into a unified schema group"
   },
   {
     "file": "inet_wikimedia_parcelforce_invoice_scan.pdf",

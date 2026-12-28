@@ -285,13 +285,17 @@ def _extract_grid_in_roi(
     # Projection coverage >= 35% detects dividers even when tables include merged cells.
     # Symmetric +/-2px projection bands keep slightly skewed (~0.35-0.40 deg) horizontal and
     # vertical rules cleanly above the 35% threshold without shifting rule centroids.
+    # Zero-pad `v_roi` horizontally before dilating so outer left/right borders near x=0 or
+    # x=tw-1 expand symmetrically instead of clipping and shifting their centroid inward by 1px.
     h_proj_mask = cv2.dilate(h_roi, _KERNEL_H_PROJ_BAND, iterations=1)
-    v_proj_mask = cv2.dilate(v_roi, _KERNEL_V_PROJ_BAND, iterations=1)
+    v_pad = int(_KERNEL_V_PROJ_BAND.shape[1]) // 2
+    v_padded = np.pad(v_roi, ((0, 0), (v_pad, v_pad)), mode="constant")
+    v_proj_mask = cv2.dilate(v_padded, _KERNEL_V_PROJ_BAND, iterations=1)
     row_proj = np.count_nonzero(h_proj_mask, axis=1)
     col_proj = np.count_nonzero(v_proj_mask, axis=0)
 
     row_peaks = np.where(row_proj >= max(20, int(tw * 0.35)))[0]
-    col_peaks = np.where(col_proj >= max(16, int(th * 0.35)))[0]
+    col_peaks = np.where(col_proj >= max(16, int(th * 0.35)))[0] - v_pad
 
     # Cap clustering tolerance to physical rule-thickness bounds so dense 60+ row/col tables
     # never collapse into merged super-rows or super-columns. Allow a slightly wider outer-edge
@@ -303,7 +307,8 @@ def _extract_grid_in_roi(
     col_edge_tol = max(col_tol, min(18, int(th * 0.006) + 4))
 
     y_rel = _ensure_bounds(_cluster_1d_positions(row_peaks, row_tol), 0, th - 1, row_edge_tol)
-    x_rel = _ensure_bounds(_cluster_1d_positions(col_peaks, col_tol), 0, tw - 1, col_edge_tol)
+    x_clustered = [max(0, min(tw - 1, x)) for x in _cluster_1d_positions(col_peaks, col_tol)]
+    x_rel = _ensure_bounds(x_clustered, 0, tw - 1, col_edge_tol)
 
     # Filter out razor-thin spurious edge cells (< 10 px) relative to the last kept divider.
     y_rel = _filter_close_coords(y_rel, min_gap=10)

@@ -1751,3 +1751,33 @@ def test_detect_bordered_tables_keeps_nested_tables_inside_coarse_outer_frames()
     grids_guard = detect_bordered_tables(PageImage(4, 0, img_guard, 1200, 1000, "render"))
     assert len(grids_guard) == 1
     assert (grids_guard[0].num_rows, grids_guard[0].num_cols) == (6, 4)
+
+
+def test_extract_grid_in_roi_outer_vertical_borders_unbiased_centroid() -> None:
+    """Horizontal zero-padding around `_KERNEL_V_PROJ_BAND` dilation must keep outer vertical
+    border centroids unbiased (no +1px / -1px inward shift near x=0 or x=tw-1).
+    """
+    import numpy as np
+
+    from pdf_table_extractor.cv_tables import _extract_grid_in_roi
+
+    th, tw = 200, 400
+    tx, ty = 100, 50
+    h_mask = np.zeros((ty + th + 20, tx + tw + 20), dtype=np.uint8)
+    v_mask = np.zeros((ty + th + 20, tx + tw + 20), dtype=np.uint8)
+    comp_roi = np.full((th, tw), 255, dtype=np.uint8)
+
+    # 3 horizontal rules (top, middle, bottom) and 3 vertical rules inside [ty:ty+th, tx:tx+tw]:
+    # left border at rel x=[1,2,3,4] (true mean=2.5 -> round=2), middle at [199..202] (200),
+    # right border at rel x=[395,396,397,398] (true mean=396.5 -> round=396).
+    for y in (1, 100, 198):
+        h_mask[ty + y : ty + y + 2, tx + 1 : tx + 399] = 255
+    for x1, x2 in ((1, 5), (199, 203), (395, 399)):
+        v_mask[ty + 1 : ty + 199, tx + x1 : tx + x2] = 255
+
+    joints = np.bitwise_and(h_mask, v_mask)
+    grid = _extract_grid_in_roi(h_mask, v_mask, joints, comp_roi, tx, ty, tw, th)
+    assert grid is not None
+    # Left border centroid must remain 100 + 2 = 102 (not shifted inward to 103).
+    assert grid.x1 == 102
+    assert grid.col_bounds == (102, 300, 496)
