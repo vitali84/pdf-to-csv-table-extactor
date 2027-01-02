@@ -884,6 +884,97 @@ def _prioritize_probe_script(
     return core_cands, extra_cands
 
 
+def _is_v6_cjk_char(ch: str) -> bool:
+    """Return True if `ch` is a Japanese/Chinese glyph covered natively by PP-OCRv6."""
+    cp = ord(ch)
+    return (
+        0x3040 <= cp <= 0x30FF
+        or 0x3400 <= cp <= 0x4DBF
+        or 0x4E00 <= cp <= 0x9FFF
+        or 0xF900 <= cp <= 0xFAFF
+    )
+
+
+def _is_starved_wide_probe(wide_count: int, starved_count: int) -> bool:
+    """Return True when a significant share of wide crops came back starved from PP-OCRv6."""
+    return wide_count >= 4 and starved_count >= 3 and (starved_count / float(wide_count)) >= 0.35
+
+
+def _find_starved_wide_crop_indices(
+    crops: Sequence[np.ndarray],
+    txts: Sequence[str],
+    scores: Sequence[float],
+) -> tuple[int, list[int]]:
+    """Find wide text crops where the default PP-OCRv6 probe produced near-empty or severely
+    under-filled output (characteristic of non-Latin Cyrillic/Arabic/Indic/Korean lines read by
+    the English/Latin/CJK model). Returns `(wide_crop_count, starved_indices)`.
+    """
+    wide_count = 0
+    starved: list[int] = []
+    for idx, (crop, txt, sc) in enumerate(zip(crops, txts, scores, strict=False)):
+        if crop is None or crop.ndim < 2:
+            continue
+        h, w = int(crop.shape[0]), int(crop.shape[1])
+        if h < 10 or w < 48:
+            continue
+        aspect = w / float(h)
+        if aspect < 3.0:
+            continue
+        wide_count += 1
+        conf = float(sc)
+        if not math.isfinite(conf) or conf < 0.65:
+            starved.append(idx)
+            continue
+        alnum_len = sum(c.isalnum() for c in txt)
+        est_latin_chars = aspect * 1.4
+        cjk_count = sum(_is_v6_cjk_char(c) for c in txt)
+        if cjk_count >= 2 and (alnum_len + 1.5 * cjk_count) >= 0.25 * est_latin_chars:
+            continue
+        is_starved = (
+            alnum_len == 0
+            or (alnum_len <= 2 and aspect >= 5.0)
+            or (alnum_len < 0.25 * est_latin_chars and aspect >= 6.0)
+        )
+        if is_starved:
+            starved.append(idx)
+    return wide_count, starved
+
+
+@dataclass(slots=True)
+class _OcrOrientationStats:
+    """Zero-overhead tracker of horizontal vs. vertical OCR token orientations on a page."""
+
+    horiz_count: int = 0
+    vert_count: int = 0
+
+    def record(self, tokens: Sequence[OcrToken]) -> None:
+        for tok in tokens:
+            if sum(ch.isalnum() for ch in tok.text.strip()) < 2:
+                continue
+            w = float(tok.width)
+            h = float(tok.height)
+            if not math.isfinite(w) or not math.isfinite(h) or w <= 6.0 or h <= 6.0:
+                continue
+            if h >= 1.35 * w:
+                self.vert_count += 1
+            elif w >= 1.15 * h:
+                self.horiz_count += 1
+
+    def predominantly_vertical(self) -> bool:
+        return self.vert_count >= 4 and self.vert_count >= 2 * self.horiz_count + 2
+
+    def copy(self) -> _OcrOrientationStats:
+        return _OcrOrientationStats(self.horiz_count, self.vert_count)
+
+    def restore(self, other: _OcrOrientationStats) -> None:
+        self.horiz_count = other.horiz_count
+        self.vert_count = other.vert_count
+
+    def reset(self) -> None:
+        self.horiz_count = 0
+        self.vert_count = 0
+
+
 def _clone_tentative_auto_state(auto_state: AutoLangState | None) -> AutoLangState | None:
     """Clone an unlocked `AutoLangState` for speculative passes (e.g. `doc_ori` rotated pass)."""
     if auto_state is None:
@@ -2580,6 +2671,7 @@ class OpenCVBackend:
         prev_page_labels = getattr(tls, "page_layout_labels", None)
         prev_page_ocr_invoked = getattr(tls, "page_ocr_invoked", None)
         prev_page_diag = getattr(tls, "page_diagnostics", None)
+        prev_page_ocr_orient = getattr(tls, "page_ocr_orient", None)
         prev_cancel_check = getattr(tls, "cancel_check", None)
         tls.defer_preprocess = preprocess
         tls.layout_pages_out = layout_pages_out
@@ -2589,6 +2681,7 @@ class OpenCVBackend:
         tls.page_layout_labels = None
         tls.page_ocr_invoked = None
         tls.page_diagnostics = None
+        tls.page_ocr_orient = None
         tls.cancel_check = cancel_check
         try:
             yield
@@ -2601,6 +2694,7 @@ class OpenCVBackend:
             tls.page_layout_labels = prev_page_labels
             tls.page_ocr_invoked = prev_page_ocr_invoked
             tls.page_diagnostics = prev_page_diag
+            tls.page_ocr_orient = prev_page_ocr_orient
             tls.cancel_check = prev_cancel_check
 
     def _record_page_layout_labels(self, layout_res: PageLayoutResult) -> None:
@@ -2644,28 +2738,52 @@ class OpenCVBackend:
         if holder is not None:
             holder["zero_table_fallback_pages"] = 1
 
-    def _snapshot_page_diagnostics(self) -> tuple[dict[str, int], bool, dict[str, int]]:
+    def _record_ocr_token_orientations(self, tokens: Sequence[OcrToken]) -> None:
+        """Record horizontal vs. vertical OCR token bounding-box orientations for the page."""
+        if not tokens:
+            return
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            return
+        orient: _OcrOrientationStats | None = getattr(tls, "page_ocr_orient", None)
+        if orient is not None:
+            orient.record(tokens)
+
+    def _ocr_tokens_predominantly_vertical(self) -> bool:
+        """Return True if OCR tokens recorded on the current page are predominantly vertical."""
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            return False
+        orient: _OcrOrientationStats | None = getattr(tls, "page_ocr_orient", None)
+        return bool(orient is not None and orient.predominantly_vertical())
+
+    def _snapshot_page_diagnostics(
+        self,
+    ) -> tuple[dict[str, int], bool, dict[str, int], _OcrOrientationStats]:
         """Capture current page diagnostic state before probing an alternate orientation."""
         tls = getattr(self, "_tls", None)
         if tls is None:
-            return {}, False, {}
+            return {}, False, {}, _OcrOrientationStats()
         labels: dict[str, int] | None = getattr(tls, "page_layout_labels", None)
         ocr_flag: list[bool] | None = getattr(tls, "page_ocr_invoked", None)
         diag: dict[str, int] | None = getattr(tls, "page_diagnostics", None)
+        orient: _OcrOrientationStats | None = getattr(tls, "page_ocr_orient", None)
         return (
             dict(labels) if labels is not None else {},
             bool(ocr_flag[0]) if ocr_flag is not None else False,
             dict(diag) if diag is not None else {},
+            orient.copy() if orient is not None else _OcrOrientationStats(),
         )
 
     def _restore_page_diagnostics(
-        self, snapshot: tuple[dict[str, int], bool, dict[str, int]]
+        self,
+        snapshot: tuple[dict[str, int], bool, dict[str, int], _OcrOrientationStats],
     ) -> None:
         """Restore previously captured page diagnostics when discarding an alternate probe."""
         tls = getattr(self, "_tls", None)
         if tls is None:
             return
-        snap_labels, snap_ocr, snap_diag = snapshot
+        snap_labels, snap_ocr, snap_diag, snap_orient = snapshot
         labels: dict[str, int] | None = getattr(tls, "page_layout_labels", None)
         if labels is not None:
             labels.clear()
@@ -2677,10 +2795,13 @@ class OpenCVBackend:
         if diag is not None:
             diag.clear()
             diag.update(snap_diag)
+        orient: _OcrOrientationStats | None = getattr(tls, "page_ocr_orient", None)
+        if orient is not None:
+            orient.restore(snap_orient)
 
     def _reset_page_diagnostics(self) -> None:
         """Clear per-page diagnostic counters before evaluating a fresh orientation candidate."""
-        self._restore_page_diagnostics(({}, False, {}))
+        self._restore_page_diagnostics(({}, False, {}, _OcrOrientationStats()))
 
     def _detect_page_layout(
         self,
@@ -3309,6 +3430,15 @@ class OpenCVBackend:
             if math.isfinite(float(sc)) and float(sc) >= _AUTO_LOW_CONF_THRESHOLD
         )
         v6_greek_chars = count_script_chars(v6_sample_text, "el")
+        wide_probe_count, starved_probe_indices = _find_starved_wide_crop_indices(
+            probe_crops, v6_txts, v6_scores
+        )
+        v6_starved = _is_starved_wide_probe(wide_probe_count, len(starved_probe_indices))
+        starved_mask = [False] * len(probe_crops)
+        if v6_starved:
+            for s_idx in starved_probe_indices:
+                if 0 <= s_idx < len(starved_mask):
+                    starved_mask[s_idx] = True
 
         def _finish_with_v6(*, lock: bool) -> tuple[list[str], list[float]]:
             if lock:
@@ -3335,7 +3465,8 @@ class OpenCVBackend:
         # Case A: Pure numeric/date page where v6 cleanly recognized almost every crop — don't
         # waste probes, and defer locking so a later page with headers can still detect scripts.
         if (
-            len(v6_alpha_scores) < 2
+            not v6_starved
+            and len(v6_alpha_scores) < 2
             and v6_med_all >= _AUTO_NUMERIC_PAGE_MIN_CONF
             and v6_low_count <= 1
         ):
@@ -3369,7 +3500,8 @@ class OpenCVBackend:
         # Requiring low unrecognized-crop ratio prevents bilingual invoices (e.g. "USB-C" + Hebrew
         # or Korean) from falsely locking English while dropping non-Latin cells.
         if (
-            len(v6_alpha_scores) >= 2
+            not v6_starved
+            and len(v6_alpha_scores) >= 2
             and v6_med_alpha >= _AUTO_FAST_PATH_MIN_CONF
             and v6_greek_chars < 3
             and v6_low_ratio < _AUTO_MAX_FAST_PATH_LOW_RATIO
@@ -3378,7 +3510,8 @@ class OpenCVBackend:
             return _finish_with_v6(lock=True)
 
         v6_credible = (
-            len(v6_alpha_scores) >= 2
+            not v6_starved
+            and len(v6_alpha_scores) >= 2
             and v6_med_alpha >= _AUTO_FALLBACK_LOCK_MIN_CONF
             and v6_low_ratio < _AUTO_FALLBACK_LOCK_MAX_LOW_RATIO
         )
@@ -3412,7 +3545,11 @@ class OpenCVBackend:
         if (
             orientation_probe is not None
             and orientation_180_crops is not None
-            and (v6_weighted_upright < _ORIENT_HIGH_CONF_SHORTCIRCUIT or v6_non_empty_upright < 3)
+            and (
+                v6_starved
+                or v6_weighted_upright < _ORIENT_HIGH_CONF_SHORTCIRCUIT
+                or v6_non_empty_upright < 3
+            )
         ):
             raw_h_crops, crops_180 = orientation_180_crops
 
@@ -3425,13 +3562,23 @@ class OpenCVBackend:
                     h_txts, h_scores = self._recognize_crops_with_lang(
                         raw_h_crops, config, accelerator, default_resolved, det_ocr=default_ocr
                     )
-                    sa_v6_on_h = _weighted_rec_score(
-                        h_txts, h_scores, expected_count=len(raw_h_crops)
+                    if len(h_txts) < len(raw_h_crops):
+                        h_txts = [*h_txts, *([""] * (len(raw_h_crops) - len(h_txts)))]
+                    if len(h_scores) < len(raw_h_crops):
+                        h_scores = [*h_scores, *([0.0] * (len(raw_h_crops) - len(h_scores)))]
+                    h_wide, h_starved = _find_starved_wide_crop_indices(
+                        raw_h_crops, h_txts, h_scores
                     )
+                    if _is_starved_wide_probe(h_wide, len(h_starved)):
+                        sa_v6_on_h = 0.0
+                    else:
+                        sa_v6_on_h = _weighted_rec_score(
+                            h_txts, h_scores, expected_count=len(raw_h_crops)
+                        )
+                elif v6_starved:
+                    sa_v6_on_h = 0.0
                 else:
-                    sa_v6_on_h = _weighted_rec_score(
-                        v6_txts, v6_scores, expected_count=len(probe_crops)
-                    )
+                    sa_v6_on_h = v6_weighted_upright
             return sa_v6_on_h
 
         best_180_score = 0.0
@@ -3440,7 +3587,17 @@ class OpenCVBackend:
             v6_180_txts, v6_180_scores = self._recognize_crops_with_lang(
                 crops_180, config, accelerator, default_resolved, det_ocr=default_ocr
             )
-            sb_v6 = _weighted_rec_score(v6_180_txts, v6_180_scores, expected_count=len(crops_180))
+            if len(v6_180_txts) < len(crops_180):
+                v6_180_txts = [*v6_180_txts, *([""] * (len(crops_180) - len(v6_180_txts)))]
+            if len(v6_180_scores) < len(crops_180):
+                v6_180_scores = [*v6_180_scores, *([0.0] * (len(crops_180) - len(v6_180_scores)))]
+            w180, s180 = _find_starved_wide_crop_indices(crops_180, v6_180_txts, v6_180_scores)
+            if _is_starved_wide_probe(w180, len(s180)):
+                sb_v6 = 0.0
+            else:
+                sb_v6 = _weighted_rec_score(
+                    v6_180_txts, v6_180_scores, expected_count=len(crops_180)
+                )
             best_180_score = sb_v6
             if (
                 sb_v6 >= _ORIENT_180_MIN_SCORE
@@ -3457,17 +3614,29 @@ class OpenCVBackend:
         ranked_for_cand = sorted(
             range(len(probe_crops)),
             key=lambda i: (
-                v6_all_scores[i],
-                -(probe_crops[i].shape[1] if probe_crops[i].ndim >= 2 else 0),
+                0.0 if starved_mask[i] else v6_all_scores[i],
+                -(
+                    probe_crops[i].shape[1]
+                    if probe_crops[i] is not None and probe_crops[i].ndim >= 2
+                    else 0
+                ),
             ),
         )
         cand_indices = ranked_for_cand[:_AUTO_PROBE_CAND_CROPS]
         cand_orig_indices = [probe_indices[i] for i in cand_indices]
         cand_probe_crops = [probe_crops[i] for i in cand_indices]
         v6_cand_scores = [v6_all_scores[i] for i in cand_indices]
+        v6_cand_eff_scores = [0.0 if starved_mask[i] else v6_all_scores[i] for i in cand_indices]
+        starved_cand_positions = [
+            pos for pos, orig_idx in enumerate(cand_indices) if starved_mask[orig_idx]
+        ]
+        v6_starved_alnum = sum(
+            sum(ch.isalnum() for ch in v6_txts[cand_indices[pos]]) for pos in starved_cand_positions
+        )
         v6_cand_baseline = statistics.median(v6_cand_scores) if v6_cand_scores else 0.0
+        v6_cand_eff_baseline = statistics.median(v6_cand_eff_scores) if v6_cand_eff_scores else 0.0
         low_v6_indices = [
-            idx for idx, sc in enumerate(v6_cand_scores) if sc < _AUTO_LOW_CONF_THRESHOLD
+            idx for idx, sc in enumerate(v6_cand_eff_scores) if sc < _AUTO_LOW_CONF_THRESHOLD
         ]
 
         best_code: str | None = None
@@ -3489,6 +3658,14 @@ class OpenCVBackend:
                 return v6_cand_baseline
             matched = [v6_cand_scores[i] for i in native_indices if 0 <= i < len(v6_cand_scores)]
             return statistics.median(matched) if matched else v6_cand_baseline
+
+        def _matched_v6_eff_baseline(native_indices: Sequence[int]) -> float:
+            if not native_indices:
+                return v6_cand_eff_baseline
+            matched = [
+                v6_cand_eff_scores[i] for i in native_indices if 0 <= i < len(v6_cand_eff_scores)
+            ]
+            return statistics.median(matched) if matched else v6_cand_eff_baseline
 
         # Promote any orientation-discovered script hint first, then native-text priority script,
         # then Greek if PP-OCRv6 already emitted >= 3 Greek characters (highest precedence last).
@@ -3515,8 +3692,29 @@ class OpenCVBackend:
                 )
                 if sa_cand > best_upright_cand_weighted:
                     best_upright_cand_weighted = sa_cand
-            cand_baseline = _matched_v6_baseline(nat_idx)
+            raw_baseline = _matched_v6_baseline(nat_idx)
+            total_alpha = sum(ch.isalpha() for ch in sample_txt)
+            total_alnum = sum(ch.isalnum() for ch in sample_txt)
+            cand_starved_alnum = sum(
+                sum(ch.isalnum() for ch in c_txts[pos])
+                for pos in starved_cand_positions
+                if pos < len(c_txts)
+            )
+            if (
+                v6_starved
+                and starved_cand_positions
+                and n_chars >= 12
+                and cand_starved_alnum >= max(15, math.ceil(v6_starved_alnum * 2.0))
+            ):
+                cand_baseline = _matched_v6_eff_baseline(nat_idx)
+            else:
+                cand_baseline = raw_baseline
             margin = score - cand_baseline
+            core_ratio_credible = (
+                total_alpha > 0
+                and (n_chars / float(total_alpha)) >= 0.70
+                and (total_alnum == 0 or (n_chars / float(total_alnum)) >= 0.45)
+            )
             # Guard against sparse hallucinations on severely degraded / upside-down foreign-script
             # pages where a candidate emits empty/low-conf noise on most low-v6 crops but lucky
             # strokes on 2-3 crops push `median(native_scores)` past `_AUTO_WINNER_MIN_CONF`.
@@ -3562,13 +3760,16 @@ class OpenCVBackend:
                 and margin >= _AUTO_SHORT_CIRCUIT_MARGIN
             ):
                 return True
-            # Disjoint core scripts (cyrillic/ar/ko/hi/th/el/he) with strong native char count
+            # Disjoint core scripts (cyrillic/ar/ko/hi/th/el/he) with strong native char count,
+            # strong native script share (preventing e.g. Thai from hallucinating sparse glyphs
+            # mixed with ASCII digits/Latin on Hebrew scans and short-circuiting before `he`),
             # and wide margin over v6 can short-circuit immediately without probing remaining
             # scripts; NEVER apply `< 0.90` short-circuit to extra scripts (even when promoted
             # into `core_cands[0]` via hint — preserves Telugu vs Kannada disambiguation).
             if (
                 qualifies
                 and is_core_script
+                and core_ratio_credible
                 and score >= _AUTO_CORE_SHORT_CIRCUIT_CONF
                 and n_chars >= _AUTO_CORE_SHORT_CIRCUIT_CHARS
                 and margin >= _AUTO_CORE_SHORT_CIRCUIT_MARGIN
@@ -4795,7 +4996,7 @@ class OpenCVBackend:
 
         self._record_page_diag_delta("ocr_token_count", len(out_tokens))
         if inv_sx != 1.0 or inv_sy != 1.0:
-            return [
+            rescaled_tokens = [
                 OcrToken(
                     text=t.text,
                     x1=t.x1 * inv_sx,
@@ -4806,6 +5007,9 @@ class OpenCVBackend:
                 )
                 for t in out_tokens
             ]
+            self._record_ocr_token_orientations(rescaled_tokens)
+            return rescaled_tokens
+        self._record_ocr_token_orientations(out_tokens)
         return out_tokens
 
     def _get_page_tokens(
@@ -5706,127 +5910,228 @@ class OpenCVBackend:
         orig_allow_zero_table_fallback: bool = True,
     ) -> tuple[list[ExtractedTable], bool]:
         """Shared Category 3/4 extraction, OCR probe rotation, 0° verification, and fallback."""
-        probe: dict[str, Any] | None = (
-            {}
-            if (
-                config.auto_rotate
-                and ((not ori_confident and work_page.rotation_angle == 0) or ori_needs_verify)
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            tls = threading.local()
+            self._tls = tls
+        bound_local_orient = getattr(tls, "page_ocr_orient", None) is None
+        if bound_local_orient:
+            tls.page_ocr_orient = _OcrOrientationStats()
+        try:
+            probe: dict[str, Any] | None = (
+                {}
+                if (
+                    config.auto_rotate
+                    and ((not ori_confident and work_page.rotation_angle == 0) or ori_needs_verify)
+                )
+                else None
             )
-            else None
-        )
-        rot_auto = (
-            _clone_tentative_auto_state(effective_auto) if rotated_initially else effective_auto
-        )
-        tentative_auto = rot_auto
-        extracted, any_ocr_ran, rot_cw = self._extract_layout_regions_and_grids(
-            work_page,
-            work_gray,
-            config,
-            accelerator,
-            layout_res,
-            bordered_grids,
-            use_native_layer=use_native_layer,
-            allow_ocr=allow_ocr,
-            resolved_lang=resolved_lang,
-            is_rtl=is_rtl,
-            effective_auto=rot_auto,
-            orientation_probe=probe,
-        )
-        probe_ran_fallback = False
-        if rot_cw is not None:
-            probe_can_fallback = (
-                rotated_initially and (work_page.rotation_angle + rot_cw) % 360 != 0
+            rot_auto = (
+                _clone_tentative_auto_state(effective_auto) if rotated_initially else effective_auto
             )
-            probe_auto = (
-                _clone_tentative_auto_state(effective_auto)
-                if probe_can_fallback
-                else effective_auto
-            )
-            probe_tables, probe_used_native = self._finish_after_probe_rotation(
+            tentative_auto = rot_auto
+            extracted, any_ocr_ran, rot_cw = self._extract_layout_regions_and_grids(
                 work_page,
-                rot_cw,
+                work_gray,
                 config,
                 accelerator,
+                layout_res,
+                bordered_grids,
+                use_native_layer=use_native_layer,
                 allow_ocr=allow_ocr,
                 resolved_lang=resolved_lang,
                 is_rtl=is_rtl,
-                effective_auto=probe_auto,
-                layout_used=layout_used,
+                effective_auto=rot_auto,
+                orientation_probe=probe,
             )
-            if probe_tables or not probe_can_fallback:
-                _commit_tentative_auto_state(effective_auto, probe_auto)
-                return probe_tables, probe_used_native
-            probe_ran_fallback = True
-            tentative_auto = probe_auto
-            extracted = []
-            any_ocr_ran = True
-        if extracted:
-            _commit_tentative_auto_state(effective_auto, tentative_auto)
-            used_native = (not allow_ocr) or (use_native_layer and not any_ocr_ran)
-            return extracted, used_native
-
-        # If doc_ori rotated the page and layout/extraction yielded 0 tables, verify the
-        # original upright 0° page first before running zero-table borderless OCR fallback
-        # (avoids wasting OCR on a sideways misrotation when upright 0° has a clean table).
-        if rotated_initially and not extracted:
-            self._check_cancelled()
-            rot_diag_snapshot = self._snapshot_page_diagnostics()
-            self._reset_page_diagnostics()
-            orig_auto = _clone_tentative_auto_state(effective_auto)
-
-            assert orig_page_raw is not None
-            orig_page = (
-                preprocess_page(orig_page_raw, deskew=config.deskew, denoise=config.denoise)
-                if orig_preprocess
-                else orig_page_raw
-            )
-            eff_orig_gray = orig_gray if orig_gray is not None else _get_page_gray(orig_page)
-            eff_orig_layout: PageLayoutResult | None = orig_layout
-            orig_ocr = False
-            orig_is_blank = _is_blank_page_gray(eff_orig_gray)
-            if orig_layout is not None or not orig_is_blank:
-                if eff_orig_layout is None:
-                    eff_orig_layout = self._detect_page_layout(
-                        detector, orig_page, config, layout_used
-                    )
-                else:
-                    self._record_page_layout_labels(eff_orig_layout)
-                eff_orig_grids = (
-                    orig_grids
-                    if orig_grids is not None
-                    else _detect_bordered_tables_compat(orig_page, gray=eff_orig_gray)
+            probe_ran_fallback = False
+            effective_rot_angle = work_page.rotation_angle
+            if rot_cw is not None:
+                probe_can_fallback = (
+                    rotated_initially and (work_page.rotation_angle + rot_cw) % 360 != 0
                 )
-                orig_extracted, orig_ocr, _orig_rot = self._extract_layout_regions_and_grids(
-                    orig_page,
-                    eff_orig_gray,
+                probe_auto = (
+                    _clone_tentative_auto_state(effective_auto)
+                    if probe_can_fallback
+                    else effective_auto
+                )
+                probe_tables, probe_used_native = self._finish_after_probe_rotation(
+                    work_page,
+                    rot_cw,
                     config,
                     accelerator,
-                    eff_orig_layout,
-                    eff_orig_grids,
-                    use_native_layer=orig_use_native,
                     allow_ocr=allow_ocr,
                     resolved_lang=resolved_lang,
                     is_rtl=is_rtl,
-                    effective_auto=orig_auto,
-                    orientation_probe=None,
+                    effective_auto=probe_auto,
+                    layout_used=layout_used,
                 )
-                if orig_extracted:
-                    _commit_tentative_auto_state(effective_auto, orig_auto)
-                    self._record_processed_page(orig_page)
-                    self._record_rotated_page(orig_page)
-                    used_native = (not allow_ocr) or (orig_use_native and not orig_ocr)
-                    return orig_extracted, used_native
+                if probe_tables or not probe_can_fallback:
+                    _commit_tentative_auto_state(effective_auto, probe_auto)
+                    return probe_tables, probe_used_native
+                probe_ran_fallback = True
+                effective_rot_angle = (work_page.rotation_angle + rot_cw) % 360
+                tentative_auto = probe_auto
+                extracted = []
+                any_ocr_ran = True
 
-            orig_diag_snapshot = self._snapshot_page_diagnostics()
+            sideways_misoriented = (
+                rotated_initially
+                and orig_page_raw is not None
+                and effective_rot_angle in (90, 270)
+                and self._ocr_tokens_predominantly_vertical()
+            )
+
+            if extracted and not sideways_misoriented:
+                _commit_tentative_auto_state(effective_auto, tentative_auto)
+                used_native = (not allow_ocr) or (use_native_layer and not any_ocr_ran)
+                return extracted, used_native
+
+            # If doc_ori rotated the page and layout/extraction yielded 0 tables — or a 90°/270°
+            # turn produced predominantly vertical OCR tokens — verify the original upright 0° page
+            # first before committing the sideways result.
             if (
-                not probe_ran_fallback
-                and allow_zero_table_fallback
+                rotated_initially
+                and (not extracted or sideways_misoriented)
+                and orig_page_raw is not None
+            ):
+                self._check_cancelled()
+                rot_diag_snapshot = self._snapshot_page_diagnostics()
+                self._reset_page_diagnostics()
+                orig_auto = _clone_tentative_auto_state(effective_auto)
+
+                orig_page = (
+                    preprocess_page(orig_page_raw, deskew=config.deskew, denoise=config.denoise)
+                    if orig_preprocess
+                    else orig_page_raw
+                )
+                eff_orig_gray = orig_gray if orig_gray is not None else _get_page_gray(orig_page)
+                eff_orig_layout: PageLayoutResult | None = orig_layout
+                orig_ocr = False
+                orig_is_blank = _is_blank_page_gray(eff_orig_gray)
+                if orig_layout is not None or not orig_is_blank:
+                    if eff_orig_layout is None:
+                        eff_orig_layout = self._detect_page_layout(
+                            detector, orig_page, config, layout_used
+                        )
+                    else:
+                        self._record_page_layout_labels(eff_orig_layout)
+                    eff_orig_grids = (
+                        orig_grids
+                        if orig_grids is not None
+                        else _detect_bordered_tables_compat(orig_page, gray=eff_orig_gray)
+                    )
+                    orig_extracted, orig_ocr, _orig_rot = self._extract_layout_regions_and_grids(
+                        orig_page,
+                        eff_orig_gray,
+                        config,
+                        accelerator,
+                        eff_orig_layout,
+                        eff_orig_grids,
+                        use_native_layer=orig_use_native,
+                        allow_ocr=allow_ocr,
+                        resolved_lang=resolved_lang,
+                        is_rtl=is_rtl,
+                        effective_auto=orig_auto,
+                        orientation_probe=None,
+                    )
+                    if orig_extracted and not self._ocr_tokens_predominantly_vertical():
+                        _commit_tentative_auto_state(effective_auto, orig_auto)
+                        self._record_processed_page(orig_page)
+                        self._record_rotated_page(orig_page)
+                        used_native = (not allow_ocr) or (orig_use_native and not orig_ocr)
+                        return orig_extracted, used_native
+
+                orig_diag_snapshot = self._snapshot_page_diagnostics()
+                deferred_sideways_fallback: list[ExtractedTable] | None = None
+                if (
+                    not probe_ran_fallback
+                    and not sideways_misoriented
+                    and not extracted
+                    and allow_zero_table_fallback
+                    and allow_ocr
+                    and config.borderless_tables
+                    and not layout_res.tables
+                ):
+                    self._restore_page_diagnostics(rot_diag_snapshot)
+                    rot_fallback = self._extract_zero_table_borderless_fallback(
+                        work_page,
+                        work_gray,
+                        config,
+                        accelerator,
+                        layout_res,
+                        resolved_lang=resolved_lang,
+                        is_rtl=is_rtl,
+                        effective_auto=tentative_auto,
+                    )
+                    fb_sideways = (
+                        work_page.rotation_angle in (90, 270)
+                        and self._ocr_tokens_predominantly_vertical()
+                    )
+                    if rot_fallback and not fb_sideways:
+                        _commit_tentative_auto_state(effective_auto, tentative_auto)
+                        return rot_fallback, False
+                    if rot_fallback:
+                        deferred_sideways_fallback = rot_fallback
+                    rot_diag_snapshot = self._snapshot_page_diagnostics()
+
+                if (
+                    eff_orig_layout is not None
+                    and not orig_is_blank
+                    and orig_allow_zero_table_fallback
+                    and allow_ocr
+                    and config.borderless_tables
+                    and not eff_orig_layout.tables
+                ):
+                    self._restore_page_diagnostics(orig_diag_snapshot)
+                    orig_fallback = self._extract_zero_table_borderless_fallback(
+                        orig_page,
+                        eff_orig_gray,
+                        config,
+                        accelerator,
+                        eff_orig_layout,
+                        resolved_lang=resolved_lang,
+                        is_rtl=is_rtl,
+                        effective_auto=orig_auto,
+                    )
+                    orig_diag_snapshot = self._snapshot_page_diagnostics()
+                    orig_ocr = orig_ocr or orig_diag_snapshot[1]
+                    if orig_fallback and not self._ocr_tokens_predominantly_vertical():
+                        _commit_tentative_auto_state(effective_auto, orig_auto)
+                        self._record_processed_page(orig_page)
+                        self._record_rotated_page(orig_page)
+                        return orig_fallback, False
+
+                if deferred_sideways_fallback is not None:
+                    extracted = deferred_sideways_fallback
+                    any_ocr_ran = True
+
+                rot_is_sideways_vertical = (
+                    effective_rot_angle in (90, 270)
+                    and rot_diag_snapshot[3].predominantly_vertical()
+                )
+                if extracted or (not orig_ocr and not rot_is_sideways_vertical):
+                    self._restore_page_diagnostics(rot_diag_snapshot)
+                    _commit_tentative_auto_state(effective_auto, tentative_auto)
+                    used_native = (not allow_ocr) or (
+                        use_native_layer and not any_ocr_ran and not rot_diag_snapshot[1]
+                    )
+                    return extracted, used_native
+
+                _commit_tentative_auto_state(effective_auto, orig_auto)
+                self._record_processed_page(orig_page)
+                self._record_rotated_page(orig_page)
+                self._restore_page_diagnostics(orig_diag_snapshot)
+                used_native = (not allow_ocr) or (orig_use_native and not orig_ocr)
+                return extracted, used_native
+
+            if (
+                allow_zero_table_fallback
                 and allow_ocr
                 and config.borderless_tables
                 and not layout_res.tables
             ):
-                self._restore_page_diagnostics(rot_diag_snapshot)
-                rot_fallback = self._extract_zero_table_borderless_fallback(
+                fallback_extracted = self._extract_zero_table_borderless_fallback(
                     work_page,
                     work_gray,
                     config,
@@ -5836,76 +6141,16 @@ class OpenCVBackend:
                     is_rtl=is_rtl,
                     effective_auto=tentative_auto,
                 )
-                if rot_fallback:
+                if fallback_extracted:
                     _commit_tentative_auto_state(effective_auto, tentative_auto)
-                    return rot_fallback, False
-                rot_diag_snapshot = self._snapshot_page_diagnostics()
-
-            if (
-                eff_orig_layout is not None
-                and not orig_is_blank
-                and orig_allow_zero_table_fallback
-                and allow_ocr
-                and config.borderless_tables
-                and not eff_orig_layout.tables
-            ):
-                self._restore_page_diagnostics(orig_diag_snapshot)
-                orig_fallback = self._extract_zero_table_borderless_fallback(
-                    orig_page,
-                    eff_orig_gray,
-                    config,
-                    accelerator,
-                    eff_orig_layout,
-                    resolved_lang=resolved_lang,
-                    is_rtl=is_rtl,
-                    effective_auto=orig_auto,
-                )
-                orig_diag_snapshot = self._snapshot_page_diagnostics()
-                orig_ocr = orig_ocr or orig_diag_snapshot[1]
-                if orig_fallback:
-                    _commit_tentative_auto_state(effective_auto, orig_auto)
-                    self._record_processed_page(orig_page)
-                    self._record_rotated_page(orig_page)
-                    return orig_fallback, False
-
-            if not orig_ocr:
-                self._restore_page_diagnostics(rot_diag_snapshot)
-                _commit_tentative_auto_state(effective_auto, tentative_auto)
-                used_native = (not allow_ocr) or (
-                    use_native_layer and not any_ocr_ran and not rot_diag_snapshot[1]
-                )
-                return extracted, used_native
-
-            _commit_tentative_auto_state(effective_auto, orig_auto)
-            self._record_processed_page(orig_page)
-            self._record_rotated_page(orig_page)
-            self._restore_page_diagnostics(orig_diag_snapshot)
-            used_native = (not allow_ocr) or (orig_use_native and not orig_ocr)
+                    return fallback_extracted, False
+                _, fallback_ocr_ran, _, _ = self._snapshot_page_diagnostics()
+                any_ocr_ran = any_ocr_ran or fallback_ocr_ran
+            used_native = (not allow_ocr) or (use_native_layer and not any_ocr_ran)
             return extracted, used_native
-
-        if (
-            allow_zero_table_fallback
-            and allow_ocr
-            and config.borderless_tables
-            and not layout_res.tables
-        ):
-            fallback_extracted = self._extract_zero_table_borderless_fallback(
-                work_page,
-                work_gray,
-                config,
-                accelerator,
-                layout_res,
-                resolved_lang=resolved_lang,
-                is_rtl=is_rtl,
-                effective_auto=tentative_auto,
-            )
-            if fallback_extracted:
-                _commit_tentative_auto_state(effective_auto, tentative_auto)
-                return fallback_extracted, False
-            _, fallback_ocr_ran, _ = self._snapshot_page_diagnostics()
-            any_ocr_ran = any_ocr_ran or fallback_ocr_ran
-        used_native = (not allow_ocr) or (use_native_layer and not any_ocr_ran)
-        return extracted, used_native
+        finally:
+            if bound_local_orient:
+                tls.page_ocr_orient = None
 
     def _extract_scanned_with_layout(
         self,
@@ -6306,13 +6551,16 @@ class OpenCVBackend:
         page_labels: dict[str, int] = {}
         page_ocr_invoked = [False]
         page_diag: dict[str, int] = {}
+        page_ocr_orient = _OcrOrientationStats()
         prev_page_labels = getattr(tls, "page_layout_labels", None) if tls is not None else None
         prev_page_ocr = getattr(tls, "page_ocr_invoked", None) if tls is not None else None
         prev_page_diag = getattr(tls, "page_diagnostics", None) if tls is not None else None
+        prev_page_orient = getattr(tls, "page_ocr_orient", None) if tls is not None else None
         if tls is not None:
             tls.page_layout_labels = page_labels
             tls.page_ocr_invoked = page_ocr_invoked
             tls.page_diagnostics = page_diag
+            tls.page_ocr_orient = page_ocr_orient
         layout_used = [False]
         try:
             tables, used_native = self._extract_with_layout_flow(
@@ -6330,6 +6578,7 @@ class OpenCVBackend:
                 tls.page_layout_labels = prev_page_labels
                 tls.page_ocr_invoked = prev_page_ocr
                 tls.page_diagnostics = prev_page_diag
+                tls.page_ocr_orient = prev_page_orient
         if layout_used[0] and layout_pages_out is not None:
             layout_pages_out.append(page.page_number)
         if page_labels and label_counts_out is not None:

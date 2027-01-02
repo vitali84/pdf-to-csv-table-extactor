@@ -1653,3 +1653,395 @@ def test_corrupt_truncated_images_max_pages_and_embedded_xobject_pixel_cap(
     # 3. Embedded PDF XObject pixel-cap rejection (sample_test_pdf has a >500x500 embedded image).
     with pytest.raises(ValueError, match="exceed max_page_pixels"):
         load_pdf_pages(sample_test_pdf, mode="embedded", max_page_pixels=100_000)
+
+
+def test_complex_script_analysis_and_arabic_thai_token_assembly() -> None:
+    """Rust v0.2.3: complex-script hint analysis, rotated/aliased guards, and token assembly."""
+    from pdf_table_extractor.pdf_loader import (
+        _analyze_complex_script_text_objects,
+        _assemble_native_pdf_tokens,
+        _DecodedPdfChar,
+        _is_complex_script_char,
+        _Matrix2D,
+        _norm_f32_bits,
+        _PageAffine,
+        _PaintTextMeta,
+        _TextObjSig,
+    )
+
+    def _mk_sig(obj_id: int) -> _TextObjSig:
+        return _TextObjSig(
+            matrix_bits=(0, 0, 0, 0, obj_id, 0),
+            bounds_bits=(obj_id, 0, obj_id + 10, 10),
+            font_size_bits=_norm_f32_bits(12.0),
+            render_mode=0,
+        )
+
+    def _mk_meta(
+        obj_id: int,
+        dev_box: tuple[float, float, float, float] | None,
+        zero: bool,
+        fs: float,
+        text: str,
+        *,
+        is_rotated: bool = False,
+    ) -> _PaintTextMeta:
+        return _PaintTextMeta(
+            sig=_mk_sig(obj_id),
+            dev_box=dev_box,
+            is_zero_area=zero,
+            is_rotated=is_rotated,
+            eff_fs_px=fs,
+            text=text,
+        )
+
+    # 1. Stacked Thai vowel + tone mark ghosts suppressed; adjacent identical "ที่" preserved.
+    thai_entries = [
+        _mk_meta(1, (100.0, 200.0, 114.0, 218.0), False, 20.0, "ที่"),
+        _mk_meta(2, (103.0, 194.0, 113.0, 199.0), False, 20.0, "ที่"),
+        _mk_meta(3, (104.0, 188.0, 112.0, 193.0), False, 20.0, "ที่"),
+        _mk_meta(4, (130.0, 200.0, 144.0, 218.0), False, 20.0, "ที่"),
+        # Tamil cluster with empty continuation + adjacent glyph (same word), then space boundary.
+        _mk_meta(10, (144.0, 100.0, 163.0, 115.0), False, 22.0, "மா "),
+        _mk_meta(11, (165.0, 100.0, 180.0, 115.0), False, 22.0, ""),
+        _mk_meta(12, (180.5, 98.0, 199.0, 118.0), False, 22.0, "ற்"),
+        _mk_meta(13, (200.0, 100.0, 216.0, 115.0), False, 22.0, "யே "),
+        _mk_meta(14, (218.0, 100.0, 238.0, 115.0), False, 22.0, ""),
+        _mk_meta(15, None, True, 22.0, ""),
+        _mk_meta(16, (246.0, 100.0, 264.0, 115.0), False, 22.0, "மா "),
+        # Multi-word Arabic object must NEVER populate cluster_extents.
+        _mk_meta(20, (300.0, 100.0, 380.0, 116.0), False, 18.0, "اختبار نص"),
+        _mk_meta(21, (381.0, 100.0, 390.0, 116.0), False, 18.0, ""),
+    ]
+    hints = _analyze_complex_script_text_objects(thai_entries)
+    assert _mk_sig(1) not in hints.ghost_mark_sigs
+    assert _mk_sig(2) in hints.ghost_mark_sigs
+    assert _mk_sig(3) in hints.ghost_mark_sigs
+    assert _mk_sig(4) not in hints.ghost_mark_sigs
+    assert hints.cluster_extents.get(_mk_sig(10)) == (144.0, 180.0)
+    assert _mk_sig(10) in hints.suppress_gen_space_sigs
+    assert hints.cluster_extents.get(_mk_sig(13)) == (200.0, 238.0)
+    assert _mk_sig(13) not in hints.suppress_gen_space_sigs
+    assert _mk_sig(20) not in hints.cluster_extents
+
+    # Rotated text objects must be ignored by both ghost suppression and cluster reconciliation.
+    rotated_entries = [
+        _mk_meta(30, (100.0, 200.0, 114.0, 218.0), False, 20.0, "ที่", is_rotated=True),
+        _mk_meta(31, (103.0, 194.0, 113.0, 199.0), False, 20.0, "ที่", is_rotated=True),
+        _mk_meta(32, (144.0, 100.0, 163.0, 115.0), False, 22.0, "மா ", is_rotated=True),
+        _mk_meta(33, (165.0, 100.0, 180.0, 115.0), False, 22.0, "", is_rotated=True),
+    ]
+    assert _analyze_complex_script_text_objects(rotated_entries).is_empty()
+
+    # Aliased Form XObject signature (count == 2 because another instance sits off-page) must
+    # block both ghost suppression and cluster_extents expansion.
+    aliased_counts = {_mk_sig(1): 1, _mk_sig(2): 2, _mk_sig(10): 2}
+    aliased_hints = _analyze_complex_script_text_objects(thai_entries, aliased_counts)
+    assert _mk_sig(2) not in aliased_hints.ghost_mark_sigs
+    assert _mk_sig(10) not in aliased_hints.cluster_extents
+
+    # _Matrix2D.compose and _PageAffine.is_text_matrix_rotated across upright and /Rotate 90 pages.
+    parent = _Matrix2D(a=2.0, b=0.0, c=0.0, d=2.0, e=10.0, f=20.0)
+    child = _Matrix2D(a=0.0, b=1.0, c=-1.0, d=0.0, e=5.0, f=3.0)
+    composed = parent.compose(child)
+    assert composed.map_point(1.0, 2.0) == (16.0, 28.0)
+
+    upright_page = _PageAffine(x0=0.0, y0=800.0, ax=2.0, ay=0.0, bx=0.0, by=-2.0)
+    assert upright_page.is_text_matrix_rotated(_Matrix2D()) is False
+    assert upright_page.is_text_matrix_rotated(child) is True
+
+    rot90_page = _PageAffine(x0=0.0, y0=0.0, ax=0.0, ay=2.0, bx=2.0, by=0.0)
+    assert rot90_page.is_text_matrix_rotated(child) is False
+    assert rot90_page.is_text_matrix_rotated(_Matrix2D()) is True
+
+    # Complex-script gate excludes Latin punctuation & currency symbols.
+    for ch in ("’", "—", "•", "€", "A"):
+        assert _is_complex_script_char(ch) is False
+    for ch in ("\u0306", "ف", "क", "ท", "த"):
+        assert _is_complex_script_char(ch) is True
+
+    # 2. Arabic tight-ink pair ("في" with lowered final ي) stays one word, floating Thai
+    #    combining mark attaches to its base consonant, and mid-object flush does not bleed
+    #    pending cluster_extent backward into the second word.
+    split_sig = _mk_sig(99)
+    decoded = [
+        _DecodedPdfChar("ف", (300.0, 100.0, 314.0, 114.0)),
+        _DecodedPdfChar("ي", (286.0, 109.0, 301.0, 123.0)),
+        _DecodedPdfChar(" ", None),
+        _DecodedPdfChar("จ", (100.0, 200.0, 112.0, 214.0)),
+        _DecodedPdfChar("\u0e31", (103.0, 188.0, 112.0, 194.0)),
+        _DecodedPdfChar(" ", None),
+        _DecodedPdfChar("ก", (100.0, 300.0, 112.0, 314.0), (split_sig, 100.0, 240.0)),
+        _DecodedPdfChar("ข", (220.0, 300.0, 232.0, 314.0), (split_sig, 100.0, 240.0)),
+    ]
+    toks = _assemble_native_pdf_tokens(decoded, 600, 600, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
+    assert [t.text for t in toks] == ["في", "จั", "ก", "ข"]
+    assert toks[3].x1 == 220.0
+
+
+def test_native_pdf_complex_script_actualtext_ghost_and_continuation_cluster() -> None:
+    """Rust v0.2.3: real PDFium stacked Thai /ActualText ghost, invisible 3 Tr, and continuation."""
+    import pypdfium2 as pdfium
+
+    from pdf_table_extractor.pdf_loader import _extract_native_pdf_tokens
+
+    thai_cmap = (
+        "/CIDInit /ProcSet findresource begin\n"
+        "12 dict begin\n"
+        "begincmap\n"
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n"
+        "/CMapName /Adobe-Identity-UCS def\n"
+        "/CMapType 2 def\n"
+        "1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
+        "5 beginbfchar\n"
+        "<43> <0E32>\n"  # C -> า
+        "<44> <0E19>\n"  # D -> น
+        "<45> <0E02>\n"  # E -> ข
+        "<47> <0E2D>\n"  # G -> อ
+        "<48> <0E21>\n"  # H -> ม
+        "endbfchar\n"
+        "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+    ).encode("ascii")
+
+    # 1. Stacked Thai /ActualText ghost mark at x=72 ("กี่" on base 'H' + short mark '-').
+    # 2. Invisible text (3 Tr) at x=200 carrying taller box with same /ActualText must NOT
+    #    steal anchor status from visible 14pt text.
+    # 3. Multi-glyph complex-script cluster: /ActualText "กำ" on 'H' + empty continuation 'H'
+    #    + immediately adjacent "าน" ('CD') -> joined into single token "กำาน".
+    thai_content = (
+        "/Span << /ActualText <FEFF0E010E350E48> >> BDC BT /F1 14 Tf 72 700 Td (H) Tj ET EMC\n"
+        "/Span << /ActualText <FEFF0E010E350E48> >> BDC BT /F1 14 Tf 73 707 Td (-) Tj ET EMC\n"
+        "/Span << /ActualText <FEFF0E010E33> >> BDC "
+        "BT /F1 14 Tf 72 670 Td (H) Tj ET BT /F1 14 Tf 82 670 Td (H) Tj ET EMC\n"
+        "BT /F1 14 Tf 92 670 Td (CD) Tj ET\n"
+        "/Span << /ActualText <FEFF0E010E350E48> >> BDC "
+        "BT /F1 28 Tf 3 Tr 200 700 Td (H) Tj ET EMC\n"
+        "/Span << /ActualText <FEFF0E010E350E48> >> BDC BT /F1 14 Tf 202 700 Td (H) Tj ET EMC\n"
+        "BT /F1 14 Tf 72 640 Td (EGHCDGEGHCD) Tj ET"
+    ).encode("ascii")
+
+    objs: list[bytes] = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >>",
+        b"<< /Length "
+        + str(len(thai_content)).encode("ascii")
+        + b" >>\nstream\n"
+        + thai_content
+        + b"\nendstream",
+        b"<< /Length "
+        + str(len(thai_cmap)).encode("ascii")
+        + b" >>\nstream\n"
+        + thai_cmap
+        + b"\nendstream",
+    ]
+    parts = [b"%PDF-1.4\n"]
+    offsets: list[int] = []
+    for idx, body in enumerate(objs, start=1):
+        offsets.append(sum(len(p) for p in parts))
+        parts.append(f"{idx} 0 obj\n".encode("ascii") + body + b"\nendobj\n")
+    xref_pos = sum(len(p) for p in parts)
+    xref_lines = [f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii")]
+    for off in offsets:
+        xref_lines.append(f"{off:010d} 00000 n \n".encode("ascii"))
+    trailer = (
+        f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n"
+    ).encode("ascii")
+    thai_pdf = b"".join(parts + xref_lines + [trailer])
+
+    doc = pdfium.PdfDocument(thai_pdf)
+    try:
+        pg = doc[0]
+        try:
+            toks = _extract_native_pdf_tokens(pg, 1224, 1584)
+        finally:
+            pg.close()
+    finally:
+        doc.close()
+
+    texts = [t.text for t in toks]
+    left_kii_count = sum(1 for t in toks if t.text == "กี่" and t.x1 < 300.0)
+    assert left_kii_count == 1, f"Expected stacked Thai ghost suppressed to one 'กี่', got {toks!r}"
+    assert not any(t.x1 < 300.0 and "กี่กี่" in t.text for t in toks), (
+        f"Visible stacked Thai /ActualText mark must not duplicate 'กี่', got {toks!r}"
+    )
+    assert any(t.x1 >= 300.0 and t.text == "กี่กี่" for t in toks), (
+        f"Invisible 3 Tr object must not steal anchor status or suppress visible 'กี่': {toks!r}"
+    )
+    assert "กำาน" in texts, (
+        f"Expected continuation cluster + suppressed generated space to join 'กำาน': {texts!r}"
+    )
+
+
+def test_native_pdf_complex_script_explicit_space_form_aliasing_and_latin_zero_walk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real PDFium tests for explicit spaces (IsGenerated==0), aliased Form XObjects, and gating."""
+    import pypdfium2 as pdfium
+
+    import pdf_table_extractor.pdf_loader as pl
+    from pdf_table_extractor.pdf_loader import _extract_native_pdf_tokens
+
+    thai_cmap = (
+        "/CIDInit /ProcSet findresource begin\n"
+        "12 dict begin\n"
+        "begincmap\n"
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n"
+        "/CMapName /Adobe-Identity-UCS def\n"
+        "/CMapType 2 def\n"
+        "1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
+        "6 beginbfchar\n"
+        "<20> <0020>\n"  # space
+        "<43> <0E32>\n"  # C -> า
+        "<44> <0E19>\n"  # D -> น
+        "<45> <0E02>\n"  # E -> ข
+        "<47> <0E2D>\n"  # G -> อ
+        "<48> <0E21>\n"  # H -> ม
+        "endbfchar\n"
+        "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+    ).encode("ascii")
+
+    def _build_pdf(page_content: bytes, *, form_content: bytes | None = None) -> bytes:
+        res = (
+            b"/Resources << /Font << /F1 4 0 R >> /XObject << /Fm1 7 0 R >> >>"
+            if form_content is not None
+            else b"/Resources << /Font << /F1 4 0 R >> >>"
+        )
+        objs: list[bytes] = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] " + res + b" /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >>",
+            b"<< /Length "
+            + str(len(page_content)).encode("ascii")
+            + b" >>\nstream\n"
+            + page_content
+            + b"\nendstream",
+            b"<< /Length "
+            + str(len(thai_cmap)).encode("ascii")
+            + b" >>\nstream\n"
+            + thai_cmap
+            + b"\nendstream",
+        ]
+        if form_content is not None:
+            objs.append(
+                b"<< /Type /XObject /Subtype /Form /BBox [0 0 120 80] "
+                b"/Resources << /Font << /F1 4 0 R >> >> "
+                b"/Length "
+                + str(len(form_content)).encode("ascii")
+                + b" >>\nstream\n"
+                + form_content
+                + b"\nendstream"
+            )
+        parts = [b"%PDF-1.4\n"]
+        offsets: list[int] = []
+        for idx, body in enumerate(objs, start=1):
+            offsets.append(sum(len(p) for p in parts))
+            parts.append(f"{idx} 0 obj\n".encode("ascii") + body + b"\nendobj\n")
+        xref_pos = sum(len(p) for p in parts)
+        xref_lines = [f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii")]
+        for off in offsets:
+            xref_lines.append(f"{off:010d} 00000 n \n".encode("ascii"))
+        trailer = (
+            f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n"
+        ).encode("ascii")
+        return b"".join(parts + xref_lines + [trailer])
+
+    def _extract_bytes(pdf_bytes: bytes) -> tuple[object, ...]:
+        doc = pdfium.PdfDocument(pdf_bytes)
+        try:
+            pg = doc[0]
+            try:
+                return _extract_native_pdf_tokens(pg, 1224, 1584)
+            finally:
+                pg.close()
+        finally:
+            doc.close()
+
+    def _hints_for_bytes(pdf_bytes: bytes) -> pl._ComplexScriptTextHints:
+        doc = pdfium.PdfDocument(pdf_bytes)
+        try:
+            pg = doc[0]
+            try:
+                tp = pg.get_textpage()
+                try:
+                    affine = pl._PageAffine(0.0, 1584.0, 2.0, 0.0, 0.0, -2.0)
+                    return pl._collect_complex_script_hints_locked(pg, tp, affine, 1224, 1584)
+                finally:
+                    tp.close()
+            finally:
+                pg.close()
+        finally:
+            doc.close()
+
+    # 1. Explicit space in content stream (FPDFText_IsGenerated == 0) right after a continuation
+    #    cluster must be preserved as a word boundary ("กำ" and "าน" separate, NOT joined), even
+    #    though `suppress_gen_space_sigs` is populated for the cluster.
+    explicit_space_content = (
+        "/Span << /ActualText <FEFF0E010E33> >> BDC "
+        "BT /F1 14 Tf 72 670 Td (H) Tj ET BT /F1 14 Tf 82 670 Td (H) Tj ET EMC\n"
+        "BT /F1 14 Tf 92 670 Td ( CD) Tj ET\n"
+        "BT /F1 14 Tf 72 640 Td (EGHCDGEGHCD) Tj ET"
+    ).encode("ascii")
+    explicit_space_pdf = _build_pdf(explicit_space_content)
+    assert len(_hints_for_bytes(explicit_space_pdf).suppress_gen_space_sigs) == 1
+    toks_space = _extract_bytes(explicit_space_pdf)
+    texts_space = [t.text for t in toks_space]  # type: ignore[attr-defined]
+    assert "กำ" in texts_space and "าน" in texts_space, f"Expected split tokens: {texts_space!r}"
+    assert "กำาน" not in texts_space, f"Explicit space must not be suppressed: {texts_space!r}"
+
+    # 2. Form XObject with stacked Thai /ActualText "กี่":
+    #    - Single on-page placement (sig_count==1): ghost suppressed -> single "กี่".
+    #    - Aliased (on-page + off-page, sig_count==2): suppression blocked -> unsuppressed pairs.
+    form_body = (
+        "/Span << /ActualText <FEFF0E010E350E48> >> BDC BT /F1 14 Tf 10 20 Td (H) Tj ET EMC\n"
+        "/Span << /ActualText <FEFF0E010E350E48> >> BDC BT /F1 14 Tf 11 27 Td (-) Tj ET EMC\n"
+    ).encode("ascii")
+    single_form_pdf = _build_pdf(
+        b"q 1 0 0 1 72 700 cm /Fm1 Do Q\nBT /F1 14 Tf 72 640 Td (EGHCDGEGHCD) Tj ET",
+        form_content=form_body,
+    )
+    texts_single_form = [t.text for t in _extract_bytes(single_form_pdf)]  # type: ignore[attr-defined]
+    assert texts_single_form.count("กี่") == 1, (
+        f"Expected single suppressed 'กี่': {texts_single_form!r}"
+    )
+
+    aliased_form_pdf = _build_pdf(
+        b"q 1 0 0 1 72 700 cm /Fm1 Do Q\n"
+        b"q 1 0 0 1 -500 -500 cm /Fm1 Do Q\n"
+        b"BT /F1 14 Tf 72 640 Td (EGHCDGEGHCD) Tj ET",
+        form_content=form_body,
+    )
+    texts_aliased_form = [t.text for t in _extract_bytes(aliased_form_pdf)]  # type: ignore[attr-defined]
+    assert texts_aliased_form.count("กี่") == 4, (
+        f"Aliased off-page Form XObject must block ghost suppression (2 pairs = 4): "
+        f"{texts_aliased_form!r}"
+    )
+
+    # Directly confirm `_collect_complex_script_hints_locked` produces 1 ghost sig for the single
+    # Form XObject and 0 ghost sigs when aliased with an off-page Form XObject instance.
+    assert len(_hints_for_bytes(single_form_pdf).ghost_mark_sigs) == 1
+    assert _hints_for_bytes(aliased_form_pdf).ghost_mark_sigs == set()
+
+    # 3. Non-complex-script Latin digital PDF (`foo.pdf`) must invoke ZERO hint-walk calls.
+    walk_calls = [0]
+    real_collect = pl._collect_complex_script_hints_locked
+
+    def _spy_collect(*args: object, **kwargs: object) -> object:
+        walk_calls[0] += 1
+        return real_collect(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(pl, "_collect_complex_script_hints_locked", _spy_collect)
+    doc_foo = pdfium.PdfDocument(str(SAMPLES_DIR / "foo.pdf"))
+    try:
+        pg_foo = doc_foo[0]
+        try:
+            foo_toks = _extract_native_pdf_tokens(pg_foo, 1700, 2200)
+        finally:
+            pg_foo.close()
+    finally:
+        doc_foo.close()
+    assert len(foo_toks) > 20
+    assert walk_calls[0] == 0

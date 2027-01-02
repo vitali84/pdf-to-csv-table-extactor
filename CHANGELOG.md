@@ -2,6 +2,17 @@
 
 Notable changes to `pdf-to-csv-table-extractor`.
 
+## [1.1.11] - 2027-01-02
+
+### Fixed
+- **Core auto-language short-circuit native-script share guard (`backends/opencv_backend.py`):** Required `< 0.90` core-script short-circuits in `_auto_detect_and_recognize()` to achieve both a dominant native alphabetic share (`>= 70%`) and alphanumeric share (`>= 45%`), preventing sparse mixed-ASCII hallucinations (e.g., Thai probing on Hebrew scans) from locking before remaining core scripts are evaluated.
+- **Starved non-Latin `--lang auto` recovery (`backends/opencv_backend.py`):** Detected wide text crops (`aspect >= 3.0`, `h >= 10`, `w >= 48`) where `PP-OCRv6` produces empty or severely under-filled output (e.g., high-confidence 1–2 character Latin homoglyphs on wide Cyrillic, Arabic, Indic, or Korean lines), bypassed Case A/B fast paths and `v6_credible`, ranked starved crops first during candidate probing, and evaluated the `2.0x` alphanumeric recovery gate strictly over starved crops so numeric/English table cells do not block non-Latin script detection. Exempts credible multi-character Japanese/Chinese crops and preserves `180°` orientation recovery on starved pages.
+- **Sideways `90°`/`270°` orientation rollback (`backends/opencv_backend.py`):** Tracked horizontal (`w >= 1.15 * h`) vs. vertical (`h >= 1.35 * w`) OCR token orientations per page (`_OcrOrientationStats`) with zero extra inference overhead on valid rotations, rolling mistaken `90°`/`270°` `doc_ori` turns (including zero-table fallback and probe-fallback effective angles) back to upright `0°` when OCR tokens are predominantly vertical (`vert >= 4` and `vert >= 2 * horiz + 2`), while isolating `AutoLangState` and keeping rotated tables as backup if upright `0°` yields nothing.
+- **Complex-script native PDF text extraction (`pdf_loader.py`):** Added complex-script-gated PDFium text-object hint analysis (`_collect_complex_script_hints_locked` / `_analyze_complex_script_text_objects`, zero extra PDFium FFI calls on Latin/CJK pages) to suppress Chromium/Skia stacked combining-mark `/ActualText` duplicate ghosts while ignoring invisible `3 Tr` text objects, rotated text, and aliased Form XObject signatures; reconciled multi-glyph `/ActualText` continuation clusters via deferred x-bound expansion and `FPDFText_IsGenerated` space suppression; attached floating combining marks before line-break checks; kept tightly-kerned Arabic RTL glyphs joined; and guarded `NaN`/`Inf` charboxes cleanly.
+
+### Testing
+- **Expanded unit & real-PDFium coverage (`tests/test_backends.py`, `tests/test_pdf_loader.py`):** Added 6 new test suites covering core short-circuit native-script ratios, starved wide-crop non-Latin recovery (including Case A bypass, CJK guards, mixed numeric tables, and `180°` recovery), sideways `90°`/`270°` rollback (including `_dispatch_selective_ocr` anisotropic rescaling and `probe_ran_fallback` effective-angle handling), and complex-script native PDF `/ActualText` ghosts, `3 Tr` invisibility, continuation clusters, explicit spaces, aliased Form XObjects, and zero-walk gating (`601` tests).
+
 ## [1.1.10] - 2026-12-29
 
 ### Fixed & Improved

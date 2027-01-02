@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ctypes
 import io
+import math
 import re
+import struct
 import threading
 import unicodedata
 from collections.abc import Callable, Iterator, Sequence
@@ -31,6 +33,574 @@ MAX_VERTICAL_STRIPS_PER_PAGE = 25
 _PDFIUM_LOCK = threading.RLock()
 _PDFIUM_RENDER_LOCK = _PDFIUM_LOCK  # backward-compatible alias
 _UC_CATEGORY = unicodedata.category
+_MAX_COMPLEX_SCRIPT_WALK_OBJECTS = 50_000
+
+
+def _is_unicode_combining_mark(ch: str) -> bool:
+    """Return True if `ch` is a Unicode combining mark (Mn, Mc, or Me)."""
+    return ord(ch) >= 0x0300 and _UC_CATEGORY(ch).startswith("M")
+
+
+def _is_arabic_script_char(ch: str) -> bool:
+    """Return True if `ch` belongs to an Arabic Unicode block."""
+    v = ord(ch)
+    return (
+        0x0600 <= v <= 0x06FF
+        or 0x0750 <= v <= 0x077F
+        or 0x08A0 <= v <= 0x08FF
+        or 0xFB50 <= v <= 0xFDFF
+        or 0xFE70 <= v <= 0xFEFF
+    )
+
+
+def _is_complex_script_char(ch: str) -> bool:
+    """Return True for combining marks and complex/RTL/Indic/SEA script letters."""
+    v = ord(ch)
+    if v < 0x0300:
+        return False
+    if _UC_CATEGORY(ch).startswith("M"):
+        return True
+    return ch.isalpha() and (
+        0x0590 <= v <= 0x17FF
+        or 0x1900 <= v <= 0x1AFF
+        or 0xA800 <= v <= 0xAB2F
+        or 0xFB50 <= v <= 0xFEFF
+    )
+
+
+def _norm_f32_bits(v: float) -> int:
+    """Return canonical IEEE-754 float32 bit pattern (normalizing `-0.0` to `+0.0`)."""
+    fv = float(v)
+    if fv == 0.0:
+        fv = 0.0
+    try:
+        return int(struct.unpack("<I", struct.pack("<f", fv))[0])
+    except OverflowError:
+        inf_v = math.copysign(float("inf"), fv)
+        return int(struct.unpack("<I", struct.pack("<f", inf_v))[0])
+
+
+@dataclass(frozen=True, slots=True)
+class _TextObjSig:
+    matrix_bits: tuple[int, int, int, int, int, int]
+    bounds_bits: tuple[int, int, int, int] | None
+    font_size_bits: int
+    render_mode: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Matrix2D:
+    a: float = 1.0
+    b: float = 0.0
+    c: float = 0.0
+    d: float = 1.0
+    e: float = 0.0
+    f: float = 0.0
+
+    def compose(self, child: _Matrix2D) -> _Matrix2D:
+        return _Matrix2D(
+            a=self.a * child.a + self.c * child.b,
+            b=self.b * child.a + self.d * child.b,
+            c=self.a * child.c + self.c * child.d,
+            d=self.b * child.c + self.d * child.d,
+            e=self.a * child.e + self.c * child.f + self.e,
+            f=self.b * child.e + self.d * child.f + self.f,
+        )
+
+    def map_point(self, x: float, y: float) -> tuple[float, float]:
+        return (
+            self.a * x + self.c * y + self.e,
+            self.b * x + self.d * y + self.f,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _PageAffine:
+    x0: float
+    y0: float
+    ax: float
+    ay: float
+    bx: float
+    by: float
+
+    def map_point(self, px: float, py: float) -> tuple[float, float]:
+        return (
+            self.x0 + self.ax * px + self.bx * py,
+            self.y0 + self.ay * px + self.by * py,
+        )
+
+    def map_quad_bounds(
+        self, pts: Sequence[tuple[float, float]]
+    ) -> tuple[float, float, float, float]:
+        x1 = float("inf")
+        y1 = float("inf")
+        x2 = float("-inf")
+        y2 = float("-inf")
+        for px, py in pts:
+            dx, dy = self.map_point(px, py)
+            if dx < x1:
+                x1 = dx
+            if dy < y1:
+                y1 = dy
+            if dx > x2:
+                x2 = dx
+            if dy > y2:
+                y2 = dy
+        return (x1, y1, x2, y2)
+
+    def map_rect(
+        self, left: float, bottom: float, right: float, top: float
+    ) -> tuple[float, float, float, float]:
+        return self.map_quad_bounds([(left, bottom), (right, bottom), (right, top), (left, top)])
+
+    def is_text_matrix_rotated(self, m: _Matrix2D) -> bool:
+        sx = math.hypot(self.ax, self.bx)
+        sy = math.hypot(self.ay, self.by)
+        if sx > 1e-6 and sy > 1e-6:
+            n_ax = self.ax / sx
+            n_bx = self.bx / sx
+            n_ay = self.ay / sy
+            n_by = self.by / sy
+            ma = abs(n_ax * m.a + n_bx * m.b)
+            mb = abs(n_ay * m.a + n_by * m.b)
+            mc = abs(n_ax * m.c + n_bx * m.d)
+            md = abs(n_ay * m.c + n_by * m.d)
+        else:
+            ma = abs(m.a)
+            mb = abs(m.b)
+            mc = abs(m.c)
+            md = abs(m.d)
+        return (mb > ma * 1.1 and mb > 1e-4) or (mc > md * 1.1 and mc > 1e-4)
+
+
+@dataclass(slots=True)
+class _PaintTextMeta:
+    sig: _TextObjSig
+    dev_box: tuple[float, float, float, float] | None
+    is_zero_area: bool
+    is_rotated: bool
+    eff_fs_px: float
+    text: str
+
+
+@dataclass(slots=True)
+class _ComplexScriptTextHints:
+    ghost_mark_sigs: set[_TextObjSig] = field(default_factory=set)
+    cluster_extents: dict[_TextObjSig, tuple[float, float]] = field(default_factory=dict)
+    suppress_gen_space_sigs: set[_TextObjSig] = field(default_factory=set)
+
+    def is_empty(self) -> bool:
+        return (
+            not self.ghost_mark_sigs
+            and not self.cluster_extents
+            and not self.suppress_gen_space_sigs
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _DecodedPdfChar:
+    ch: str
+    bounds: tuple[float, float, float, float] | None
+    cluster_extent: tuple[_TextObjSig, float, float] | None = None
+
+
+def _inspect_text_obj_locked(
+    tobj: Any,
+    *,
+    render_mode: int | None = None,
+) -> tuple[_TextObjSig, _Matrix2D, tuple[float, float, float, float] | None, float]:
+    """Query matrix, bounds, font size, and signature for a PDFium text object in one pass."""
+    mat = pdfium_c.FS_MATRIX()
+    if pdfium_c.FPDFPageObj_GetMatrix(tobj, ctypes.byref(mat)):
+        obj_mat = _Matrix2D(
+            float(mat.a),
+            float(mat.b),
+            float(mat.c),
+            float(mat.d),
+            float(mat.e),
+            float(mat.f),
+        )
+        matrix_bits = (
+            _norm_f32_bits(mat.a),
+            _norm_f32_bits(mat.b),
+            _norm_f32_bits(mat.c),
+            _norm_f32_bits(mat.d),
+            _norm_f32_bits(mat.e),
+            _norm_f32_bits(mat.f),
+        )
+    else:
+        obj_mat = _Matrix2D()
+        matrix_bits = (0, 0, 0, 0, 0, 0)
+    c_l = ctypes.c_float()
+    c_b = ctypes.c_float()
+    c_r = ctypes.c_float()
+    c_t = ctypes.c_float()
+    if pdfium_c.FPDFPageObj_GetBounds(
+        tobj, ctypes.byref(c_l), ctypes.byref(c_b), ctypes.byref(c_r), ctypes.byref(c_t)
+    ):
+        bounds_rect: tuple[float, float, float, float] | None = (
+            float(c_l.value),
+            float(c_b.value),
+            float(c_r.value),
+            float(c_t.value),
+        )
+        bounds_bits: tuple[int, int, int, int] | None = (
+            _norm_f32_bits(c_l.value),
+            _norm_f32_bits(c_b.value),
+            _norm_f32_bits(c_r.value),
+            _norm_f32_bits(c_t.value),
+        )
+    else:
+        bounds_rect = None
+        bounds_bits = None
+    c_fs = ctypes.c_float()
+    fs_val = (
+        float(c_fs.value) if pdfium_c.FPDFTextObj_GetFontSize(tobj, ctypes.byref(c_fs)) else 0.0
+    )
+    eff_rm = (
+        render_mode
+        if render_mode is not None
+        else int(pdfium_c.FPDFTextObj_GetTextRenderMode(tobj))
+    )
+    sig = _TextObjSig(
+        matrix_bits=matrix_bits,
+        bounds_bits=bounds_bits,
+        font_size_bits=_norm_f32_bits(fs_val),
+        render_mode=eff_rm,
+    )
+    return sig, obj_mat, bounds_rect, max(0.0, fs_val)
+
+
+def _text_obj_sig_locked(tobj: Any) -> _TextObjSig:
+    """Compute structural signature for a PDFium text object; caller must hold `_PDFIUM_LOCK`."""
+    return _inspect_text_obj_locked(tobj)[0]
+
+
+def _analyze_complex_script_text_objects(
+    entries: Sequence[_PaintTextMeta],
+    all_sig_counts: dict[_TextObjSig, int] | None = None,
+) -> _ComplexScriptTextHints:
+    """Analyze text objects to suppress stacked mark ghosts and fix continuation clusters."""
+    hints = _ComplexScriptTextHints()
+    if not entries:
+        return hints
+
+    if all_sig_counts is not None:
+        sig_counts = all_sig_counts
+    else:
+        sig_counts = {}
+        for m in entries:
+            sig_counts[m.sig] = sig_counts.get(m.sig, 0) + 1
+
+    # 1. Suppress floating combining-mark ghost objects (including stacked vowel + tone marks)
+    #    that duplicate a base glyph's /ActualText string (common in Chromium/Skia Thai PDFs).
+    n_entries = len(entries)
+    i = 0
+    while i < n_entries:
+        first = entries[i]
+        ta = first.text.strip()
+        first_box = first.dev_box
+        if (
+            first_box is None
+            or first.is_zero_area
+            or first.is_rotated
+            or not ta
+            or not any(_is_unicode_combining_mark(ch) for ch in ta)
+        ):
+            i += 1
+            continue
+        env_x1 = first_box[0]
+        env_x2 = first_box[2]
+        end = i + 1
+        while end < n_entries:
+            nxt = entries[end]
+            if nxt.is_zero_area or nxt.is_rotated or nxt.text.strip() != ta:
+                break
+            nb = nxt.dev_box
+            if nb is None:
+                break
+            env_w = max(0.0, env_x2 - env_x1)
+            nw = max(0.0, nb[2] - nb[0])
+            min_w = min(env_w, nw)
+            ov_x = min(env_x2, nb[2]) - max(env_x1, nb[0])
+            if min_w <= 0.0 or ov_x < 0.40 * min_w:
+                break
+            env_x1 = min(env_x1, nb[0])
+            env_x2 = max(env_x2, nb[2])
+            end += 1
+        if end - i >= 2:
+            group = entries[i:end]
+            anchor_idx = 0
+            anchor_h = -1.0
+            for idx_in_grp, item in enumerate(group):
+                ih = (
+                    max(0.0, item.dev_box[3] - item.dev_box[1]) if item.dev_box is not None else 0.0
+                )
+                if ih >= anchor_h:
+                    anchor_h = ih
+                    anchor_idx = idx_in_grp
+            anchor = group[anchor_idx]
+            ab = anchor.dev_box
+            if ab is not None:
+                aw = max(0.0, ab[2] - ab[0])
+                ah = max(0.0, ab[3] - ab[1])
+                if aw > 0.0 and ah > 0.0:
+                    for g_idx, cand in enumerate(group):
+                        if g_idx == anchor_idx or sig_counts.get(cand.sig) != 1:
+                            continue
+                        cb = cand.dev_box
+                        if cb is None:
+                            continue
+                        if (
+                            anchor.eff_fs_px > 0.0
+                            and cand.eff_fs_px > 0.0
+                            and max(anchor.eff_fs_px, cand.eff_fs_px)
+                            > 1.25 * min(anchor.eff_fs_px, cand.eff_fs_px)
+                        ):
+                            continue
+                        cw = max(0.0, cb[2] - cb[0])
+                        ch = max(0.0, cb[3] - cb[1])
+                        min_w = min(aw, cw)
+                        ov_x = min(ab[2], cb[2]) - max(ab[0], cb[0])
+                        gap_y = max(0.0, max(ab[1], cb[1]) - min(ab[3], cb[3]))
+                        if (
+                            min_w > 0.0
+                            and ov_x >= 0.40 * min_w
+                            and ch <= 0.55 * ah
+                            and gap_y <= 0.85 * ah
+                        ):
+                            hints.ghost_mark_sigs.add(cand.sig)
+        i = end
+
+    # 2. Reconcile multi-glyph complex-script /ActualText clusters where Chromium/Skia emits
+    #    empty-text continuation glyphs after the leading glyph, causing PDFium to underestimate
+    #    the cluster's right edge and synthesize spurious spaces inside words.
+    for k in range(n_entries):
+        obj = entries[k]
+        if (
+            obj.is_zero_area
+            or obj.is_rotated
+            or obj.sig in hints.ghost_mark_sigs
+            or sig_counts.get(obj.sig) != 1
+        ):
+            continue
+        base_box = obj.dev_box
+        if base_box is None:
+            continue
+        trimmed = obj.text.strip()
+        if (
+            not trimmed
+            or any(c.isspace() for c in trimmed)
+            or not any(_is_complex_script_char(c) for c in trimmed)
+        ):
+            continue
+        base_h = max(1.0, base_box[3] - base_box[1])
+        fs_px = max(obj.eff_fs_px, base_h, 2.0)
+        base_y1 = base_box[1]
+        base_y2 = base_box[3]
+        base_cy = 0.5 * (base_y1 + base_y2)
+        cluster_x1 = base_box[0]
+        cluster_x2 = base_box[2]
+
+        j = k + 1
+        while j < n_entries:
+            cont = entries[j]
+            if cont.is_zero_area or cont.is_rotated or cont.text != "":
+                break
+            cb = cont.dev_box
+            if cb is None:
+                break
+            cont_cy = 0.5 * (cb[1] + cb[3])
+            gap_y = max(0.0, max(cb[1], base_y1) - min(cb[3], base_y2))
+            if abs(cont_cy - base_cy) > 1.2 * fs_px and gap_y > 0.8 * fs_px:
+                break
+            if cb[0] > cluster_x2 + 0.35 * fs_px or cb[2] < cluster_x1 - 0.35 * fs_px:
+                break
+            cluster_x1 = min(cluster_x1, cb[0])
+            cluster_x2 = max(cluster_x2, cb[2])
+            j += 1
+
+        if j > k + 1:
+            hints.cluster_extents[obj.sig] = (cluster_x1, cluster_x2)
+            if j < n_entries:
+                after = entries[j]
+                if (
+                    not after.is_zero_area
+                    and not after.is_rotated
+                    and after.text.strip()
+                    and after.dev_box is not None
+                ):
+                    ab = after.dev_box
+                    after_cy = 0.5 * (ab[1] + ab[3])
+                    eff_fs = max(fs_px, after.eff_fs_px, max(1.0, ab[3] - ab[1]))
+                    gap_x = ab[0] - cluster_x2
+                    if abs(after_cy - base_cy) <= 0.85 * eff_fs and (
+                        -0.50 * eff_fs <= gap_x < 0.22 * eff_fs
+                    ):
+                        hints.suppress_gen_space_sigs.add(obj.sig)
+
+    return hints
+
+
+def _collect_complex_script_hints_locked(
+    page: pdfium.PdfPage,
+    textpage: Any,
+    affine: _PageAffine,
+    img_w: int,
+    img_h: int,
+) -> _ComplexScriptTextHints:
+    """Walk visible PDF text objects (including Form XObjects) to build complex-script hints."""
+    if not hasattr(page, "raw") or not hasattr(textpage, "raw"):
+        return _ComplexScriptTextHints()
+    if not all(
+        hasattr(pdfium_c, fn)
+        for fn in (
+            "FPDFPage_CountObjects",
+            "FPDFPage_GetObject",
+            "FPDFPageObj_GetType",
+            "FPDFPageObj_GetBounds",
+            "FPDFPageObj_GetMatrix",
+            "FPDFTextObj_GetFontSize",
+            "FPDFTextObj_GetTextRenderMode",
+            "FPDFTextObj_GetText",
+            "FPDFFormObj_CountObjects",
+            "FPDFFormObj_GetObject",
+        )
+    ):
+        return _ComplexScriptTextHints()
+
+    page_raw = page.raw
+    tp_raw = textpage.raw
+    get_type = pdfium_c.FPDFPageObj_GetType
+    get_matrix = pdfium_c.FPDFPageObj_GetMatrix
+    get_render_mode = pdfium_c.FPDFTextObj_GetTextRenderMode
+    get_obj_text = pdfium_c.FPDFTextObj_GetText
+    get_is_active = getattr(pdfium_c, "FPDFPageObj_GetIsActive", None)
+    form_count = pdfium_c.FPDFFormObj_CountObjects
+    form_get = pdfium_c.FPDFFormObj_GetObject
+    page_count = pdfium_c.FPDFPage_CountObjects
+    page_get = pdfium_c.FPDFPage_GetObject
+    obj_type_text = int(pdfium_c.FPDF_PAGEOBJ_TEXT)
+    obj_type_form = int(pdfium_c.FPDF_PAGEOBJ_FORM)
+    render_invisible = int(getattr(pdfium_c, "FPDF_TEXTRENDERMODE_INVISIBLE", 3))
+
+    px_scale = 0.5 * (math.hypot(affine.ax, affine.ay) + math.hypot(affine.bx, affine.by))
+    f_img_w = float(img_w)
+    f_img_h = float(img_h)
+    visited = 0
+    truncated = False
+    sig_counts: dict[_TextObjSig, int] = {}
+    out: list[_PaintTextMeta] = []
+
+    c_active = ctypes.c_int()
+    fs_mat = pdfium_c.FS_MATRIX()
+
+    def _walk(
+        container: Any,
+        *,
+        is_form: bool,
+        transform: _Matrix2D,
+        depth: int,
+    ) -> None:
+        nonlocal visited, truncated
+        if depth > 12:
+            truncated = True
+            return
+        count = int(form_count(container) if is_form else page_count(container))
+        for idx in range(count):
+            if visited >= _MAX_COMPLEX_SCRIPT_WALK_OBJECTS:
+                truncated = True
+                return
+            visited += 1
+            obj = form_get(container, idx) if is_form else page_get(container, idx)
+            if not obj:
+                continue
+            if get_is_active is not None:
+                c_active.value = 1
+                if get_is_active(obj, ctypes.byref(c_active)) and c_active.value == 0:
+                    continue
+            otype = int(get_type(obj))
+            if otype == obj_type_form:
+                if get_matrix(obj, ctypes.byref(fs_mat)):
+                    fmat = _Matrix2D(
+                        float(fs_mat.a),
+                        float(fs_mat.b),
+                        float(fs_mat.c),
+                        float(fs_mat.d),
+                        float(fs_mat.e),
+                        float(fs_mat.f),
+                    )
+                else:
+                    fmat = _Matrix2D()
+                child_xform = transform.compose(fmat) if is_form else fmat
+                _walk(obj, is_form=True, transform=child_xform, depth=depth + 1)
+                if truncated:
+                    return
+            elif otype == obj_type_text:
+                rm = int(get_render_mode(obj))
+                if rm == render_invisible:
+                    continue
+                sig, obj_mat, bounds_rect, unscaled_fs = _inspect_text_obj_locked(
+                    obj, render_mode=rm
+                )
+                sig_counts[sig] = sig_counts.get(sig, 0) + 1
+                if bounds_rect is None:
+                    continue
+                left, bottom, right, top = bounds_rect
+                if is_form:
+                    corners = (
+                        transform.map_point(left, bottom),
+                        transform.map_point(right, bottom),
+                        transform.map_point(right, top),
+                        transform.map_point(left, top),
+                    )
+                    dx1, dy1, dx2, dy2 = affine.map_quad_bounds(corners)
+                else:
+                    dx1, dy1, dx2, dy2 = affine.map_rect(left, bottom, right, top)
+                if (
+                    not math.isfinite(dx1)
+                    or not math.isfinite(dy1)
+                    or not math.isfinite(dx2)
+                    or not math.isfinite(dy2)
+                    or dx2 < 0.0
+                    or dy2 < 0.0
+                    or dx1 > f_img_w
+                    or dy1 > f_img_h
+                ):
+                    continue
+                is_zero_area = (dx2 - dx1) <= 0.25 or (dy2 - dy1) <= 0.25
+                full_mat = transform.compose(obj_mat) if is_form else obj_mat
+                is_rotated = affine.is_text_matrix_rotated(full_mat)
+                fs_pt = unscaled_fs * max(1e-4, math.hypot(full_mat.c, full_mat.d))
+                raw_fs = fs_pt * px_scale
+                eff_fs_px = raw_fs if math.isfinite(raw_fs) else 0.0
+                dev_box = None if is_zero_area else (dx1, dy1, dx2, dy2)
+                needed = int(get_obj_text(obj, tp_raw, None, 0))
+                if needed > 2:
+                    buf = (ctypes.c_ushort * ((needed + 1) // 2))()
+                    got = int(get_obj_text(obj, tp_raw, buf, needed))
+                    raw_b = bytes(buf)[: min(got, needed) & ~1]
+                    if raw_b.endswith(b"\x00\x00"):
+                        raw_b = raw_b[:-2]
+                    text = raw_b.decode("utf-16-le", errors="replace")
+                else:
+                    text = ""
+                out.append(
+                    _PaintTextMeta(
+                        sig=sig,
+                        dev_box=dev_box,
+                        is_zero_area=is_zero_area,
+                        is_rotated=is_rotated,
+                        eff_fs_px=eff_fs_px,
+                        text=text,
+                    )
+                )
+
+    _walk(page_raw, is_form=False, transform=_Matrix2D(), depth=0)
+    if truncated:
+        return _ComplexScriptTextHints()
+    return _analyze_complex_script_text_objects(out, sig_counts)
+
 
 SUPPORTED_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"}
@@ -710,11 +1280,211 @@ def _scan_textpage_unicodes_locked(
     return indexed_chars, non_ws_count, garbled, unmapped
 
 
+def _assemble_native_pdf_tokens(
+    decoded: Sequence[_DecodedPdfChar],
+    img_w: int,
+    img_h: int,
+    x0: float,
+    y0: float,
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+) -> tuple[OcrToken, ...]:
+    """Assemble decoded PDF characters with page-space boxes into pixel-space `OcrToken` words."""
+    words: list[OcrToken] = []
+    cur_chars: list[str] = []
+    cur_box: list[float] | None = None
+    prev_raw_box: tuple[float, float, float, float] | None = None
+    cur_dir = 0  # 0 = undecided, +1 = LTR, -1 = RTL
+    pending_extent: tuple[_TextObjSig, float, float] | None = None
+    split_extent_sig: _TextObjSig | None = None
+    f_img_w = float(img_w)
+    f_img_h = float(img_h)
+
+    def _expand_current_x_bounds(ex1: float, ex2: float) -> None:
+        if not math.isfinite(ex1) or not math.isfinite(ex2) or ex2 < ex1:
+            return
+        if cur_box is not None:
+            if ex1 < cur_box[0]:
+                cur_box[0] = ex1
+            if ex2 > cur_box[2]:
+                cur_box[2] = ex2
+
+    def _flush() -> None:
+        nonlocal cur_chars, cur_box, prev_raw_box, cur_dir
+        if cur_chars and cur_box is not None:
+            raw_s = "".join(cur_chars)
+            if raw_s.isascii() and raw_s.isprintable() and " " not in raw_s:
+                txt = raw_s
+            else:
+                txt = clean_cell_text(raw_s, strip_pipes=False)
+            if (
+                txt
+                and cur_box[2] > 0
+                and cur_box[3] > 0
+                and cur_box[0] < img_w
+                and cur_box[1] < img_h
+            ):
+                words.append(
+                    OcrToken(
+                        text=txt,
+                        x1=0.0 if cur_box[0] < 0.0 else cur_box[0],
+                        y1=0.0 if cur_box[1] < 0.0 else cur_box[1],
+                        x2=f_img_w if cur_box[2] > f_img_w else cur_box[2],
+                        y2=f_img_h if cur_box[3] > f_img_h else cur_box[3],
+                        confidence=1.0,
+                    )
+                )
+        cur_chars = []
+        cur_box = None
+        prev_raw_box = None
+        cur_dir = 0
+
+    for item in decoded:
+        ch = item.ch
+        bounds = item.bounds
+        cluster_extent = item.cluster_extent
+        if ch == "\x00" or ch == " " or ch == "\r" or ch == "\n" or ch.isspace():
+            if pending_extent is not None:
+                _expand_current_x_bounds(pending_extent[1], pending_extent[2])
+                pending_extent = None
+            split_extent_sig = None
+            _flush()
+            continue
+
+        if pending_extent is not None and (
+            cluster_extent is None or cluster_extent[0] != pending_extent[0]
+        ):
+            _expand_current_x_bounds(pending_extent[1], pending_extent[2])
+            pending_extent = None
+        if split_extent_sig is not None and (
+            cluster_extent is None or cluster_extent[0] != split_extent_sig
+        ):
+            split_extent_sig = None
+
+        if bounds is None:
+            continue
+
+        left, bottom, right, top = bounds
+        raw_box = bounds
+        dx1 = float(round(x0 + ax * left + bx * top))
+        dy1 = float(round(y0 + ay * left + by * top))
+        dx2 = float(round(x0 + ax * right + bx * bottom))
+        dy2 = float(round(y0 + ay * right + by * bottom))
+        x1, x2 = (dx1, dx2) if dx1 <= dx2 else (dx2, dx1)
+        y1, y2 = (dy1, dy2) if dy1 <= dy2 else (dy2, dy1)
+        ch_h = 2.0 if (y2 - y1) < 2.0 else (y2 - y1)
+
+        if cur_box is not None:
+            if prev_raw_box is not None and raw_box == prev_raw_box:
+                # Multi-character PDF ligature expansion (e.g. fi, fl, ffi, Arabic لا):
+                # PDFium emits the identical glyph box for each expanded code point; append
+                # directly without horizontal-gap flushing or altering `cur_dir`.
+                cur_chars.append(ch)
+                if cluster_extent is not None and split_extent_sig != cluster_extent[0]:
+                    pending_extent = cluster_extent
+                continue
+            prev_h = cur_box[3] - cur_box[1]
+            if prev_h < 2.0:
+                prev_h = 2.0
+            max_h = prev_h if prev_h >= ch_h else ch_h
+            cy_diff = abs(0.5 * (y1 + y2) - 0.5 * (cur_box[1] + cur_box[3]))
+            ltr_gap = x1 - cur_box[2]
+            rtl_gap = cur_box[0] - x2
+            floating_mark = (
+                _is_unicode_combining_mark(ch)
+                and cy_diff <= 1.25 * max_h
+                and x1 >= cur_box[0] - 0.35 * max_h
+                and x2 <= cur_box[2] + 0.35 * max_h
+            )
+            prev_ch = cur_chars[-1] if cur_chars else None
+            rtl_tight_same_line = (
+                _is_arabic_script_char(ch)
+                and prev_ch is not None
+                and _is_arabic_script_char(prev_ch)
+                and cy_diff <= 0.80 * max_h
+                and (-0.35 * max_h <= rtl_gap <= 0.25 * max_h)
+            )
+            same_line = cy_diff <= 0.5 * max_h or rtl_tight_same_line
+            flushed = False
+            if floating_mark:
+                # Combining mark attaches to current cluster without changing direction state.
+                pass
+            elif not same_line:
+                _flush()
+                flushed = True
+            else:
+                if cur_dir == 1:
+                    if ltr_gap > 0.35 * max_h or ltr_gap < -0.5 * max_h:
+                        _flush()
+                        flushed = True
+                elif cur_dir == -1:
+                    if (
+                        rtl_gap > 0.35 * max_h
+                        or rtl_gap < -0.35 * max_h
+                        or x2 > cur_box[2] + 0.25 * max_h
+                    ):
+                        _flush()
+                        flushed = True
+                else:
+                    ltr_ok = (
+                        -0.5 * max_h <= ltr_gap <= 0.35 * max_h
+                        and x1 >= cur_box[0] - 0.15 * max_h
+                        and x2 >= cur_box[2] - 0.15 * max_h
+                    )
+                    rtl_ok = (
+                        -0.35 * max_h <= rtl_gap <= 0.35 * max_h
+                        and x1 <= cur_box[0] + 0.15 * max_h
+                        and x2 <= cur_box[2] + 0.15 * max_h
+                    )
+                    if ltr_ok and rtl_ok:
+                        cur_dir = 1 if abs(ltr_gap) <= abs(rtl_gap) else -1
+                    elif ltr_ok:
+                        cur_dir = 1
+                    elif rtl_ok:
+                        cur_dir = -1
+                    else:
+                        _flush()
+                        flushed = True
+            if flushed and pending_extent is not None:
+                p_sig = pending_extent[0]
+                pending_extent = None
+                if cluster_extent is not None and cluster_extent[0] == p_sig:
+                    split_extent_sig = p_sig
+
+        if cur_box is None:
+            cur_chars = [ch]
+            cur_box = [x1, y1, x2, y2]
+            cur_dir = 0
+        else:
+            cur_chars.append(ch)
+            if x1 < cur_box[0]:
+                cur_box[0] = x1
+            if y1 < cur_box[1]:
+                cur_box[1] = y1
+            if x2 > cur_box[2]:
+                cur_box[2] = x2
+            if y2 > cur_box[3]:
+                cur_box[3] = y2
+        prev_raw_box = raw_box
+        if cluster_extent is not None and split_extent_sig != cluster_extent[0]:
+            pending_extent = cluster_extent
+
+    if pending_extent is not None:
+        _expand_current_x_bounds(pending_extent[1], pending_extent[2])
+        pending_extent = None
+    _flush()
+    return tuple(words)
+
+
 def _extract_native_pdf_tokens_locked(
     page: pdfium.PdfPage,
     img_w: int,
     img_h: int,
 ) -> tuple[OcrToken, ...]:
+    if img_w <= 0 or img_h <= 0:
+        return ()
     textpage = None
     try:
         textpage = page.get_textpage()
@@ -748,9 +1518,30 @@ def _extract_native_pdf_tokens_locked(
         page_to_dev(page_raw, 0, 0, img_w, img_h, 0, 0.0, span, cx_ref, cy_ref)
         bx = (float(c_x.value) - x0) / span
         by = (float(c_y.value) - y0) / span
+        affine = _PageAffine(x0=x0, y0=y0, ax=ax, ay=ay, bx=bx, by=by)
+
+        has_complex_script = any(
+            not ch.isspace() and _is_complex_script_char(ch) for _idx, ch in indexed_chars
+        )
+        hints = (
+            _collect_complex_script_hints_locked(page, textpage, affine, img_w, img_h)
+            if has_complex_script
+            else _ComplexScriptTextHints()
+        )
+        need_sig_lookup = not hints.is_empty()
 
         tp_raw = getattr(textpage, "raw", textpage)
         use_raw_charbox = hasattr(textpage, "raw") and hasattr(pdfium_c, "FPDFText_GetLooseCharBox")
+        get_text_obj_fn = (
+            getattr(pdfium_c, "FPDFText_GetTextObject", None)
+            if (need_sig_lookup and hasattr(textpage, "raw"))
+            else None
+        )
+        is_generated_fn = (
+            getattr(pdfium_c, "FPDFText_IsGenerated", None)
+            if (hints.suppress_gen_space_sigs and hasattr(textpage, "raw"))
+            else None
+        )
         if use_raw_charbox:
             get_loose = pdfium_c.FPDFText_GetLooseCharBox
             get_charbox_raw = pdfium_c.FPDFText_GetCharBox
@@ -765,149 +1556,78 @@ def _extract_native_pdf_tokens_locked(
             b_ref = ctypes.byref(c_bottom)
             t_ref = ctypes.byref(c_top)
 
-        words: list[OcrToken] = []
-        cur_chars: list[str] = []
-        cur_box: list[float] | None = None
-        prev_raw_box: tuple[float, float, float, float] | None = None
-        cur_dir = 0  # 0 = undecided, +1 = LTR, -1 = RTL
-        f_img_w = float(img_w)
-        f_img_h = float(img_h)
-
-        def _flush() -> None:
-            nonlocal cur_chars, cur_box, prev_raw_box, cur_dir
-            if cur_chars and cur_box is not None:
-                raw_s = "".join(cur_chars)
-                if raw_s.isascii() and raw_s.isprintable() and " " not in raw_s:
-                    txt = raw_s
-                else:
-                    txt = clean_cell_text(raw_s, strip_pipes=False)
-                if (
-                    txt
-                    and cur_box[2] > 0
-                    and cur_box[3] > 0
-                    and cur_box[0] < img_w
-                    and cur_box[1] < img_h
-                ):
-                    words.append(
-                        OcrToken(
-                            text=txt,
-                            x1=0.0 if cur_box[0] < 0.0 else cur_box[0],
-                            y1=0.0 if cur_box[1] < 0.0 else cur_box[1],
-                            x2=f_img_w if cur_box[2] > f_img_w else cur_box[2],
-                            y2=f_img_h if cur_box[3] > f_img_h else cur_box[3],
-                            confidence=1.0,
-                        )
-                    )
-            cur_chars = []
-            cur_box = None
-            prev_raw_box = None
-            cur_dir = 0
-
+        decoded: list[_DecodedPdfChar] = []
+        last_sig: _TextObjSig | None = None
         for idx, ch in indexed_chars:
-            if ch == "\x00" or ch == " " or ch == "\r" or ch == "\n" or ch.isspace():
-                _flush()
+            if (
+                ch == " "
+                and hints.suppress_gen_space_sigs
+                and last_sig is not None
+                and last_sig in hints.suppress_gen_space_sigs
+            ):
+                is_gen = is_generated_fn is not None and int(is_generated_fn(tp_raw, idx)) == 1
+                last_sig = None
+                if is_gen:
+                    continue
+                decoded.append(_DecodedPdfChar(ch=ch, bounds=None, cluster_extent=None))
                 continue
+            if ch == "\x00" or ch == " " or ch == "\r" or ch == "\n" or ch.isspace():
+                decoded.append(_DecodedPdfChar(ch=ch, bounds=None, cluster_extent=None))
+                last_sig = None
+                continue
+
+            tobj_sig: _TextObjSig | None = None
+            if get_text_obj_fn is not None:
+                tobj = get_text_obj_fn(tp_raw, idx)
+                if tobj:
+                    tobj_sig = _text_obj_sig_locked(tobj)
+            if tobj_sig is not None and tobj_sig in hints.ghost_mark_sigs:
+                continue
+
+            bounds: tuple[float, float, float, float] | None = None
+            raw_coords: tuple[float, float, float, float] | None = None
             if use_raw_charbox:
                 if get_loose(tp_raw, idx, rect_ref):
-                    left = float(rect.left)
-                    bottom = float(rect.bottom)
-                    right = float(rect.right)
-                    top = float(rect.top)
+                    raw_coords = (
+                        float(rect.left),
+                        float(rect.bottom),
+                        float(rect.right),
+                        float(rect.top),
+                    )
                 elif get_charbox_raw(tp_raw, idx, l_ref, r_ref, b_ref, t_ref):
-                    left = float(c_left.value)
-                    bottom = float(c_bottom.value)
-                    right = float(c_right.value)
-                    top = float(c_top.value)
-                else:
-                    continue
+                    raw_coords = (
+                        float(c_left.value),
+                        float(c_bottom.value),
+                        float(c_right.value),
+                        float(c_top.value),
+                    )
             else:
                 try:
-                    left, bottom, right, top = textpage.get_charbox(idx, loose=True)
+                    l_v, b_v, r_v, t_v = textpage.get_charbox(idx, loose=True)
+                    raw_coords = (float(l_v), float(b_v), float(r_v), float(t_v))
                 except Exception:
-                    continue
-            if right <= left and top <= bottom:
-                continue
-
-            raw_box = (left, bottom, right, top)
-            dx1 = float(round(x0 + ax * left + bx * top))
-            dy1 = float(round(y0 + ay * left + by * top))
-            dx2 = float(round(x0 + ax * right + bx * bottom))
-            dy2 = float(round(y0 + ay * right + by * bottom))
-            x1, x2 = (dx1, dx2) if dx1 <= dx2 else (dx2, dx1)
-            y1, y2 = (dy1, dy2) if dy1 <= dy2 else (dy2, dy1)
-            ch_h = 2.0 if (y2 - y1) < 2.0 else (y2 - y1)
-
-            if cur_box is not None:
-                if prev_raw_box is not None and raw_box == prev_raw_box:
-                    # Multi-character PDF ligature expansion (e.g. fi, fl, ffi, Arabic لا):
-                    # PDFium emits the identical glyph box for each expanded code point; append
-                    # directly without horizontal-gap flushing or altering `cur_dir`.
-                    cur_chars.append(ch)
-                    continue
-                prev_h = cur_box[3] - cur_box[1]
-                if prev_h < 2.0:
-                    prev_h = 2.0
-                max_h = prev_h if prev_h >= ch_h else ch_h
-                same_line = abs(0.5 * (y1 + y2) - 0.5 * (cur_box[1] + cur_box[3])) <= 0.5 * max_h
-                if not same_line:
-                    _flush()
-                elif (
-                    ord(ch) >= 0x300
-                    and _UC_CATEGORY(ch).startswith("M")
-                    and (x1 >= cur_box[0] - 0.35 * max_h and x2 <= cur_box[2] + 0.35 * max_h)
+                    raw_coords = None
+            if raw_coords is not None:
+                left, bottom, right, top = raw_coords
+                if (
+                    math.isfinite(left)
+                    and math.isfinite(bottom)
+                    and math.isfinite(right)
+                    and math.isfinite(top)
+                    and not (right <= left and top <= bottom)
                 ):
-                    pass
-                else:
-                    ltr_gap = x1 - cur_box[2]
-                    rtl_gap = cur_box[0] - x2
-                    if cur_dir == 1:
-                        if ltr_gap > 0.35 * max_h or ltr_gap < -0.5 * max_h:
-                            _flush()
-                    elif cur_dir == -1:
-                        if (
-                            rtl_gap > 0.35 * max_h
-                            or rtl_gap < -0.25 * max_h
-                            or x2 > cur_box[2] + 0.25 * max_h
-                        ):
-                            _flush()
-                    else:
-                        ltr_ok = (
-                            -0.5 * max_h <= ltr_gap <= 0.35 * max_h
-                            and x1 >= cur_box[0] - 0.15 * max_h
-                            and x2 >= cur_box[2] - 0.15 * max_h
-                        )
-                        rtl_ok = (
-                            -0.25 * max_h <= rtl_gap <= 0.35 * max_h
-                            and x1 <= cur_box[0] + 0.15 * max_h
-                            and x2 <= cur_box[2] + 0.15 * max_h
-                        )
-                        if ltr_ok and rtl_ok:
-                            cur_dir = 1 if abs(ltr_gap) <= abs(rtl_gap) else -1
-                        elif ltr_ok:
-                            cur_dir = 1
-                        elif rtl_ok:
-                            cur_dir = -1
-                        else:
-                            _flush()
+                    bounds = raw_coords
 
-            if cur_box is None:
-                cur_chars = [ch]
-                cur_box = [x1, y1, x2, y2]
-                cur_dir = 0
-            else:
-                cur_chars.append(ch)
-                if x1 < cur_box[0]:
-                    cur_box[0] = x1
-                if y1 < cur_box[1]:
-                    cur_box[1] = y1
-                if x2 > cur_box[2]:
-                    cur_box[2] = x2
-                if y2 > cur_box[3]:
-                    cur_box[3] = y2
-            prev_raw_box = raw_box
+            ext_pair = hints.cluster_extents.get(tobj_sig) if tobj_sig is not None else None
+            cluster_extent = (
+                (tobj_sig, ext_pair[0], ext_pair[1])
+                if (tobj_sig is not None and ext_pair is not None)
+                else None
+            )
+            last_sig = tobj_sig
+            decoded.append(_DecodedPdfChar(ch=ch, bounds=bounds, cluster_extent=cluster_extent))
 
-        _flush()
-        return tuple(words)
+        return _assemble_native_pdf_tokens(decoded, img_w, img_h, x0, y0, ax, ay, bx, by)
     except Exception:
         return ()
     finally:

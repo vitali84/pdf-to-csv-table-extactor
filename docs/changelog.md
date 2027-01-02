@@ -2,6 +2,14 @@
 
 Full release history: [CHANGELOG.md on GitHub](https://github.com/vitali84/pdf-to-csv-table-extactor/blob/master/CHANGELOG.md).
 
+## 1.1.11 — 2027-01-02
+
+- Guarded `< 0.90` core-script auto-language short-circuits with dominant native alphabetic (`>= 70%`) and alphanumeric (`>= 45%`) share checks so sparse mixed-ASCII hallucinations cannot lock before remaining core scripts are probed (`opencv_backend.py`).
+- Added starved wide-crop non-Latin recovery under `ocr_lang="auto"` to bypass `PP-OCRv6` Case A/B fast paths on under-filled wide lines, prioritize starved crops during probing, evaluate the `2.0x` alphanumeric recovery gate strictly over starved crops, exempt credible multi-char Japanese/Chinese crops, and preserve `180°` recovery (`opencv_backend.py`).
+- Added zero-overhead OCR token orientation tracking (`_OcrOrientationStats`) to roll mistaken `90°`/`270°` `doc_ori` rotations (including zero-table and probe-fallback effective angles) back to upright `0°` when tokens are predominantly vertical, isolating `AutoLangState` while retaining rotated tables as backup if upright yields nothing (`opencv_backend.py`).
+- Added complex-script-gated native PDF text-object hint analysis (zero extra PDFium FFI calls on Latin/CJK pages) to suppress Chromium/Skia stacked combining-mark `/ActualText` ghosts (ignoring invisible `3 Tr` objects, rotated text, and aliased Form XObjects), reconcile multi-glyph continuation clusters and generated spaces, attach floating combining marks, keep tightly-kerned Arabic RTL pairs joined, and guard non-finite charboxes (`pdf_loader.py`).
+- Expanded unit and real-PDFium tests across `tests/test_backends.py` and `tests/test_pdf_loader.py` (`601` tests).
+
 ## 1.1.10 — 2026-12-29
 
 - Migrated all 25 named Latin language packs (`de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`, `sv`, `da`, `fi`, `no`, `cs`, `hu`, `ro`, `tr`, `vi`, `id`, `sw`, `tl`, `ms`, `uz`, `az`, `af`, `ca`, `hr`) to the default `PP-OCRv6_rec_small` (`LangRec.EN`) model, improving diacritics and degraded-scan recall (Hungarian, Romanian, Polish, Turkish, Nordic, Azerbaijani) with zero extra downloads while preserving explicit `--lang latin` and regional aliases on `latin_PP-OCRv5` (`languages.py`, `README.md`, `docs/languages-gpu.md`).

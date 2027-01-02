@@ -6771,3 +6771,752 @@ def test_auto_lang_rotated_180_interleaving_core_shortcircuit_and_degraded_winne
     assert sa_pair == pytest.approx(0.78)
     assert sb_pair == pytest.approx(0.97)
     assert st_pair.probe_hint_script == "ar"
+
+
+def test_auto_lang_core_shortcircuit_requires_credible_native_script_share(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rust v0.2.2: `< 0.90` core short-circuit requires >=70% alpha & >=45% alnum native share."""
+    import numpy as np
+
+    import pdf_table_extractor.backends.opencv_backend as ob
+    from pdf_table_extractor.backends.opencv_backend import AutoLangState, OpenCVBackend
+    from pdf_table_extractor.languages import count_script_chars, resolve_rapidocr_config
+
+    backend = OpenCVBackend()
+    acc = _cpu_acc()
+    cfg = ExtractionConfig(device="cpu", ocr_lang="auto")
+    en_cfg = resolve_rapidocr_config("en")
+    th_cfg = resolve_rapidocr_config("th")
+    he_cfg = resolve_rapidocr_config("he")
+    crops4 = [np.full((32, 120, 3), 255, dtype=np.uint8) for _ in range(4)]
+
+    monkeypatch.setattr(
+        ob,
+        "list_installed_auto_probe_candidates",
+        lambda **_kw: (["th", "he"], []),
+    )
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda c, *_a, **_kw: (["??"] * len(c), [0.22] * len(c)),
+    )
+
+    def _run_case(th_sample: str, th_score: float = 0.83) -> tuple[str | None, list[str]]:
+        th_native_chars = count_script_chars(th_sample, "th")
+        probed: list[str] = []
+
+        def _probe(
+            c: list[np.ndarray], code: str, *_a: Any, **_kw: Any
+        ) -> tuple[float, int, Any, str, list[str], list[float], Any, list[int]]:
+            probed.append(code)
+            if code == "th":
+                return (
+                    th_score,
+                    th_native_chars,
+                    th_cfg,
+                    th_sample,
+                    [th_sample] * len(c),
+                    [th_score] * len(c),
+                    None,
+                    list(range(len(c))),
+                )
+            if code == "he":
+                return (
+                    0.97,
+                    28,
+                    he_cfg,
+                    "חשבונית מס קבלה פריט כמות מחיר סהכ",
+                    ["חשבונית"] * len(c),
+                    [0.97] * len(c),
+                    None,
+                    list(range(len(c))),
+                )
+            return (0.0, 0, en_cfg, "", [""] * len(c), [0.0] * len(c), None, [])
+
+        monkeypatch.setattr(backend, "_probe_candidate_rec", _probe)
+        st = AutoLangState()
+        backend._auto_detect_and_recognize(crops4, cfg, acc, en_cfg, None, st)
+        return st.detected_code, probed
+
+    # Case A: sparse Thai glyphs mixed with ASCII Latin (18 / 43 alpha = 0.42 < 0.70)
+    # must NOT short-circuit < 0.90 before `he` is probed.
+    sample_alpha = "Invoice Item Total Amount Tax กขคงจฉชซฌญฎฏฐฑฒณดต"
+    assert count_script_chars(sample_alpha, "th") == 18
+    code_alpha, probed_alpha = _run_case(sample_alpha)
+    assert code_alpha == "he"
+    assert probed_alpha == ["th", "he"]
+
+    # Case B: sparse Thai glyphs overwhelmed by ASCII digits (16 / 46 alnum = 0.35 < 0.45)
+    # must NOT short-circuit < 0.90 before `he` is probed.
+    sample_alnum = "123456789012345678901234567890 กขคงจฉชซฌญฎฏฐฑฒณ"
+    assert count_script_chars(sample_alnum, "th") == 16
+    code_alnum, probed_alnum = _run_case(sample_alnum)
+    assert code_alnum == "he"
+    assert probed_alnum == ["th", "he"]
+
+    # Case C (control): genuine Thai text (20/20 alpha = 1.0, 20/24 alnum = 0.83)
+    # still short-circuits cleanly without probing `he`.
+    sample_ctrl = "กขคงจฉชซฌญฎฏฐฑฒณดตถท 1234"
+    assert count_script_chars(sample_ctrl, "th") == 20
+    code_ctrl, probed_ctrl = _run_case(sample_ctrl)
+    assert code_ctrl == "th"
+    assert probed_ctrl == ["th"]
+
+    # Case D: score >= 0.90 still short-circuits via _AUTO_SHORT_CIRCUIT_CONF even when
+    # core_ratio_credible is False (guard applies strictly to < 0.90 core short-circuits).
+    code_hi, probed_hi = _run_case(sample_alpha, th_score=0.92)
+    assert code_hi == "th"
+    assert probed_hi == ["th"]
+
+
+def test_starved_wide_non_latin_crops_bypass_v6_fast_path_and_lock_cyrillic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rust v0.2.3: starved wide non-Latin crops bypass v6 fast path, guard CJK, and lock script."""
+    import numpy as np
+
+    import pdf_table_extractor.backends.opencv_backend as ob
+    from pdf_table_extractor.backends.opencv_backend import (
+        AutoLangState,
+        OpenCVBackend,
+        _find_starved_wide_crop_indices,
+        _is_starved_wide_probe,
+    )
+    from pdf_table_extractor.languages import count_script_chars, resolve_rapidocr_config
+
+    backend = OpenCVBackend()
+    acc = _cpu_acc()
+    cfg = ExtractionConfig(device="cpu", ocr_lang="auto")
+    en_cfg = resolve_rapidocr_config("en")
+    ru_cfg = resolve_rapidocr_config("ru")
+    wide_crops = [np.full((24, 300, 3), 255, dtype=np.uint8) for _ in range(6)]
+
+    monkeypatch.setattr(
+        ob,
+        "list_installed_auto_probe_candidates",
+        lambda **_kw: (["cyrillic"], []),
+    )
+
+    def _make_probe(ru_txts: list[str], ru_scores: list[float], probed_counter: list[int]) -> Any:
+        def _probe(
+            c: list[np.ndarray], code: str, *_a: Any, **_kw: Any
+        ) -> tuple[float, int, Any, str, list[str], list[float], Any, list[int]]:
+            probed_counter[0] += 1
+            if code != "cyrillic" or not ru_txts:
+                return (0.0, 0, en_cfg, "", [""] * len(c), [0.0] * len(c), None, [])
+            tx = ru_txts[: len(c)]
+            sc = ru_scores[: len(c)]
+            nat_chars = sum(count_script_chars(t, code) for t in tx)
+            nat_idx = [i for i, t in enumerate(tx) if count_script_chars(t, code) >= 2]
+            med = float(np.median([sc[i] for i in nat_idx])) if nat_idx else 0.0
+            return (med, nat_chars, ru_cfg, " ".join(tx), tx, sc, None, nat_idx)
+
+        return _probe
+
+    # 1. PP-OCRv6 emits high-conf 1-2 char homoglyphs on wide 300x24 Cyrillic lines ->
+    #    must be flagged starved, skip Case B fast-path, probe Cyrillic, and lock "ru".
+    v6_starved_txts = ["12", "AH", "OM", "", "P", "X"]
+    v6_starved_scores = [0.93, 0.91, 0.90, 0.0, 0.89, 0.88]
+    ru_txts = [
+        "Поред наше Дивизије",
+        "Вардарска Дивизија",
+        "Драгутин Милутиновић",
+        "у Ђаковици је било",
+        "пуно других јединица",
+        "главна јединица била",
+    ]
+    ru_scores = [0.92, 0.91, 0.90, 0.91, 0.92, 0.90]
+    probed_count = [0]
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda c, *_a, **_kw: (v6_starved_txts[: len(c)], v6_starved_scores[: len(c)]),
+    )
+    monkeypatch.setattr(
+        backend, "_probe_candidate_rec", _make_probe(ru_txts, ru_scores, probed_count)
+    )
+    st_ru = AutoLangState()
+    backend._auto_detect_and_recognize(wide_crops, cfg, acc, en_cfg, None, st_ru)
+    assert st_ru.detected_code == "ru"
+    assert st_ru.locked is True
+    assert probed_count[0] == 1
+
+    # 2. Normal wide English lines must NOT be flagged starved -> Case B fast-path with 0 probes.
+    en_txts = [
+        "Quarterly Revenue Summary",
+        "Operating Expenses Total",
+        "North America Commercial",
+        "Gross Operating Margin",
+        "Customer Support Costs",
+        "Consolidated Net Income",
+    ]
+    en_scores = [0.96, 0.95, 0.94, 0.95, 0.93, 0.96]
+    probed_en = [0]
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda c, *_a, **_kw: (en_txts[: len(c)], en_scores[: len(c)]),
+    )
+    monkeypatch.setattr(backend, "_probe_candidate_rec", _make_probe([], [], probed_en))
+    st_en = AutoLangState()
+    backend._auto_detect_and_recognize(wide_crops, cfg, acc, en_cfg, None, st_en)
+    assert st_en.detected_code == "en"
+    assert st_en.locked is True
+    assert probed_en[0] == 0
+
+    # 3. Credible multi-char Japanese/Chinese text in wide crops must NOT be flagged starved,
+    #    whereas low-confidence CJK, single-glyph CJK hallucinations, non-finite conf, and
+    #    Korean Hangul MUST be.
+    _, cjk_starved = _find_starved_wide_crop_indices(
+        wide_crops,
+        ["売上高", "営業利益", "経常利益", "当期純利益", "総資産", "純資産"],
+        [0.95, 0.94, 0.93, 0.96, 0.94, 0.95],
+    )
+    assert cjk_starved == []
+
+    _, cjk_halluc_starved = _find_starved_wide_crop_indices(
+        wide_crops,
+        ["一", "売上高", "합계", "口", "金額", "총액"],
+        [0.89, 0.45, 0.92, 0.86, float("nan"), 0.91],
+    )
+    assert cjk_halluc_starved == [0, 1, 2, 3, 4, 5]
+
+    # 4. Mixed bilingual/numeric table (4 starved wide Cyrillic headers + 6 non-starved
+    #    numeric/English cells): the 2.0x alnum gate evaluates strictly over starved crops so
+    #    non-starved numeric cells never drown out Cyrillic recovery.
+    mixed_crops = [np.full((24, 300, 3), 255, dtype=np.uint8) for _ in range(4)] + [
+        np.full((24, 90, 3), 255, dtype=np.uint8) for _ in range(6)
+    ]
+    mixed_v6_txts = [
+        "12",
+        "AH",
+        "OM",
+        "P",
+        "2026-01-15",
+        "INV-004821",
+        "USD 14,500",
+        "SKU-998812",
+        "QTY 12,340",
+        "TAX 08.50%",
+    ]
+    mixed_v6_scores = [0.92, 0.91, 0.90, 0.89, 0.98, 0.97, 0.98, 0.96, 0.97, 0.96]
+    mixed_ru_txts = [
+        "Поред наше Дивизије",
+        "Вардарска Дивизија",
+        "Драгутин Милутиновић",
+        "главна јединица била",
+        "2026-01",
+        "004821",
+        "14,500",
+        "998812",
+        "12,340",
+        "08.50%",
+    ]
+    mixed_ru_scores = [0.92, 0.91, 0.90, 0.91, 0.95, 0.94, 0.96, 0.95, 0.95, 0.94]
+    probed_mixed = [0]
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda c, *_a, **_kw: (mixed_v6_txts[: len(c)], mixed_v6_scores[: len(c)]),
+    )
+    monkeypatch.setattr(
+        backend, "_probe_candidate_rec", _make_probe(mixed_ru_txts, mixed_ru_scores, probed_mixed)
+    )
+    st_mixed = AutoLangState()
+    backend._auto_detect_and_recognize(mixed_crops, cfg, acc, en_cfg, None, st_mixed)
+    assert st_mixed.detected_code == "ru"
+    assert st_mixed.locked is True
+
+    # 5. Upside-down starved wide non-Latin crops still trigger 180° recovery even when upright
+    #    v6 emitted high-conf 1-2 char homoglyphs (sa_v6_on_h and sb_v6 drop to 0.0 when starved).
+    raw_h_starved = [np.full((24, 300, 3), 200, dtype=np.uint8) for _ in range(6)]
+    rot180_starved = [np.full((24, 300, 3), 100, dtype=np.uint8) for _ in range(6)]
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda c, *_a, **_kw: (
+            (["AH", "OM", "P", "X", "12", "H"][: len(c)], [0.92] * len(c))
+            if int(c[0][0, 0, 0]) in (200, 255)
+            else (["AH", "OM", "P", "X", "12", "H"][: len(c)], [0.91] * len(c))
+        ),
+    )
+
+    def _probe_180_ru(
+        c: list[np.ndarray], code: str, *_a: Any, **_kw: Any
+    ) -> tuple[float, int, Any, str, list[str], list[float], Any, list[int]]:
+        if code == "cyrillic" and int(c[0][0, 0, 0]) == 100:
+            return (
+                0.94,
+                48,
+                ru_cfg,
+                " ".join(ru_txts),
+                ru_txts[: len(c)],
+                [0.94] * len(c),
+                None,
+                list(range(len(c))),
+            )
+        return (0.0, 0, ru_cfg, "", [""] * len(c), [0.0] * len(c), None, [])
+
+    monkeypatch.setattr(backend, "_probe_candidate_rec", _probe_180_ru)
+    ori_180: dict[str, Any] = {}
+    st_180 = AutoLangState()
+    backend._auto_detect_and_recognize(
+        wide_crops,
+        cfg,
+        acc,
+        en_cfg,
+        None,
+        st_180,
+        orientation_probe=ori_180,
+        orientation_180_crops=(raw_h_starved, rot180_starved),
+    )
+    assert ori_180.get("rotate_cw") == 180
+    assert st_180.probe_hint_script == "cyrillic"
+
+    # 6. Boundary checks on `_is_starved_wide_probe`, ultra-wide sparse CJK, and Case A bypass:
+    #    - Below wide_count (3), starved_count (2), or ratio (3/9 = 0.333 < 0.35) -> False.
+    #    - At exact threshold (4, 3) and (9, 4) -> True.
+    assert _is_starved_wide_probe(3, 3) is False
+    assert _is_starved_wide_probe(4, 2) is False
+    assert _is_starved_wide_probe(9, 3) is False
+    assert _is_starved_wide_probe(4, 3) is True
+    assert _is_starved_wide_probe(9, 4) is True
+
+    # Ultra-wide crop (aspect=25 -> est_latin=35, threshold=8.75): 2 CJK chars give 2+3=5 < 8.75
+    # so sparse CJK hallucination on an ultra-wide crop is still flagged starved.
+    ultra_wide = [np.full((24, 600, 3), 255, dtype=np.uint8)]
+    _, ultra_starved = _find_starved_wide_crop_indices(ultra_wide, ["金額"], [0.92])
+    assert ultra_starved == [0]
+
+    # Case A bypass: wide crops with only high-conf 2-digit fragments (len(v6_alpha_scores)==0,
+    # v6_med_all=0.95 >= 0.90, v6_low_count=0) must bypass Case A numeric deferral and lock "ru".
+    probed_case_a = [0]
+    monkeypatch.setattr(
+        backend,
+        "_recognize_crops_with_lang",
+        lambda c, *_a, **_kw: (["12", "34", "56", "78", "90", "11"][: len(c)], [0.95] * len(c)),
+    )
+    monkeypatch.setattr(
+        backend, "_probe_candidate_rec", _make_probe(ru_txts, ru_scores, probed_case_a)
+    )
+    st_case_a = AutoLangState()
+    backend._auto_detect_and_recognize(wide_crops, cfg, acc, en_cfg, None, st_case_a)
+    assert st_case_a.detected_code == "ru"
+    assert st_case_a.locked is True
+    assert probed_case_a[0] == 1
+
+
+def test_sideways_90_270_rollback_diagnostics_backup_and_auto_lang_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rust v0.2.3: sideways 90°/270° rollback on predominantly vertical OCR tokens."""
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from pdf_table_extractor.backends.opencv_backend import (
+        AutoLangState,
+        OpenCVBackend,
+        _OcrOrientationStats,
+    )
+    from pdf_table_extractor.languages import resolve_rapidocr_config
+    from pdf_table_extractor.layout import LayoutRegion, OrientationPrediction, PageLayoutResult
+    from pdf_table_extractor.models import ExtractedTable, OcrToken, PageImage
+
+    # 1. Token orientation accounting ignores NaN/Inf, tiny (<=6px), and 1-char punctuation,
+    #    and does NOT flag a valid rotated matrix table with vertical headers + horizontal cells.
+    stats = _OcrOrientationStats()
+    stats.record(
+        [
+            OcrToken("|", 10.0, 10.0, 22.0, 120.0, 0.99),
+            OcrToken("AB", 10.0, 10.0, 15.0, 80.0, 0.99),  # w=5 <= 6 ignored
+            OcrToken("CD", float("nan"), 10.0, 40.0, 120.0, 0.99),
+            OcrToken("EF", 10.0, 10.0, 30.0, float("inf"), 0.99),
+        ]
+    )
+    assert stats.vert_count == 0
+    assert stats.horiz_count == 0
+    assert stats.predominantly_vertical() is False
+
+    matrix_stats = _OcrOrientationStats()
+    matrix_stats.record(
+        [OcrToken("Header", 20.0 + i * 30.0, 10.0, 38.0 + i * 30.0, 100.0, 0.95) for i in range(6)]
+    )
+    matrix_stats.record(
+        [OcrToken("Q1", 20.0, 120.0 + i * 25.0, 44.0, 138.0 + i * 25.0, 0.95) for i in range(4)]
+    )
+    assert matrix_stats.vert_count == 6
+    assert matrix_stats.horiz_count == 4
+    assert matrix_stats.predominantly_vertical() is False
+
+    def _make_non_blank_page() -> PageImage:
+        img = Image.new("RGB", (600, 800), (255, 255, 255))
+        px = img.load()
+        assert px is not None
+        for y in range(100, 300, 4):
+            for x in range(80, 520, 4):
+                px[x, y] = (20, 20, 20)
+        return PageImage(
+            page_number=1,
+            image_index=0,
+            image=img,
+            width=600,
+            height=800,
+            source_mode="image",
+        )
+
+    acc = _cpu_acc()
+    cfg = ExtractionConfig(
+        device="cpu",
+        ocr_lang="auto",
+        layout="auto",
+        borderless_tables=True,
+        auto_rotate=True,
+        deskew=False,
+        workers=1,
+    )
+    en_cfg = resolve_rapidocr_config("en")
+    ru_cfg = resolve_rapidocr_config("ru")
+    empty_layout = PageLayoutResult(regions=(), tables=(), pictures=(), captions=())
+
+    # 2. High-confidence (0.94) mistaken 90°/270° doc_ori turn whose OCR tokens come out
+    #    predominantly vertical must roll back to upright 0° (rot_holder == []) without
+    #    enabling expensive orientation_probe.
+    backend_sw = OpenCVBackend()
+    monkeypatch.setattr(
+        backend_sw,
+        "_get_orientation_classifier",
+        lambda *_a, **_kw: SimpleNamespace(
+            predict=lambda *_p: OrientationPrediction(
+                angle_deg=270, rotate_cw_to_upright=90, confidence=0.94
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        backend_sw,
+        "_get_layout_detector",
+        lambda *_a, **_kw: SimpleNamespace(detect=lambda *_a, **_kw: empty_layout),
+    )
+    seen_angles: list[int] = []
+    seen_probe_enabled: list[bool] = []
+
+    def _fake_extract_sw(
+        work_page: PageImage,
+        *_args: Any,
+        orientation_probe: Any = None,
+        **_kwargs: Any,
+    ) -> tuple[list[ExtractedTable], bool, int | None]:
+        seen_angles.append(work_page.rotation_angle)
+        seen_probe_enabled.append(orientation_probe is not None)
+        backend_sw._record_ocr_invoked()
+        if work_page.rotation_angle == 90:
+            backend_sw._record_ocr_token_orientations(
+                [
+                    OcrToken("McDonald's", 40.0 + i * 40.0, 40.0, 60.0 + i * 40.0, 220.0, 0.92)
+                    for i in range(5)
+                ]
+            )
+            bad = ExtractedTable(
+                page_number=1,
+                table_index_on_page=1,
+                rows=[["sideways", "noise"]],
+                bbox=None,
+                backend="opencv",
+            )
+            return [bad], True, None
+        backend_sw._record_ocr_token_orientations(
+            [
+                OcrToken("McDonald's", 40.0, 40.0 + i * 40.0, 220.0, 60.0 + i * 40.0, 0.95)
+                for i in range(5)
+            ]
+        )
+        good = ExtractedTable(
+            page_number=1,
+            table_index_on_page=1,
+            rows=[["QTY", "ITEM"]],
+            bbox=None,
+            backend="opencv",
+        )
+        return [good], True, None
+
+    monkeypatch.setattr(backend_sw, "_extract_layout_regions_and_grids", _fake_extract_sw)
+    with backend_sw._capture_rotated_page() as rot_sw:
+        tables_sw, _ = backend_sw.extract_with_metadata(_make_non_blank_page(), cfg, acc)
+    assert seen_angles == [90, 0]
+    assert seen_probe_enabled == [False, False]
+    assert rot_sw == []
+    assert len(tables_sw) == 1
+    assert tables_sw[0].rows[0] == ["QTY", "ITEM"]
+
+    # 3. Zero-table borderless fallback sideways rollback (`fb_sideways`), zero-table isolation,
+    #    and rotated backup preservation when upright 0° yields 0 tables.
+    def _run_fb_case(
+        *, orig_extracts_table: bool, orig_runs_ocr: bool, extract_returns_backup: bool
+    ) -> tuple[list[ExtractedTable], list[PageImage], AutoLangState]:
+        be = OpenCVBackend()
+        monkeypatch.setattr(
+            be,
+            "_get_orientation_classifier",
+            lambda *_a, **_kw: SimpleNamespace(
+                predict=lambda *_p: OrientationPrediction(
+                    angle_deg=270, rotate_cw_to_upright=90, confidence=0.95
+                )
+            ),
+        )
+
+        def _detect(rgb: Any, **_kw: Any) -> PageLayoutResult:
+            h, w = int(rgb.shape[0]), int(rgb.shape[1])
+            if not orig_runs_ocr and w < h:
+                # Upright 0° looks like a prose page (tall text block) -> skips fallback OCR.
+                return PageLayoutResult(
+                    regions=(LayoutRegion("text", 0.95, 20.0, 20.0, float(w - 20), float(h - 20)),),
+                    tables=(),
+                    pictures=(),
+                    captions=(),
+                )
+            pic = LayoutRegion("picture", 0.92, 0.0, 0.0, float(w), float(h))
+            return PageLayoutResult(regions=(pic,), tables=(), pictures=(pic,), captions=())
+
+        monkeypatch.setattr(
+            be, "_get_layout_detector", lambda *_a, **_kw: SimpleNamespace(detect=_detect)
+        )
+
+        def _fake_extract_reg(
+            work_page: PageImage,
+            *_args: Any,
+            effective_auto: AutoLangState | None = None,
+            **_kwargs: Any,
+        ) -> tuple[list[ExtractedTable], bool, int | None]:
+            if extract_returns_backup and work_page.rotation_angle == 90:
+                assert effective_auto is not None
+                effective_auto.resolved = ru_cfg
+                effective_auto.detected_code = "ru"
+                effective_auto.locked = True
+                effective_auto.uncertain = False
+                be._record_ocr_invoked()
+                be._record_ocr_token_orientations(
+                    [
+                        OcrToken("Backup", 40.0 + i * 40.0, 40.0, 60.0 + i * 40.0, 180.0, 0.92)
+                        for i in range(5)
+                    ]
+                )
+                tbl = ExtractedTable(
+                    page_number=1,
+                    table_index_on_page=1,
+                    rows=[["ColA", "ColB"]],
+                    bbox=None,
+                    backend="opencv",
+                )
+                return [tbl], True, None
+            return [], False, None
+
+        def _fake_dispatch_ocr(
+            work_page: PageImage,
+            *_args: Any,
+            auto_state: AutoLangState | None = None,
+            **_kwargs: Any,
+        ) -> list[OcrToken]:
+            be._record_ocr_invoked()
+            assert auto_state is not None
+            if work_page.rotation_angle == 90:
+                auto_state.resolved = ru_cfg
+                auto_state.detected_code = "ru"
+                auto_state.locked = True
+                auto_state.uncertain = True
+                auto_state.failed_probe_pages = 2
+                toks = [
+                    OcrToken("Vertical", 40.0 + i * 50.0, 40.0, 60.0 + i * 50.0, 200.0, 0.90)
+                    for i in range(6)
+                ]
+                be._record_ocr_token_orientations(toks)
+                return toks
+            auto_state.resolved = en_cfg
+            auto_state.detected_code = "en"
+            auto_state.locked = True
+            auto_state.uncertain = False
+            auto_state.failed_probe_pages = 0
+            if not orig_extracts_table:
+                return []
+            toks = [
+                OcrToken("Item", 60.0, 80.0, 180.0, 110.0, 0.96),
+                OcrToken("Price", 380.0, 80.0, 500.0, 110.0, 0.96),
+                OcrToken("Burger", 60.0, 140.0, 200.0, 170.0, 0.95),
+                OcrToken("12.50", 380.0, 140.0, 500.0, 170.0, 0.97),
+                OcrToken("Fries", 60.0, 200.0, 180.0, 230.0, 0.95),
+                OcrToken("4.50", 380.0, 200.0, 500.0, 230.0, 0.97),
+                OcrToken("Drink", 60.0, 260.0, 180.0, 290.0, 0.95),
+                OcrToken("3.00", 380.0, 260.0, 500.0, 290.0, 0.97),
+            ]
+            be._record_ocr_token_orientations(toks)
+            return toks
+
+        monkeypatch.setattr(be, "_extract_layout_regions_and_grids", _fake_extract_reg)
+        monkeypatch.setattr(be, "_dispatch_selective_ocr", _fake_dispatch_ocr)
+        auto = AutoLangState()
+        with be._capture_rotated_page() as rot_h:
+            tbls, _ = be.extract_with_metadata(_make_non_blank_page(), cfg, acc, auto_state=auto)
+        return tbls, list(rot_h), auto
+
+    # Case 2a: fb_sideways rolls back to 0° fallback and commits orig_auto ("en", !uncertain).
+    tbls_fb, rot_fb, auto_fb = _run_fb_case(
+        orig_extracts_table=True, orig_runs_ocr=True, extract_returns_backup=False
+    )
+    assert rot_fb == []
+    assert len(tbls_fb) == 1
+    assert auto_fb.detected_code == "en"
+    assert auto_fb.uncertain is False
+
+    # Case 2b: Zero-table sideways 90° with vertical tokens while upright 0° cleanly skips OCR
+    #          must discard sideways tentative_auto and return rotated_angle == None.
+    tbls_zero, rot_zero, auto_zero = _run_fb_case(
+        orig_extracts_table=False, orig_runs_ocr=False, extract_returns_backup=False
+    )
+    assert rot_zero == []
+    assert tbls_zero == []
+    assert auto_zero.locked is False
+    assert auto_zero.detected_code is None
+    assert auto_zero.uncertain is False
+
+    # Case 2c: If sideways 90° extracted a table and upright 0° finds 0 tables, keep rotated backup.
+    tbls_bak, rot_bak, _auto_bak = _run_fb_case(
+        orig_extracts_table=False, orig_runs_ocr=True, extract_returns_backup=True
+    )
+    assert len(rot_bak) == 1
+    assert rot_bak[0].rotation_angle == 90
+    assert len(tbls_bak) == 1
+    assert tbls_bak[0].rows[0] == ["ColA", "ColB"]
+
+    # 4. Real `_dispatch_selective_ocr` wiring records OCR token orientations into TLS both at
+    #    1:1 scale and after anisotropic `inv_sx != inv_sy` coordinate rescaling.
+    be_disp = OpenCVBackend()
+    disp_orient = _OcrOrientationStats()
+    be_disp._tls.page_ocr_orient = disp_orient
+    try:
+        # 4a. 1:1 scale: 1 horizontal token (120x20) + 1 vertical token (20x120).
+        monkeypatch.setattr(
+            be_disp,
+            "_run_selective_page_ocr",
+            lambda *_a, **_kw: [
+                OcrToken("Header", 10.0, 10.0, 130.0, 30.0, 0.95),
+                OcrToken("Sideways", 200.0, 10.0, 220.0, 130.0, 0.95),
+            ],
+        )
+        be_disp._dispatch_selective_ocr(
+            _make_non_blank_page(),
+            cfg,
+            acc,
+            en_cfg,
+            [],
+            detect_borderless=False,
+            crop_box=None,
+        )
+        assert (disp_orient.horiz_count, disp_orient.vert_count) == (1, 1)
+
+        # 4b. Anisotropic upgrade (600x800 page -> 1200x800 full RGB, inv_sx=0.5, inv_sy=1.0):
+        #     OCR-space box 40x30 (horizontal) rescales to 20x30 in page space (h >= 1.35 * w)
+        #     so it must be classified as vertical, NOT horizontal!
+        disp_orient.reset()
+        aniso_page = PageImage(
+            page_number=1,
+            image_index=0,
+            image=Image.new("L", (600, 800), 255),
+            width=600,
+            height=800,
+            source_mode="render",
+            ensure_full_rgb=lambda: Image.new("RGB", (1200, 800), (255, 255, 255)),
+        )
+        monkeypatch.setattr(
+            be_disp,
+            "_run_selective_page_ocr",
+            lambda *_a, **_kw: [OcrToken("Item", 100.0, 100.0, 140.0, 130.0, 0.95)],
+        )
+        rescaled = be_disp._dispatch_selective_ocr(
+            aniso_page,
+            cfg,
+            acc,
+            en_cfg,
+            [],
+            detect_borderless=False,
+            crop_box=None,
+        )
+        assert rescaled[0].width == pytest.approx(20.0)
+        assert rescaled[0].height == pytest.approx(30.0)
+        assert (disp_orient.horiz_count, disp_orient.vert_count) == (0, 1)
+    finally:
+        be_disp._tls.page_ocr_orient = None
+
+    # 5. `probe_ran_fallback=True` checks the effective probe-rotated angle `(work + rot_cw) % 360`:
+    #    - 5a: doc_ori=90° (0.76) + probe rot_cw=90° -> effective 180° (not sideways) keeps 180°.
+    #    - 5b: doc_ori=180° (0.76) + probe rot_cw=90° -> effective 270° (sideways) rolls back to 0°.
+    def _run_probe_fallback_case(
+        initial_angle_deg: int, initial_rot_cw: int, probe_rot_cw: int
+    ) -> tuple[list[PageImage], AutoLangState]:
+        be_pf = OpenCVBackend()
+        monkeypatch.setattr(
+            be_pf,
+            "_get_orientation_classifier",
+            lambda *_a, **_kw: SimpleNamespace(
+                predict=lambda *_p: OrientationPrediction(
+                    angle_deg=initial_angle_deg,
+                    rotate_cw_to_upright=initial_rot_cw,
+                    confidence=0.76,
+                )
+            ),
+        )
+
+        def _detect_pf(rgb: Any, **_kw: Any) -> PageLayoutResult:
+            h, w = int(rgb.shape[0]), int(rgb.shape[1])
+            return PageLayoutResult(
+                regions=(LayoutRegion("text", 0.95, 20.0, 20.0, float(w - 20), float(h - 20)),),
+                tables=(),
+                pictures=(),
+                captions=(),
+            )
+
+        monkeypatch.setattr(
+            be_pf, "_get_layout_detector", lambda *_a, **_kw: SimpleNamespace(detect=_detect_pf)
+        )
+        first_call = [True]
+
+        def _extract_pf(
+            work_page: PageImage,
+            *_args: Any,
+            effective_auto: AutoLangState | None = None,
+            **_kwargs: Any,
+        ) -> tuple[list[ExtractedTable], bool, int | None]:
+            if first_call[0]:
+                first_call[0] = False
+                return [], True, probe_rot_cw
+            if work_page.rotation_angle != 0:
+                assert effective_auto is not None
+                effective_auto.resolved = ru_cfg
+                effective_auto.detected_code = "ru"
+                effective_auto.locked = True
+                effective_auto.uncertain = False
+                be_pf._record_ocr_invoked()
+                be_pf._record_ocr_token_orientations(
+                    [
+                        OcrToken("Vert", 40.0 + i * 40.0, 40.0, 60.0 + i * 40.0, 180.0, 0.90)
+                        for i in range(5)
+                    ]
+                )
+                return [], True, None
+            # Upright 0° skips OCR (tall prose page, orig_ocr=False).
+            return [], False, None
+
+        monkeypatch.setattr(be_pf, "_extract_layout_regions_and_grids", _extract_pf)
+        auto_pf = AutoLangState()
+        with be_pf._capture_rotated_page() as rot_pf:
+            be_pf.extract_with_metadata(_make_non_blank_page(), cfg, acc, auto_state=auto_pf)
+        return list(rot_pf), auto_pf
+
+    rot_180_eff, auto_180_eff = _run_probe_fallback_case(270, 90, 90)
+    assert len(rot_180_eff) == 1
+    assert rot_180_eff[0].rotation_angle == 180
+    assert auto_180_eff.detected_code == "ru"
+
+    rot_270_eff, auto_270_eff = _run_probe_fallback_case(180, 180, 90)
+    assert rot_270_eff == []
+    assert auto_270_eff.locked is False
+    assert auto_270_eff.detected_code is None
